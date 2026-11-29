@@ -23,11 +23,27 @@ Running log for the multi-platform port. The plan is in [`docs/PORTING_PLAN.md`]
 | CI | macOS jobs on the owner's self-hosted runner (label `self-hosted`) | done, merged as [#15](https://github.com/cuong-tran/FreeFileSync/pull/15) (squash, `b4617dc`) after all checks passed | `79879b9..2d06b25` | two reviews, 16 findings, all fixed |
 | M3 macOS | Fixes from the first test on a real Mac (`docs/MAC_TEST_REPORT.md` on branch `mac-test-report`) | done, merged as [#14](https://github.com/cuong-tran/FreeFileSync/pull/14) (squash, `a108fff`) | `5b2dbe1..mac-test-fixes` | review by a separate reviewer session on the PR: 11 findings, all fixed; branch rewritten once to drop 8 stray `.d` files (owner's instruction) |
 | Review | [#14](https://github.com/cuong-tran/FreeFileSync/pull/14) `mac-test-fixes` (fixed by another session of the owner's) | review loop finished at `c06fbaf` (after a second pass for fixes from testing on a real Mac): 5 rounds, 14 findings (13 fixed, 1 withdrawn), all checks green, no conflicts. GitHub refused the approval (same account as the author); a comment on the PR stands in for it. Not merged by this session | | |
-| M4 Windows | | not started: paused by the owner for testing on a real Mac | | |
+| M4 Windows | | not started: team set up 2026-11-30, on hold at the owner's request | | |
 
 ## Paused
 
-M4 (Windows) is paused by the owner (2026-11-25) until the Mac test findings are dealt with. The Mac test fixes are merged ([#14](https://github.com/cuong-tran/FreeFileSync/pull/14)). To resume M4: the owner says so; then start M4 step 1 (toolchain and dependency cross builds with llvm-mingw, wxMSW) per `docs/PORTING_PLAN.md` with a fresh coder session.
+M4 (Windows) is paused by the owner (2026-11-25) until the Mac test findings are dealt with. The Mac test fixes are merged ([#14](https://github.com/cuong-tran/FreeFileSync/pull/14)). On 2026-11-30 the owner asked to continue with a team of sessions; the team is set up (see Team) and on hold at the owner's request before any development. To resume: the owner says go; the coordinator then sends "go" to the Windows engineer (M4 step 1) and the macOS engineer (remaining Mac test findings).
+
+## Team
+
+Set up on 2026-11-30. Each engineer works in its own worktree and branch and never edits another's files; the coordinator integrates, writes `PROGRESS.md`, `CLAUDE.md` and `docs/PORTING_PLAN.md`, and reports.
+
+| Role | Who | Work | Branch |
+|---|---|---|---|
+| Coordinator | this session | plan, staff, integrate across platforms, keep `dev` green, report | `dev` |
+| Windows engineer | session `windows-eng`, Opus 5.5 high | M4 steps 1 to 5, one at a time after review; owns the shared build files (`common.sh`, `platform.mk`, the makefiles, `zen/build_info.h`, `zen/legacy_compiler.h`) | `claude/m4-windows-10b27d` from `dev`, draft PR into `dev` |
+| macOS engineer | session `mac-eng`, Opus 5.5 high | remaining Mac test findings (F9 to F11, F13, F14, F16, F18, the debug assert, the "still to check" items), tried on the owner's Mac; only `*_mac.*` files and `ZEN_MAC` branches | `claude/mac-polish-164462` from `main`, draft PR into `main` |
+| Reviewer | a fresh Opus 5.5 subagent per step, high effort | code review of every step's range; never reviews its own work | |
+| Test and release engineer | Sonnet 5.5 subagent per checkpoint, high effort | CI triage, tryouts on the devices (the owner's Mac; GitHub's `windows-2025` runner and Wine for Windows), milestone PR preparation | |
+| Upstream integrator | Sonnet 5.5 subagent | checks for upstream releases and keeps `dev` level with `main` before each milestone PR; 2026-11-30: 14.13 (2026-10-16) is the newest, nothing to import, `dev` not behind `main` | |
+| Shared-code engineer, Linux engineer | not staffed | file ownership above keeps shared files single-writer; Linux has no M4 work beyond staying green in CI | |
+
+No Windows machine is available (the Parallels entries in the home folder point to a missing VM, no Docker or Wine): Windows builds and tests run in GitHub Actions only.
 
 ## Mac test report (2026-11-25/26)
 
