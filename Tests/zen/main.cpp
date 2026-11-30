@@ -68,7 +68,11 @@ int main(int argc, char* argv[])
 #ifdef ZEN_WIN
     //Windows: canonical() is GetFinalPathNameByHandleW(): "\\?\C:\..." (also long names for 8.3 short ones, e.g. RUNNER~1),
     //but zen's paths have no "\\?\" prefix (zen adds it at the Win32 call, toWinApiPath())
-    baseCanonical = toPath(zen::fromWinApiPath(baseCanonical.wstring()));
+    //(done here, not with zen::fromWinApiPath(): zen_test_fallback links main.cpp without zen/file_path.cpp)
+    if (std::wstring p = baseCanonical.wstring(); p.starts_with(LR"(\\?\UNC\)"))
+        baseCanonical = LR"(\\)" + p.substr(8);
+    else if (p.starts_with(LR"(\\?\)"))
+        baseCanonical = p.substr(4);
 #endif
 
     const bool inSandbox = std::getenv("ZEN_TEST_SANDBOX") != nullptr;
