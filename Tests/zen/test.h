@@ -30,9 +30,7 @@
 #include <zen/build_info.h>
 #include <zen/file_error.h>
 #include <zen/file_path.h>
-#ifdef ZEN_WIN
-    #include <zen/win.h> //GetProcAddress: Wine detection
-#endif
+#include <zen/sys_version.h> //Wine detection: getOsVersion()
 
 
 namespace zentest
@@ -146,7 +144,7 @@ inline Zstring toZ(const std::filesystem::path& path)
 inline bool wineLacks([[maybe_unused]] const std::string& feature)
 {
 #ifdef ZEN_WIN
-    static const bool onWine = [] { const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll"); return ntdll && ::GetProcAddress(ntdll, "wine_get_version"); }();
+    static const bool onWine = contains(zen::getOsVersion().osName, L"(Wine "); //sys_version.cpp names Wine and its version
     if (onWine)
     {
         wineLimitations.push_back(feature);

@@ -50,7 +50,8 @@ case "$(uname -s)" in
             PLATFORM_CFLAGS="$(sed -nE 's/^winTargetFlags := (.*)$/\1/p' "$ROOT/FreeFileSync/Source/platform.mk")"
             [ -n "$PLATFORM_CFLAGS" ] || { echo "no winTargetFlags in FreeFileSync/Source/platform.mk" >&2; exit 2; }
             # static: no libc++ or winpthread DLL next to the .exe; the system DLLs zen uses
-            PLATFORM_LIBS="-static -lbcrypt -lshell32 -lole32 -luuid -ladvapi32"
+            # -municode: wmain() in main.cpp, for UTF-16 arguments
+            PLATFORM_LIBS="-static -municode -lbcrypt -lshell32 -lole32 -luuid -ladvapi32"
             ZEN_SOURCES+=(file_io_win file_traverser_win process_exec_win sys_info_win)
             EXE=.exe
             read -r -a RUNNER <<< "${ZEN_TEST_RUNNER-wine}"
