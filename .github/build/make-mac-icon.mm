@@ -8,6 +8,10 @@
 //
 // build and run: see .github/build/resources/README.md (the output is .github/build/resources/<app>-macos.png, used by mac_bundle.sh)
 #import <AppKit/AppKit.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <vector>
 #include "xBRZ/src/xbrz.h"
 
