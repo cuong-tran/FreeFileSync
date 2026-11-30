@@ -27,9 +27,10 @@ elif [ "$FFS_TARGET" = win-x86_64 ]; then
     # matter more on Windows: libssl loads OPENSSLDIR/openssl.cnf by itself, and a Linux path such as /home/runner/... would
     # mean \home\runner\... on the current drive, which any user can create. So they are the locations of OpenSSL's own
     # MinGW defaults, which only administrators can write to. They go to make, not Configure: Configure would read
-    # "C:/..." as a relative path on this Linux host and put the prefix in front of it.
+    # "C:/..." as a relative path on this Linux host and put the prefix in front of it. no-module: the legacy provider is
+    # built into libcrypto instead of a legacy.dll that would have to ship and be loaded from MODULESDIR at run time.
     CFLAGS="${CFLAGS/" $PATH_MAP_FLAG"/}" CPPFLAGS="" \
-        "$SOURCE_DIR/$NAME/Configure" "$OPENSSL_CONFIG" --prefix="$INSTALL_DIR" --openssldir=/usr/local/ssl --libdir=lib no-shared no-tests no-docs
+        "$SOURCE_DIR/$NAME/Configure" "$OPENSSL_CONFIG" --prefix="$INSTALL_DIR" --openssldir=/usr/local/ssl --libdir=lib no-shared no-module no-tests no-docs
     make -j "$JOBS" OPENSSLDIR="C:/Program Files/Common Files/SSL" \
         ENGINESDIR="C:/Program Files/OpenSSL/lib/engines-3" MODULESDIR="C:/Program Files/OpenSSL/lib/ossl-modules"
 else
