@@ -56,14 +56,15 @@ for header in type_traits utility cstdlib cmath cstring cstdint limits memory st
     STD_INCLUDES+=(-include "$header")
 done
 
-# probe_compile <log> <std flag> <file> <extra flags...>: syntax-check a .cpp, or a header on its own; true without errors
+# probe_compile <log> <std flag> <file> <extra flags...>: syntax-check a .cpp, or a header on its own; true without errors.
+# The extra flags come first, so that pre-included headers precede the makefiles' forced zen/i18n.h.
 probe_compile() {
     local log="$1" std="$2" file="$3"
     shift 3
     if [[ "$file" == *.h ]]; then
-        (cd "$ROOT" && "$CXX" "$std" "${BASE_FLAGS[@]}" "$@" -x c++ -include "$file" /dev/null) >"$log" 2>&1
+        (cd "$ROOT" && "$CXX" "$std" "$@" "${BASE_FLAGS[@]}" -x c++ -include "$file" /dev/null) >"$log" 2>&1
     else
-        (cd "$ROOT" && "$CXX" "$std" "${BASE_FLAGS[@]}" "$@" "$file") >"$log" 2>&1
+        (cd "$ROOT" && "$CXX" "$std" "$@" "${BASE_FLAGS[@]}" "$file") >"$log" 2>&1
     fi
     ! grep -q 'error:' "$log"
 }
