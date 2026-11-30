@@ -1,0 +1,227 @@
+# Windows CI (M4 of docs/PORTING_PLAN.md): Windows x64 (UCRT) is cross-compiled on Linux with llvm-mingw (clang, lld, libc++),
+# tested under Wine on Linux and natively on GitHub's Windows runner. FreeFileSync itself does not build for Windows yet
+# (M4 step 2+); this workflow builds what it will need and shows how far zen/ is from compiling.
+#
+# - "Libraries": fetches the pinned llvm-mingw (.github/build/fetch-llvm-mingw.sh, checksummed) and builds zlib, OpenSSL,
+#   libssh2, libidn2, libcurl and wxWidgets (wxMSW) as static libraries with the .github/build scripts (FFS_TARGET=win-x86_64),
+#   cached like the Linux and macOS libraries; checks that every library holds x86-64 COFF objects only and no path of the
+#   build machine, and uploads the build log with a manifest. Then the informational toolchain report, the compile probe
+#   of zen/ for Windows (allowed to fail: its log ends with the work list of M4 step 2) and the toolchain check program
+#   (.github/build/windows-check.cpp, all libraries linked statically).
+# - "Wine": runs the check program under Ubuntu's Wine, including an HTTPS request whose certificate must verify against the
+#   Windows certificate store (Wine's comes from the host's CA certificates) and one with an expired certificate, which must fail.
+# - "Windows": the same on windows-2025, natively.
+name: Windows build
+
+on:
+  push:
+    branches: [main, dev] # feature branches are built by their pull requests
+    paths: &build-paths
+      - ".github/build/**"
+      - ".github/workflows/windows-build.yml"
+      - "Bugs.txt"
+      - "FreeFileSync/Source/**"
+      - "zen/**"
+      - "Tests/zen/**"
+      - "Tests/sync/**"
+      - "wx+/**"
+      - "zenXml/**"
+      - "libcurl/**"
+      - "libssh2/**"
+      - "xBRZ/**"
+  pull_request:
+    paths: *build-paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  libraries:
+    name: Libraries (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash # pipefail, so that tee doesn't hide a failed build
+    env:
+      FFS_TARGET: win-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make cmake pkg-config perl patch curl xz-utils bzip2
+
+      # the pinned llvm-mingw release, checked against its checksum in common.sh; needed on a cache hit too (checks, probe)
+      - name: Fetch llvm-mingw
+        run: .github/build/fetch-llvm-mingw.sh
+
+      # the cache key: the toolchain release and every script and patch that decides how the libraries are built
+      - name: Cache key
+        id: keys
+        env:
+          DEPS_KEY: deps-win-x86_64-${{ hashFiles('.github/build/common.sh', '.github/build/build.sh', '.github/build/fetch-llvm-mingw.sh', '.github/build/build-zlib.sh', '.github/build/build-openssl.sh', '.github/build/build-libssh2.sh', '.github/build/build-libidn2.sh', '.github/build/build-curl.sh', '.github/build/build-wxwidgets.sh', '.github/build/patches/**') }}
+        run: |
+          version="$(sed -nE 's/^FFS_LLVM_MINGW_VERSION=([0-9]+).*/\1/p' .github/build/common.sh)"
+          echo "deps=${DEPS_KEY/deps-win-x86_64-/deps-win-x86_64-llvm-mingw-$version-}" >> "$GITHUB_OUTPUT"
+
+      # restore and save are separate steps so the libraries are kept even when a later step fails
+      - name: Restore libraries
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/deps/win-x86_64
+          key: ${{ steps.keys.outputs.deps }}
+
+      - name: Build libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: .github/build/build.sh 2>&1 | tee build.log
+
+      - name: Save libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build/deps/win-x86_64
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      # fails the job if a library is missing, isn't static, holds anything but x86-64 COFF objects or contains a path of the
+      # build machine (also on a cache hit)
+      - name: Check libraries and write the manifest
+        id: libcheck
+        run: |
+          prefix=".build/deps/win-x86_64"
+          objdump=".build/toolchains/llvm-mingw-$(sed -nE 's/^FFS_LLVM_MINGW_VERSION=([0-9]+).*/\1/p' .github/build/common.sh)-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-objdump"
+          {
+            echo "target: win-x86_64 (x86_64-w64-mingw32, UCRT)"
+            echo "compiler: $("${objdump%objdump}clang++" --version | sed -n 1p)"
+            echo "cache: ${{ steps.cache.outputs.cache-hit == 'true' && 'restored' || 'built in this run' }}"
+            echo "installed (stamps):"
+            ls "$prefix/.stamps" | sed 's/^/    /'
+            echo "libraries:"
+          } > manifest.txt
+          for lib in libz libssl libcrypto libssh2 libidn2 libcurl; do
+            test -f "$prefix/lib/$lib.a" || { echo "::error::$lib.a is missing"; exit 1; }
+          done
+          for file in "$prefix"/lib/*.a; do
+            formats="$("$objdump" -f "$file" | sed -n 's/.*file format //p' | sort -u | tr '\n' ' ')"
+            echo "    $(basename "$file"): $formats" >> manifest.txt
+            [ "$formats" = "coff-x86-64 " ] || { echo "::error::$file holds objects of format $formats"; exit 1; }
+            if grep -qaF -e "$GITHUB_WORKSPACE" -e "/home/runner" "$file"; then
+              echo "::error::$file contains a path of the build machine:"; grep -aoF -e "$GITHUB_WORKSPACE" -e "/home/runner" "$file" | sort | uniq -c; exit 1
+            fi
+          done
+          if find "$prefix" -iname '*.dll' -o -iname '*.dll.a' | grep .; then echo "::error::DLLs or import libraries in the prefix"; exit 1; fi
+          echo "wx-config: $("$prefix/bin/wx-config" --version) $("$prefix/bin/wx-config" --selected-config)" >> manifest.txt
+          export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig"
+          echo "libcurl $(pkg-config --modversion libcurl 2>&1), cflags: $(pkg-config --cflags libcurl 2>&1), static link flags: $(pkg-config --static --libs libcurl 2>&1)" >> manifest.txt
+          cat manifest.txt
+
+      - name: Upload library build log and manifest
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-libraries-x86_64
+          path: |
+            build.log
+            manifest.txt
+          if-no-files-found: ignore
+
+      # informational: compiler, C++ library, mingw-w64 and C runtime versions, C++26 support, library features
+      - name: Toolchain report
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          .github/build/windows-report.sh toolchain 2>&1 | tee toolchain-report-windows.txt
+          { echo '```'; cat toolchain-report-windows.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload toolchain report
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          path: toolchain-report-windows.txt
+          archive: false
+          if-no-files-found: ignore
+
+      # the compile probe of all of zen/ for Windows against the libraries: expected to fail until M4 step 2 ports zen/; its
+      # log ends with the work list (first error per file, missing headers, distinct errors)
+      - name: Compile zen (probe, allowed to fail)
+        if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          .github/build/windows-report.sh zen-compile "$PWD/.build/deps/win-x86_64" 2>&1 | tee zen-compile-win-x86_64.txt
+          { echo '### zen/ for Windows'; echo '```'; sed -n '/^== [0-9]* compile, /,$p' zen-compile-win-x86_64.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload zen probe log
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          path: zen-compile-win-x86_64.txt
+          archive: false
+          if-no-files-found: ignore
+
+      # a console program linking all libraries statically, run by the next two jobs
+      - name: Build the toolchain check program
+        if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
+        run: .github/build/windows-report.sh check-exe "$PWD/.build/deps/win-x86_64" windows-check.exe
+
+      - name: Upload the toolchain check program
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-check-x86_64
+          path: windows-check.exe
+          if-no-files-found: error
+
+  wine:
+    name: Wine
+    needs: libraries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      WINEPREFIX: ${{ github.workspace }}/.wine
+      WINEARCH: win64
+      WINEDEBUG: -all
+      WINEDLLOVERRIDES: mscoree,mshtml= # no Mono or Gecko installer prompts
+    steps:
+      - name: Install Wine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine wine64
+          wine --version
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-check-x86_64
+
+      - name: Prepare the Wine prefix
+        run: wineboot --init && wineserver --wait
+
+      - name: Run the toolchain check program
+        run: wine ./windows-check.exe --https https://github.com/ --https-bad https://expired.badssl.com/
+
+  windows:
+    name: Windows
+    needs: libraries
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-check-x86_64
+
+      - name: Run the toolchain check program
+        run: ./windows-check.exe --https https://github.com/ --https-bad https://expired.badssl.com/

@@ -9,7 +9,8 @@ CURL_VERSION="${1:-${CURL_VERSION:-8.21.0}}"
 NAME="curl-$CURL_VERSION"
 
 DEPS=(openssl libssh2)
-[ "$FFS_TARGET" = linux ] || DEPS+=(libidn2) # macOS: libidn2 from the prefix (build-libidn2.sh), Linux: the distribution's
+[ "$FFS_TARGET" = linux ] || DEPS+=(libidn2) # macOS, Windows: libidn2 from the prefix (build-libidn2.sh), Linux: the distribution's
+[ "$FFS_TARGET" != win-x86_64 ] || DEPS+=(zlib) # Windows: zlib from the prefix (build-zlib.sh), elsewhere the system's
 
 if is_installed "$NAME" "${DEPS[@]}"; then
     log "$NAME already installed in $INSTALL_DIR"
@@ -31,6 +32,40 @@ if [ "$FFS_TARGET" = linux ]; then
         --disable-docs \
         --disable-manual \
         --enable-versioned-symbols
+elif [ "$FFS_TARGET" = win-x86_64 ]; then
+    # Windows: a static library, cross-compiled with llvm-mingw; the same protocols and dependencies as on macOS, zlib from the
+    # prefix. Certificates: OpenSSL verifies servers against the Windows certificate store (--enable-ca-native, curl's
+    # CURLSSLOPT_NATIVE_CA as default, which loads the ROOT store through CryptoAPI). That is the counterpart of macOS's
+    # --with-apple-sectrust: roots stay current with Windows Update, and roots an administrator or company deployed are
+    # trusted as in other Windows programs. No CA bundle path of the build machine is compiled in; a CURLOPT_CAINFO the app
+    # sets (upstream passes Resources/cacert.pem for Google Drive) is searched in addition to the store.
+    # Schannel, WinIDN and LDAP (wldap32) stay off, so that every platform uses OpenSSL and libidn2.
+    "$SOURCE_DIR/$NAME/configure" \
+        --host="$AUTOCONF_HOST" \
+        --prefix="$INSTALL_DIR" \
+        --with-openssl="$INSTALL_DIR" \
+        --enable-ca-native \
+        --without-ca-bundle \
+        --without-ca-path \
+        --without-ca-fallback \
+        --without-schannel \
+        --without-winidn \
+        --with-libssh2="$INSTALL_DIR" \
+        --with-libidn2="$INSTALL_DIR" \
+        --with-zlib="$INSTALL_DIR" \
+        --without-libpsl \
+        --without-brotli \
+        --without-zstd \
+        --without-nghttp2 \
+        --without-nghttp3 \
+        --without-ngtcp2 \
+        --without-librtmp \
+        --without-libgsasl \
+        --disable-ldap \
+        --disable-shared \
+        --enable-static \
+        --disable-docs \
+        --disable-manual
 else
     # macOS: a static library for one architecture. Only what FreeFileSync uses (FTP, HTTPS for Google Drive and the update
     # check, SFTP through libssh2) plus the SDK's zlib; everything optional is switched off explicitly, so nothing is picked
