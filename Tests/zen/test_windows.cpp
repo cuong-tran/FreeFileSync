@@ -121,7 +121,8 @@ TEST_CASE(windowsReadOnly)
     const Zstring dirPath = appendPath(testDir, "read-only folder");
     createDirectory(dirPath);
     CHECK_NO_THROW(setAttribs(dirPath, "+r"));
-    CHECK(hasAttrib(dirPath, 'R'));
+    if (!wineLacks("read-only folders (Wine: attrib +r keeps folders writable)"))
+        CHECK(hasAttrib(dirPath, 'R'));
     CHECK_NO_THROW(removeDirectoryPlain(dirPath));
     CHECK(!pathExists(dirPath));
 
@@ -166,7 +167,9 @@ TEST_CASE(windowsAttributes)
     const Zstring target = appendPath(testDir, "target");
     CHECK_NO_THROW(copyNewFile(source, target, nullptr));
     CHECK_EQUAL(readFile(target), std::string("content"));
-    CHECK(hasAttrib(target, 'R'));
+    const bool readOnlyByHandle = !wineLacks("the read-only attribute in a file handle's information (Wine: GetFileInformationByHandle() leaves it out)");
+    if (readOnlyByHandle)
+        CHECK(hasAttrib(target, 'R'));
     CHECK(hasAttrib(target, 'H'));
     CHECK(getModTime(target) == getModTime(source));
 
@@ -175,7 +178,8 @@ TEST_CASE(windowsAttributes)
     writeFile(plain, "x");
     CHECK(!hasAttrib(plain, 'R'));
     CHECK_NO_THROW(copyItemPermissions(source, plain, ProcSymlink::follow));
-    CHECK(hasAttrib(plain, 'R'));
+    if (readOnlyByHandle)
+        CHECK(hasAttrib(plain, 'R'));
     CHECK(hasAttrib(plain, 'H'));
     CHECK_NO_THROW(setAttribs(source, "-r -h"));
     CHECK_NO_THROW(copyItemPermissions(source, plain, ProcSymlink::follow)); //and removes them
@@ -302,6 +306,11 @@ TEST_CASE(windowsEscapeCommandArg)
             line = trimCpy(line);
             if (line.empty())
                 return;
+            if (line == "ARG") //an empty argument (trimmed)
+            {
+                received.push_back(Zstring());
+                return;
+            }
             if (!startsWith(line, "ARG "))
             {
                 received.push_back("UNEXPECTED OUTPUT: " + Zstring(line)); //e.g. from a command that cmd.exe ran instead

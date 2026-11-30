@@ -28,44 +28,60 @@ Zstring zen::escapeCommandArg(const Zstring& arg)
 {
     /*  An argument passes two parsers: consoleExecute() hands the command line to cmd.exe (/d /v:off /s /c), which starts the program,
         and the program's C runtime (or CommandLineToArgvW()) splits what it gets into arguments. It must arrive byte for byte:
-        - argv layer: the argument in quotes, quotes inside as \", backslashes before a quote and before the closing quote doubled
+        - argv layer: the argument in quotes, quotes inside as \", backslashes before a quote and before the closing quote doubled;
+          quoted pieces next to each other make one argument
           https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments
         - cmd.exe layer: cmd.exe toggles its quoted state at every quote (it knows no \") and expands %VAR% everywhere, also inside
-          quotes. Inside its quoted state & | < > ( ) ^ are literal, and ! is too (delayed expansion is off: /v:off). So:
-          1. no " and no %: the quoted argument as is; cmd.exe is in its quoted state for all of it (also fine for a program path,
-             which cmd.exe needs in plain quotes to find a program in a folder with blanks)
-          2. with " or %: ^ before every character cmd.exe gives a meaning, the argument's own quotes included. cmd.exe then never
-             enters its quoted state for this argument and removes every caret. %PATH% becomes ^%PATH^%: cmd.exe looks for a
-             variable "PATH^", finds none, keeps the text, and then drops the carets
+          quotes. Inside its quoted state & | < > ( ) ^ and blanks are literal, and ! is too (delayed expansion is off: /v:off).
           https://learn.microsoft.com/en-us/archive/blogs/twistylittlepassagesallalike/everyone-quotes-command-line-arguments-the-wrong-way
+        So:
+        1. no ": in quotes, so cmd.exe is in its quoted state; each % is taken out of the quotes as "^%" (cmd.exe drops the caret, and
+           %"...^% would name a variable with a quote and a caret, which doesn't exist: nothing expands). This is the form a program
+           path needs: cmd.exe finds a program in a folder with blanks only by a quoted name.
+        2. with " (never part of a Windows path, but of names on SFTP, FTP and Google Drive): quoted for argv, then ^ before every
+           character cmd.exe gives a meaning, the argument's own quotes included. cmd.exe then never enters its quoted state for this
+           argument and removes every caret; ^%PATH^% names the variable "PATH^", which doesn't exist.
         Line breaks and NUL can't pass cmd.exe at all (it ends the command there): consoleExecute() rejects them with SysError.
         Callers must not put quotes around the result (FreeFileSync removes them from its macros: main_dlg.cpp).  */
     if (!arg.empty() && std::none_of(arg.begin(), arg.end(), [](const char c) { return contains(" \t\"%&|<>^()!;,=", c); }))
         return arg;
 
-    Zstring quoted = Zstr("\"");
+    auto appendBackslashes = [](Zstring& str, size_t count) { for (size_t i = 0; i < count; ++i) str += '\\'; };
+
+    if (!contains(arg, '"')) //case 1
+    {
+        Zstring output = Zstr("\"");
+        size_t backslashes = 0;
+        for (const char c : arg)
+        {
+            if (c == '%')
+            {
+                appendBackslashes(output, backslashes); //backslashes before a closing quote are doubled
+                output += Zstr("\"^%\"");
+                backslashes = 0;
+                continue;
+            }
+            backslashes = c == '\\' ? backslashes + 1 : 0;
+            output += c;
+        }
+        appendBackslashes(output, backslashes);
+        output += '"';
+        return output;
+    }
+
+    Zstring quoted = Zstr("\""); //case 2
     size_t backslashes = 0;
     for (const char c : arg)
     {
-        if (c == '\\')
-            ++backslashes;
-        else
-        {
-            if (c == '"')
-                for (size_t i = 0; i < backslashes + 1; ++i) //double the backslashes before a quote, and escape the quote
-                    quoted += '\\';
-            backslashes = 0;
-        }
+        if (c == '"')
+            appendBackslashes(quoted, backslashes + 1); //double the backslashes before a quote, and escape the quote
+        backslashes = c == '\\' ? backslashes + 1 : 0;
         quoted += c;
     }
-    for (size_t i = 0; i < backslashes; ++i) //backslashes before the closing quote are doubled
-        quoted += '\\';
+    appendBackslashes(quoted, backslashes); //backslashes before the closing quote are doubled
     quoted += '"';
 
-    if (!contains(arg, '"') && !contains(arg, '%'))
-        return quoted; //case 1
-
-    Zstring output; //case 2
+    Zstring output;
     for (const char c : quoted)
     {
         if (contains("()%!^\"<>&|", c))
