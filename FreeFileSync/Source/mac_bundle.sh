@@ -3,7 +3,8 @@
 #   mac_bundle.sh <bundle.app> <executable> <app name> <bundle id> <icon png> <minimum macOS> <document extensions> [<resources folder> [<helper>...]]
 #     <bundle.app>           output folder, replaced
 #     <executable>           the linked binary: becomes Contents/MacOS/<app name>
-#     <icon png>             square PNG (e.g. 128 px from Resources/Icons.zip, extracted by the makefile): Contents/Resources/<app name>.icns
+#     <icon png>             square PNG (e.g. 128 px from Resources/Icons.zip, extracted by the makefile): Contents/Resources/<app name>.icns,
+#                            unless .github/build/resources/<app name>-macos.png exists (made for macOS, used instead)
 #     <document extensions>  space-separated, e.g. "ffs_gui ffs_batch": the app opens them from Finder (wxApp::MacOpenFiles); the app
 #                            owns them (LSHandlerRank Owner) unless an extension ends in ":Alternate", e.g. "ffs_batch:Alternate"
 #     <resources folder>     copied into Contents/Resources (FreeFileSync/Build/Resources), plus Animal.dat from .github/build/resources;
@@ -33,7 +34,9 @@ if [ -n "$resources" ]; then
     [ -f "$bundle/Contents/Resources/Animal.dat" ] || cp "$repoRoot/.github/build/resources/Animal.dat" "$bundle/Contents/Resources/"
 fi
 
-# icon: an .iconset from the PNG in the sizes iconutil wants (larger ones scaled up from the source)
+# icon: an .iconset in the sizes iconutil wants, from .github/build/resources/<app name>-macos.png (1024 px, in Apple's icon grid: see
+# the README there) when the repository has one for this app, else from <icon png> (larger sizes scaled up from it)
+[ -f "$repoRoot/.github/build/resources/$appName-macos.png" ] && iconPng="$repoRoot/.github/build/resources/$appName-macos.png"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 iconset="$work/$appName.iconset"
