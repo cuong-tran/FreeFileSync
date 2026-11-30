@@ -285,7 +285,9 @@ TEST_CASE(windowsEscapeCommandArg)
 {
     /*  escapeCommandArg() through cmd.exe to a program that prints the arguments it gets (zen_test --print-args, see main.cpp): each
         must arrive byte for byte. The program is a copy in a folder whose name needs quoting and escaping as well.  */
-    const Zstring exeDir = appendPath(testDir, "dir with blanks & (parens) 50% !x!");
+    //Wine's cmd.exe (its own implementation) doesn't find a program whose name has a % taken out of the quotes ("...\"^%\"..."); Windows' does
+    const Zstring exeDir = appendPath(testDir, wineLacks("a program name with \"^%\" for cmd.exe (Wine's cmd.exe)") ?
+                                      "dir with blanks & (parens) !x!" : "dir with blanks & (parens) 50% !x!");
     createDirectory(exeDir);
     const Zstring exePath = appendPath(exeDir, "zen test.exe");
     CHECK_NO_THROW(copyNewFile(getProcessPath(), exePath, nullptr));
