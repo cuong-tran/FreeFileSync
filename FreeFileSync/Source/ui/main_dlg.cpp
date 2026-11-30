@@ -1318,7 +1318,16 @@ void MainDialog::setGlobalCfgOnInit(const GlobalConfig& globalCfg)
     //caveat: set/get language asymmmetry! setLanguage(globalCfg.programLanguage); //throw FileError
     //we need to set language before creating this class!
 
+#if defined ZEN_MAC
+    /*  macOS' fonts and controls take more points than GTK's take pixels: at 900 x 600 the folder path boxes are about 150 points
+        wide and paths are cut (docs/MAC_TEST_REPORT.md, F10). Larger default, up to 90% of the screen; centered, as before  */
+    const wxRect workArea = wxDisplay(this).GetClientArea();
+    const wxSize defaultSize(std::min(dipToWxsize(1400), workArea.width  * 9 / 10),
+                             std::min(dipToWxsize(880),  workArea.height * 9 / 10));
+    WindowLayout::setInitial(*this, {layout.mainDlg.size, layout.mainDlg.pos, layout.mainDlg.isMaximized}, defaultSize);
+#else
     WindowLayout::setInitial(*this, {layout.mainDlg.size, layout.mainDlg.pos, layout.mainDlg.isMaximized}, {dipToWxsize(900), dipToWxsize(600)} /*defaultSize*/);
+#endif
 
     //set column attributes
     m_gridMainL   ->setColumnConfig(convertColAttributes(layout.fileColumnAttribsLeft,  getFileGridDefaultColAttribsLeft()));
