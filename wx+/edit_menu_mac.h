@@ -15,4 +15,12 @@ void setNativeUndoRedoActions(void* nsMenu, int posUndo, int posRedo);
 //while a text field has the focus, Cmd+X/C/V/A/Z and Cmd+Shift+Z go to the menu bar first, before buttons whose label mnemonic
 //wxOSX turned into the same Cmd+letter key equivalent (e.g. "&Versioning" = Cmd+V); once per process
 void giveTextFieldsEditShortcuts();
+
+//image buttons (the image holds the text, if any) get their tooltip's first line, without a shortcut hint such as " (F5)", as their
+//accessibility name; else VoiceOver says just "button" (docs/MAC_TEST_REPORT.md, F18); once per process
+void nameImageButtonsForAccessibility();
+
+//accessibility name of a button (wxAnyButton::GetHandle(), an NSButton) whose text is drawn into its image; takes precedence over the
+//tooltip (nameImageButtonsForAccessibility())
+void nameButtonForAccessibility(void* nsButton, const char* nameUtf8);
 }

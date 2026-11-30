@@ -2505,7 +2505,7 @@ bool fff::showCrashReportNotice(wxWindow* parent)
                                                    "the program version and the operating system version. "
                                                    "No file lists, log files or synchronization settings are sent, and file paths are removed from error messages.") + L"\n\n" +
                                                  _("You can change this later in the options.")).
-                           setCheckBox(sendReports, _("Send crash reports")));
+                           setCheckBox(sendReports, _("&Send crash reports")));
     setCrashReportingConsent(sendReports ? CrashReportConsent::given : CrashReportConsent::revoked);
     return sendReports;
 }
