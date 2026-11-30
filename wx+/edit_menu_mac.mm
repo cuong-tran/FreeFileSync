@@ -88,8 +88,8 @@ void zen::macos::nameImageButtonsForAccessibility()
         if (button.title.length > 0 || button.toolTip.length == 0 || objc_getAssociatedObject(button, &nameFromTextKey))
             return; //AppKit names it after its title; named after its text (nameButtonForAccessibility()): shorter, as seen
         NSString* name = [button.toolTip componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet].firstObject;
-        //without a shortcut hint: "Start comparison (F5)", "Swap sides (Ctrl+Tab)", "New (Ctrl+N)"
-        name = [name stringByReplacingOccurrencesOfString:@"\\s*\\((F[0-9]+|Ctrl\\+|Alt\\+|Shift\\+|Cmd\\+)[^)]*\\)\\s*$"
+        //without a shortcut hint: "Start comparison (F5)", "Swap sides (Ctrl+Tab)", "New (\u2318N)"
+        name = [name stringByReplacingOccurrencesOfString:@"\\s*\\((F[0-9]+|Ctrl\\+|Alt\\+|Shift\\+|Cmd\\+|[\u2318\u2303\u2325\u21e7])[^)]*\\)\\s*$"
                                                withString:@"" options:NSRegularExpressionSearch range:NSMakeRange(0, name.length)];
         if (name.length > 0)
             button.cell.accessibilityLabel = name;
