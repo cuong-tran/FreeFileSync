@@ -24,12 +24,14 @@ Running log for the multi-platform port. The plan is in [`docs/PORTING_PLAN.md`]
 | M3 macOS | Fixes from the first test on a real Mac (`docs/MAC_TEST_REPORT.md` on branch `mac-test-report`) | done, merged as [#14](https://github.com/cuong-tran/FreeFileSync/pull/14) (squash, `a108fff`) | `5b2dbe1..mac-test-fixes` | review by a separate reviewer session on the PR: 11 findings, all fixed; branch rewritten once to drop 8 stray `.d` files (owner's instruction) |
 | Review | [#14](https://github.com/cuong-tran/FreeFileSync/pull/14) `mac-test-fixes` (fixed by another session of the owner's) | review loop finished at `c06fbaf` (after a second pass for fixes from testing on a real Mac): 5 rounds, 14 findings (13 fixed, 1 withdrawn), all checks green, no conflicts. GitHub refused the approval (same account as the author); a comment on the PR stands in for it. Not merged by this session | | |
 | M4 Windows | 1. Toolchain and dependency cross builds | done, merged into `dev` from [#16](https://github.com/cuong-tran/FreeFileSync/pull/16) (`eea4aac`) after all checks passed | `7b09b27..cf21eba` plus CI fixes `e9b1289`, `6671a39`, `8e7b699`, `da501a6`, `86643a6`, `61cfd6f`, `21fdca3`; review fixes `3220dc5^..7b9ca8f` | two reviews (Opus, high), 11 findings: all fixed |
-| M4 Windows | 2. `zen` core with UTF-16 boundary and long paths | in progress (Windows engineer) | | |
+| M4 Windows | 2. `zen` core with UTF-16 boundary and long paths | in review: [#18](https://github.com/cuong-tran/FreeFileSync/pull/18) (draft into `dev`) green at `0d463a7`; fixes for the first review in progress at the pause | `2012488`, merge `4c87e76`, fixes `e2faedc`, `f1119a2`, `ba72e98`, `104cc69`, docs `0d463a7` | first review (Opus, high): 8 findings, 2 important; fixes coded, not yet reviewed |
 | M3 macOS | Remaining findings of the first real-Mac test (F4 assert, F9, F10, F11, F13, F16, F18) | done, merged as [#17](https://github.com/cuong-tran/FreeFileSync/pull/17) (squash, `3e3821e`) after all checks passed, with the owner's OK | `9d3dab8..6fd877b` | two reviews (Opus, high), 9 findings: 7 fixed, 2 kept |
 
-## Paused (lifted 2026-11-30)
+## Paused
 
-M4 (Windows) is paused by the owner (2026-11-25) until the Mac test findings are dealt with. The Mac test fixes are merged ([#14](https://github.com/cuong-tran/FreeFileSync/pull/14)). On 2026-11-30 the owner asked to continue with a team of sessions; the team was set up (see Team), held briefly at the owner's request, and started the same day: the Windows engineer on M4 step 1, the macOS engineer on the remaining Mac test findings.
+Paused by the owner on 2026-11-30 for a two-day break; both engineer sessions are idle and have written a "Status at pause" section into their hand-over notes in the shared notes folder (`m4-step2-windows-report.md`, `mac-eng-report-2026-11-30.md`). To resume: the owner says go; the coordinator re-reads those notes and PR #18, has the step 2 review fixes (findings below) checked by a second review, merges #18 into `dev` once green, and starts M4 step 3 (directory watcher, recycle bin, shutdown, sockets). The macOS engineer has no assigned work; candidates are in Open issues (VoiceOver for `zen::Grid`, RealTimeSync dependency files, CONTRIBUTING.md notes).
+
+Earlier pause (2026-11-25, before M4) was lifted on 2026-11-30, when the owner restarted the work with a team of sessions.
 
 ## Team
 
@@ -130,6 +132,9 @@ No Windows machine is available (the Parallels entries in the home folder point 
 | 2026-11-30 | Mac icons are 1024 px PNGs in Apple's icon grid, made from the source zip's `Icons.zip` 128 px images with xBRZ (`.github/build/make-mac-icon.mm`, `.github/build/resources/<app>-macos.png`) | No larger source in the repository; nothing from the official binaries; macOS 26+ puts icons that don't fill the grid on a plate (F13). |
 | 2026-11-30 | DMGs stay HFS+ in UDZO, made with `hdiutil -quiet`; disk images are detached by their own device, and only devices that `diskutil` reports as "Disk Image" are ever ejected | `diskutil image` makes only APFS or FAT, and APFS images on macOS 13.3 could not be proven; ejecting by mount point leaked attached images, and a name match alone could reach a real drive on the runner (F16, review). |
 | 2026-11-30 | macOS image buttons get accessibility labels (drawn text, else the tooltip without shortcut hint); Compare and Synchronize are named "label, variant" | Overriding `accessibilityLabel` made AppKit drop titled buttons' names (F18). |
+| 2026-11-30 | Windows path comparison uses Windows' own case table (BMP, ordinal, no normalization), so σ and ς differ there | Matches how NTFS sees names; a sync between two Windows folders must agree with the file system. |
+| 2026-11-30 | Windows: `Zstring` stays UTF-8; paths reach Win32 only through `toWinApiPath()` (UTF-16, `\\?\` or `\\?\UNC\` for absolute paths) | One conversion point; long paths without the manifest. Names with unpaired UTF-16 surrogates (valid on NTFS) cannot be represented and must fail with an error. |
+| 2026-11-30 | Work paused by the owner for two days | |
 
 ## Needed from the repository owner
 
@@ -382,3 +387,18 @@ Result of the step: `FFS_TARGET=win-x86_64` builds all libraries on Linux from a
 | 7 | Second review: the disk to eject is not checked to be a disk image | nit | fixed in `56a34d4` |
 | 8 | Second review: an attached but unmounted image is not found | nit | fixed in `56a34d4` |
 | 9 | Second review: "(F11)" hint on macOS | nit | fixed in `6fd877b`: dropped |
+
+### M4 step 2 (`dev..0d463a7`, Opus reviewer, high effort)
+
+Result of the step at `0d463a7`: every core `zen/` file compiles for Windows (probe 29 compile, 0 fail); `Tests/zen` on windows-2025 34 cases, 1673 checks, 0 failures; under Wine 9.0 1622 checks, 0 failures, 7 parts skipped (Wine lacks `CreateSymbolicLinkW`, background priority mode, case-only renames on its host file system); directory watcher and recycle bin are counted `NOT_PORTED_YET_TEST_CASE` on Windows. In CrossOver on the owner's Mac the traverser's NFC/NFD test fails because the bottle lives on APFS, which merges the two spellings (not a zen issue).
+
+| # | Finding | Severity | Outcome |
+|---|---|---|---|
+| 1 | `escapeCommandArg` escapes `"` as `\"`, which cmd.exe ignores: a remote file name with `"` in an "Open with" command runs arbitrary commands; `%VAR%` in paths is expanded | important | fix coded at the pause, to be reviewed; needs a round-trip test through cmd.exe |
+| 2 | New Windows behavior untested on windows-2025 (read-only delete, attribute copy, junctions, `toWinApiPath`, escaping) | important | fix coded at the pause, to be reviewed |
+| 3 | Partial copy left read-only when closing fails | nit | fix coded at the pause |
+| 4 | `timetToNativeFileTime` overflows and wraps; 1601-01-01 becomes FILETIME 0 ("unchanged") | nit | fix coded at the pause |
+| 5 | `shutdown.cpp` falls into the Linux `systemctl` branch on Windows | nit | fix coded at the pause |
+| 6 | Inheritable handles of `consoleExecute` leak into concurrent `CreateProcess` calls | nit | fix coded at the pause |
+| 7 | Replacing a read-only file fails on Windows | nit | fix coded at the pause |
+| 8 | `wineLacks()` calls Win32 in test code | nit | fix coded at the pause |
