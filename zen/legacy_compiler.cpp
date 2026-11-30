@@ -5,6 +5,7 @@
 // *****************************************************************************
 
 #include "legacy_compiler.h"
+#include "build_info.h"
 #include <cassert>
 #include <charconv>
 /*  1. including <charconv> in header file blows up VC++:
@@ -34,7 +35,11 @@ namespace
     - characters after the number are ignored (like fromChars() does with the end pointer of from_chars())           */
 bool fromCharsFallback(const char* first, const char* last, double& num)
 {
+#if defined ZEN_WIN //UCRT: the same with its own names (libc++ on Windows has the real from_chars: used only when forced, by the tests)
+    static const _locale_t cLocale = ::_create_locale(LC_ALL, "C"); //never freed: used until process exit
+#else
     static const locale_t cLocale = ::newlocale(LC_ALL_MASK, "C", nullptr); //never freed: used until process exit
+#endif
     if (!cLocale || first == last)
         return false;
 
@@ -53,7 +58,11 @@ bool fromCharsFallback(const char* first, const char* last, double& num)
     const std::string buf(first, last); //strtod needs a null-terminated string
     char* endPtr = nullptr;
     errno = 0;
+#if defined ZEN_WIN
+    const double val = ::_strtod_l(buf.c_str(), &endPtr, cLocale);
+#else
     const double val = ::strtod_l(buf.c_str(), &endPtr, cLocale);
+#endif
     if (endPtr == buf.c_str())
         return false;
     if (errno == ERANGE && (val == 0 || std::isinf(val)))

@@ -375,7 +375,7 @@ TEST_CASE(fileAccessPermissions)
         return;
 
     using fs::perms;
-    auto getPerms = [](const Zstring& itemPath) { return fs::status(toPath(itemPath)).permissions() & perms::mask; };
+    [[maybe_unused]] auto getPerms = [](const Zstring& itemPath) { return fs::status(toPath(itemPath)).permissions() & perms::mask; }; //not on Windows
 
     const Zstring source = appendPath(testDir, "source");
     const Zstring target = appendPath(testDir, "target");

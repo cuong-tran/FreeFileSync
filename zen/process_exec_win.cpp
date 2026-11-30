@@ -36,12 +36,14 @@ Zstring zen::escapeCommandArg(const Zstring& arg)
         else
         {
             if (c == '"')
-                output.append(backslashes + 1, '\\'); //double the backslashes before a quote, and escape the quote
+                for (size_t i = 0; i < backslashes + 1; ++i) //double the backslashes before a quote, and escape the quote
+                    output += '\\';
             backslashes = 0;
         }
         output += c;
     }
-    output.append(backslashes, '\\'); //backslashes before the closing quote are doubled
+    for (size_t i = 0; i < backslashes; ++i) //backslashes before the closing quote are doubled
+        output += '\\';
     output += '"';
     return output;
 }
