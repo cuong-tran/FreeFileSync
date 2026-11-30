@@ -44,6 +44,22 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/$appName.icns"
 
+# languages: those of Resources/Languages.zip (the "locale:" of each .lng header) as Apple's localization ids, so that the text AppKit
+# shows itself (text field context menus, ...) follows the system language when the app has it, as the app's own texts do by default
+localizations="<string>en</string>"
+if [ -f "$bundle/Contents/Resources/Languages.zip" ]; then
+    for locale in $(unzip -p "$bundle/Contents/Resources/Languages.zip" '*.lng' | tr -d '\r' | sed -nE 's/^[[:space:]]*locale:[[:space:]]*([A-Za-z_]+)[[:space:]]*$/\1/p' | sort -u); do
+        case "$locale" in
+            zh_CN) locale=zh-Hans ;;
+            zh_TW) locale=zh-Hant ;;
+            no)    locale=nb ;;
+            pt)    locale=pt-PT ;;
+            *)     locale="${locale//_/-}" ;;
+        esac
+        localizations+="<string>$locale</string>"
+    done
+fi
+
 docTypes=""
 for ext in $docExts; do
     rank=Owner
@@ -64,6 +80,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleLocalizations</key><array>$localizations</array>
     <key>CFBundleExecutable</key><string>$appName</string>
     <key>CFBundleIconFile</key><string>$appName.icns</string>
     <key>CFBundleIdentifier</key><string>$bundleId</string>

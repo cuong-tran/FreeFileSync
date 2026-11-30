@@ -13,6 +13,10 @@
 #include <wx/mstream.h>
 #include <wx/uilocale.h>
 #include "parse_lng.h"
+#if defined ZEN_MAC
+    #include <wx/app.h>
+    #include "localization_mac.h"
+#endif
 
 using namespace zen;
 using namespace fff;
@@ -389,12 +393,18 @@ void fff::setLanguage(wxLanguage lng) //throw FileError
     //(try to) retrieve language file
     std::string lngStream;
     Zstring lngFileName;
+#if defined ZEN_MAC
+    std::string lngLocale;
+#endif
 
     for (const TranslationInfo& e : getAvailableTranslations())
         if (e.languageID == lng)
         {
             lngStream   = e.lngStream;
             lngFileName = e.lngFileName;
+#if defined ZEN_MAC
+            lngLocale = e.locale;
+#endif
             break;
         }
 
@@ -435,11 +445,29 @@ void fff::setLanguage(wxLanguage lng) //throw FileError
         {"&OK",     _("OK")},     //for wxTextEntryDialog
         {"&Cancel", _("Cancel")}, //=> shouldn't use accelerator keys!
     };
+#if defined ZEN_MAC
+    //application menu, Window menu and Edit menu items, which wxOSX creates with its own translatable strings (docs/MAC_TEST_REPORT.md, F9)
+    if (!lngStream.empty())
+        for (const WxMenuTranslationMac& e : wxMenuTranslationsMac)
+            if (e.locale == lngLocale)
+                transMapping.emplace(e.original, utfTo<std::wstring>(std::string_view(e.translation)));
+#endif
+#if defined ZEN_MAC
+    //a fresh catalog list: else the previous language's catalog stays loaded when switching to English (for which none is added), and the
+    //application, Edit and Window menus stay in that language
+    wxTranslations::Set(new wxTranslations() /*pass ownership, deletes the old one*/);
+#endif
     wxTranslations& wxtrans = *wxTranslations::Get(); //*assert* creation by localizationInit()!
     wxtrans.SetLanguage(lng); //!= wxLocale's language, which could be wxLANGUAGE_DEFAULT
     wxtrans.SetLoader(new MemoryTranslationLoader(lng, std::move(transMapping)));
     [[maybe_unused]] const bool catalogAdded = wxtrans.AddCatalog(wxString());
     assert(catalogAdded || lng == wxLANGUAGE_ENGLISH_US);
+#if defined ZEN_MAC
+    //wxOSX names the Window menu after this when a menu bar is installed the first time, which happens before the window's constructor
+    //ends; it puts the Window menu before the menu with the Help menu's title (else last), and gives that one the system's search field
+    wxApp::s_macWindowMenuTitleName = wxGETTEXT_IN_CONTEXT("macOS menu name", "Window");
+    wxApp::s_macHelpMenuTitleName = _("&Help"); //as in the menu bars of both apps
+#endif
 }
 
 

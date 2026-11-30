@@ -1134,6 +1134,19 @@ imgFileManagerSmall_([]
     Bind(wxEVT_MENU, [this](wxCommandEvent& event) { if (!isBlockedForAppMenu()) onMenuQuit(event); /*onClose() vetoes during comparison/sync*/ else wxBell(); }, wxID_EXIT);
 
     menuEdit_ = &addEditMenu(*m_menubar, 1 /*after "File"*/); //Cmd+V, Cmd+Z, ... in text fields, also in dialogs
+
+    //About/Settings wording, Cmd shortcuts in place of F-keys (which keep working)
+    applyMacMenuConventions(*m_menubar, *this,
+    {
+        {m_menuItemShowLog,      L"Ctrl+L"},
+        {m_menuItemCompare,      L"Ctrl+R"},
+        {m_menuItemCompSettings, L"Ctrl+1"}, //the order of the three settings buttons
+        {m_menuItemFilter,       L"Ctrl+2"},
+        {m_menuItemSyncSettings, L"Ctrl+3"},
+        {m_menuItemSynchronize,  L"Ctrl+Return"},
+        {m_menuItemHelp,         L"Ctrl+?"},
+        {m_menuItemAbout,        L""},
+    });
 #endif
 
     //calculate witdh of folder pair manually (if scrollbars are visible)
