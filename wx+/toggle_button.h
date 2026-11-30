@@ -81,6 +81,11 @@ void ToggleButton::init(const wxImage& imgActive,
 
     active_ = !active_;
     setActive(!active_);
+#if defined ZEN_MAC //the caller usually draws the label into the images (e.g. the variants in ui/sync_cfg.cpp): VoiceOver would say
+    //just "button", or read the tooltip (docs/MAC_TEST_REPORT.md, F18)
+    if (const wxString label = GetLabelText(); !label.empty())
+        macos::nameButtonForAccessibility(GetHandle(), label.utf8_str());
+#endif
 }
 
 

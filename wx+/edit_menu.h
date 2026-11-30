@@ -78,6 +78,7 @@ wxMenu& addEditMenu(wxMenuBar& menuBar, size_t pos) //returns the Edit menu, own
 
     macos::setNativeUndoRedoActions(menuEdit->GetHMenu(), 0 /*posUndo*/, 1 /*posRedo*/);
     macos::giveTextFieldsEditShortcuts();
+    macos::nameImageButtonsForAccessibility(); //not about menus, but set up once per app here, too (F18)
     return *menuEdit;
 }
 

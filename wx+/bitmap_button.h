@@ -13,6 +13,9 @@
 #include "image_tools.h"
 #include "std_button_layout.h"
 #include "dc.h"
+#if defined ZEN_MAC
+    #include "edit_menu_mac.h"
+#endif
 
 namespace zen
 {
@@ -87,6 +90,9 @@ void setButtonLabel(wxAnyButton& btn, const wxImage& img, const wxString& text, 
                  stackImages(imgTxt, img, ImageStackLayout::horizontal, ImageStackAlignment::center, wxsizeToScreen(gap));
 
     setButtonLabel(btn, imgTxt, pad);
+#if defined ZEN_MAC //the text is in the image only: VoiceOver would say just "button" (docs/MAC_TEST_REPORT.md, F18)
+    macos::nameButtonForAccessibility(btn.GetHandle(), text.utf8_str());
+#endif
 }
 
 
