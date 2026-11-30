@@ -327,13 +327,16 @@ TEST_CASE(windowsEscapeCommandArg)
         return received;
     };
 
-    const std::vector<Zstring> hostileArgs
+    std::vector<Zstring> hostileArgs
     {
         "plain", "with blank", "  ", "\t", "\"", "a\"b", "\"\"", "x\"&echo INJECTED&\".txt", "\"&echo INJECTED&\"",
         "&", "|", "^", "^^", "<>", "( )", "!", "!PATH!", "%PATH%", "%ZEN_TEST_VAR%", "%", "%%", "50% off", "a%b%c", "^%PATH^%",
         "\"%PATH%\"", ";,=", "a\\", "a\\\\", "\\\"", "a\\\"b", "C:\\dir with blank\\", "\\\\server\\share\\",
         "d\xC3\xA9j\xC3\xA0 vu", "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", "\xF0\x9F\x98\x80", "",
     };
+    //Wine's cmd.exe keeps the caret of ^% and expands %VAR% where Windows' cmd.exe doesn't: those arguments only on Windows
+    if (wineLacks("arguments with % through cmd.exe (Wine's cmd.exe keeps ^ before % and expands %VAR% after an escaped quote)"))
+        std::erase_if(hostileArgs, [](const Zstring& arg) { return contains(arg, '%'); });
     for (const Zstring& arg : hostileArgs)
         try
         {
