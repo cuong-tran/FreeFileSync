@@ -182,6 +182,16 @@ The makefiles choose the platform in `FreeFileSync/Source/platform.mk`, which bo
 
 When something compiles with libstdc++ but not with libc++, the usual causes are a missing `#include` that libstdc++ happened to provide transitively, and integer types that differ between the libraries (`std::chrono` durations use `long long` in libc++ and `long` in libstdc++). Fix the source in standard form; for a library feature libc++ lacks, add a fallback to `zen/legacy_compiler.h` keyed on its `__cpp_lib_*` macro rather than on the compiler name.
 
+### Windows libraries
+
+The Windows port (M4 of [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md)) is cross-compiled on an x86_64 Linux host with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) (clang, lld and libc++ for Windows x64 with the UCRT); no Windows machine is needed to build, and Wine or a Windows computer runs the result. So far the libraries build; FreeFileSync itself does not compile for Windows yet. On Linux (Debian or Ubuntu packages: `make cmake pkg-config perl patch curl xz-utils bzip2`):
+
+```bash
+FFS_TARGET=win-x86_64 .github/build/build.sh
+```
+
+This downloads the pinned llvm-mingw release (`fetch-llvm-mingw.sh`, checked against its SHA-256 in `common.sh`) into `.build/toolchains`, then builds static zlib, OpenSSL, libssh2, libidn2, libcurl and wxWidgets (wxMSW) with it into `.build/deps/win-x86_64`, about 15 minutes on 4 cores. The toolchain's `x86_64-w64-mingw32-*` tools are used whatever `CC` and `CXX` say; `FFS_LLVM_MINGW=<folder>` points at an llvm-mingw of one's own instead. libcurl verifies server certificates against the Windows certificate store as it is (`--enable-ca-native`; roots Windows downloads only on demand are covered by the app's `Resources/cacert.pem`). `.github/build/windows-report.sh toolchain` reports what the toolchain supports, `windows-report.sh zen-compile .build/deps/win-x86_64` compiles every zen source for Windows (it fails until M4 step 2 has ported `zen/`), and `windows-report.sh check-exe .build/deps/win-x86_64 windows-check.exe` builds a small console program that links all libraries statically and checks at run time that they work (`wine windows-check.exe`). Details and the CI workflow (`windows-build.yml`) are in [.github/build/README.md](.github/build/README.md#windows).
+
 ### Crash reporting
 
 The apps report crashes with [sentry-native](https://github.com/getsentry/sentry-native) when built with `FFS_SENTRY=1`; the default build compiles the empty implementation and contains no reporting code (same shape as Musikku's `crashlytics`/`crashlytics-empty` modules). The interface is `zen/crash_report.h`, implemented by `zen/crash_report_sentry.cpp` and `zen/crash_report_none.cpp`; `FreeFileSync/Source/crash_report_init.h` starts it in both apps, and `zen/crash_scrub.*` removes paths, user and host name from report texts. What is sent and how users turn it off is in the [README](README.md#crash-reporting).

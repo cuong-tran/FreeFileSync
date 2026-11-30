@@ -13,6 +13,8 @@ set -euo pipefail
 # shellcheck source=./common.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
+[[ "$FFS_TARGET" != win-* ]] || die "sentry-native is not built for Windows yet (M4 step 5 of docs/PORTING_PLAN.md)"
+
 SENTRY_NATIVE_VERSION="${1:-${SENTRY_NATIVE_VERSION:-0.17.6}}"
 NAME="sentry-$SENTRY_NATIVE_VERSION" # source folder and stamp; check_name allows one dash only
 check_name "$NAME"
@@ -83,7 +85,7 @@ cmake -S "$SOURCE_DIR/$NAME" -B "$BUILD" \
     -DCRASHPAD_ZLIB_SYSTEM=ON \
     -DCURL_INCLUDE_DIR="$CURL_INCLUDE" \
     -DCURL_LIBRARY="$CURL_LIB" \
-    "${TARGET_OPTIONS[@]}"
+    ${TARGET_OPTIONS[@]+"${TARGET_OPTIONS[@]}"}
 cmake --build "$BUILD" -j "$JOBS"
 cmake --install "$BUILD"
 

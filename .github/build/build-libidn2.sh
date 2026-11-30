@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Build libidn2 for macOS and install it into $FFS_DEPS_PREFIX (see common.sh). Linux uses the distribution's libidn2.
-# FreeFileSync calls libidn2 itself (zen/socket.h) and libcurl uses it for international domain names, so the macOS build
-# keeps the same IDN implementation as Linux instead of curl's --with-apple-idn, which would cover curl only.
+# Build libidn2 for macOS and Windows and install it into $FFS_DEPS_PREFIX (see common.sh). Linux uses the distribution's libidn2.
+# FreeFileSync calls libidn2 itself (zen/socket.h) and libcurl uses it for international domain names, so the macOS and Windows
+# builds keep the same IDN implementation as Linux instead of curl's --with-apple-idn or --with-winidn, which would cover curl only.
 # A static library for one architecture, with the part of libunistring it needs built in and without gettext, so it has
-# no dependency outside the SDK (Homebrew's libunistring and gettext exist for the host architecture only).
+# no dependency outside the SDK (Homebrew's libunistring and gettext exist for the host architecture only) or outside
+# the mingw-w64 sysroot on Windows.
 # Usage: build-libidn2.sh [version]   (or set LIBIDN2_VERSION)
 set -euo pipefail
 # shellcheck source=./common.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
-[ "$FFS_TARGET" != linux ] || die "build-libidn2.sh is for macOS targets; Linux builds use the distribution's libidn2"
+[ "$FFS_TARGET" != linux ] || die "build-libidn2.sh is for macOS and Windows targets; Linux builds use the distribution's libidn2"
 
 LIBIDN2_VERSION="${1:-${LIBIDN2_VERSION:-2.3.8}}"
 NAME="libidn2-$LIBIDN2_VERSION"
