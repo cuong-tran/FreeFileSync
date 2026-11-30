@@ -35,10 +35,12 @@ if [ "$FFS_TARGET" = linux ]; then
 elif [ "$FFS_TARGET" = win-x86_64 ]; then
     # Windows: a static library, cross-compiled with llvm-mingw; the same protocols and dependencies as on macOS, zlib from the
     # prefix. Certificates: OpenSSL verifies servers against the Windows certificate store (--enable-ca-native, curl's
-    # CURLSSLOPT_NATIVE_CA as default, which loads the ROOT store through CryptoAPI). That is the counterpart of macOS's
-    # --with-apple-sectrust: roots stay current with Windows Update, and roots an administrator or company deployed are
-    # trusted as in other Windows programs. No CA bundle path of the build machine is compiled in; a CURLOPT_CAINFO the app
-    # sets (upstream passes Resources/cacert.pem for Google Drive) is searched in addition to the store.
+    # CURLSSLOPT_NATIVE_CA as default), the counterpart of macOS's --with-apple-sectrust: curl copies the ROOT store's
+    # certificates, as they are at that moment, into OpenSSL, so roots an administrator or company deployed are trusted as in
+    # other Windows programs. It does not trigger Windows' on-demand download of missing roots (only CryptoAPI's own chain
+    # building does), so a root that Windows hasn't fetched yet is unknown to it: Resources/cacert.pem, which the app passes as
+    # CURLOPT_CAINFO (libcurl/curl_wrap.cpp, for Google Drive), is searched in addition and covers that gap, so the Windows
+    # package has to keep shipping it. No CA bundle path of the build machine is compiled in.
     # Schannel, WinIDN and LDAP (wldap32) stay off, so that every platform uses OpenSSL and libidn2.
     # PKG_CONFIG with --static: configure's link tests need the libraries' private dependencies (the static libcrypto needs
     # ws2_32, gdi32 and crypt32; libssh2 needs libcrypto and zlib), which plain "pkg-config --libs" leaves out.
