@@ -6688,7 +6688,11 @@ void MainDialog::setGridViewType(GridViewType vt)
     //if (m_bpButtonViewType->isActive() == value) return; support polling -> what about initialization?
 
     m_bpButtonViewType->setActive(vt == GridViewType::action);
+#if defined ZEN_MAC //no "(F11)": macOS gives F11 to Show Desktop by default
+    m_bpButtonViewType->SetToolTip(vt == GridViewType::action ? _("Action") : _("Difference"));
+#else
     m_bpButtonViewType->SetToolTip((vt == GridViewType::action ? _("Action") : _("Difference")) + L" (F11)");
+#endif
 
     //toggle display of sync preview in middle grid
     filegrid::setViewType(*m_gridMainC, vt);
