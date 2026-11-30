@@ -85,7 +85,7 @@ cmake -S "$SOURCE_DIR/$NAME" -B "$BUILD" \
     -DCRASHPAD_ZLIB_SYSTEM=ON \
     -DCURL_INCLUDE_DIR="$CURL_INCLUDE" \
     -DCURL_LIBRARY="$CURL_LIB" \
-    "${TARGET_OPTIONS[@]}"
+    ${TARGET_OPTIONS[@]+"${TARGET_OPTIONS[@]}"}
 cmake --build "$BUILD" -j "$JOBS"
 cmake --install "$BUILD"
 
