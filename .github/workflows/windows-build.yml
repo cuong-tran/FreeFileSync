@@ -111,7 +111,7 @@ jobs:
           for file in "$prefix"/lib/*.a; do
             formats="$("$objdump" -f "$file" | sed -n 's/.*file format //p' | sort -u | tr '\n' ' ')"
             echo "    $(basename "$file"): $formats" >> manifest.txt
-            [ "$formats" = "coff-x86-64 " ] || { echo "::error::$file holds objects of format $formats"; exit 1; }
+            [[ -n "$formats" && "$formats" =~ ^((pe|coff)-x86-64\ )+$ ]] || { echo "::error::$file holds objects of format $formats"; exit 1; }
             if grep -qaF -e "$GITHUB_WORKSPACE" -e "/home/runner" "$file"; then
               echo "::error::$file contains a path of the build machine:"; grep -aoF -e "$GITHUB_WORKSPACE" -e "/home/runner" "$file" | sort | uniq -c; exit 1
             fi

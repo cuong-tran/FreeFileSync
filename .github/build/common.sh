@@ -281,12 +281,13 @@ verify_target_arch() {
     local file archs minos
     if [ "$FFS_TARGET" = win-x86_64 ]; then
         # Windows: every member of a static library is a regular x86-64 COFF object (no host object, no import library member
-        # of a DLL, which llvm-objdump shows as "COFF-import-file-x86-64")
+        # of a DLL, which llvm-objdump shows as "COFF-import-file-x86-64"); llvm-objdump names the format "pe-x86-64" or, in
+        # older versions, "coff-x86-64"
         for file in "$@"; do
             [ -f "$file" ] || die "verify_target_arch: $file does not exist"
             archs="$("$AUTOCONF_HOST-objdump" -f "$file" | sed -n 's/.*file format //p' | sort -u | tr '\n' ' ')" ||
                 die "verify_target_arch: objdump cannot read $file"
-            [ "$archs" = "coff-x86-64 " ] || die "$file contains objects of format '$archs', not only coff-x86-64"
+            [[ -n "$archs" && "$archs" =~ ^((pe|coff)-x86-64\ )+$ ]] || die "$file contains objects of format '$archs', not only x86-64 COFF"
             log "$(basename "$file"): $archs"
         done
         return 0
