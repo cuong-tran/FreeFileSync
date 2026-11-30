@@ -107,7 +107,7 @@ Each step is one coding task, followed by review, fixes, a commit and a push.
 2. `zen` core with UTF-16 boundary and long paths: tests under Wine and on a Windows runner.
 3. `zen` features: watcher, recycle bin, shutdown, sockets.
 4. `afs/native`, `base/`, paths, engine and `Tests/sync`.
-5. `wx+/`, `ui/`, resources (icon, manifest, version info), zip package, Sentry with PDB upload.
+5. `wx+/`, `ui/`, resources (icon, manifest, version info), zip package, Sentry with PDB upload. The package must ship `Resources/cacert.pem`: libcurl reads the Windows ROOT store as it is (`--enable-ca-native` through OpenSSL does not trigger Windows' on-demand root download), and the file covers roots Windows has not fetched yet.
 
 ### M5 Engine library
 Move the wx types out of `config.h`, `localization.*` and `icon_buffer.*`; build `libffs_engine` without wx; point `Tests/sync` at it.
