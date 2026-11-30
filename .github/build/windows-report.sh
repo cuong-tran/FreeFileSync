@@ -188,9 +188,16 @@ zen_compile() {
     echo "== $ok compile, ${#failed[@]} fail${failed[*]:+: ${failed[*]}}"
     if [ ${#failed[@]} -gt 0 ]; then
         echo
-        echo "== Work list: first error per file"
+        # the first error located in the file itself (the one to fix there) and, if one comes earlier, the first one from a
+        # shared header (which every file including it repeats)
+        echo "== Work list: first error per file (in the file itself; [header] first error from an included header)"
+        local errors own shared
         for file in "${failed[@]}"; do
-            echo "  $file: $(grep -m1 'error:' "$workDir/$(basename "$file").log" | sed -E 's|^'"$ROOT"'/||; s|^\./||')"
+            errors="$(grep 'error:' "$workDir/$(basename "$file").log" | sed -E 's|^'"$ROOT"'/||; s|^\./||')"
+            own="$(grep -m1 -F "$file:" <<<"$errors")"
+            shared="$(grep -m1 -vF "$file:" <<<"$errors")"
+            echo "  $file: ${own:-(none in the file itself)}"
+            [ -z "$shared" ] || [ "$(grep -m1 . <<<"$errors")" = "$own" ] || echo "      [header] $shared"
         done
         echo
         echo "== Work list: missing headers (header: files whose compile stops there)"
