@@ -9,6 +9,8 @@
 #include "file_error.h"
 #include "serialize.h" //IoCallback
 #if defined ZEN_WIN
+    #include <algorithm> //std::clamp
+    #include <limits>
     #include "basic_math.h" //intDivFloor
     #include "win.h" //FILETIME
 #else
@@ -39,7 +41,13 @@ inline time_t nativeFileTimeToTimeT(const FILETIME& ft) //follow File Explorer: 
 }
 inline FILETIME timetToNativeFileTime(time_t utcTime)
 {
-    const uint64_t ticks = static_cast<uint64_t>(static_cast<int64_t>(utcTime) * impl::fileTimeTicksPerSec + impl::fileTimeUnixEpoch);
+    /*  clamped to what FILETIME holds: from 1601-01-01 00:00:01 (not 00:00:00: a FILETIME of 0 means "leave unchanged" to SetFileTime())
+        up to the largest positive 64-bit value (year 30828); outside, the multiplication would overflow or wrap around  */
+    constexpr int64_t minTime = -impl::fileTimeUnixEpoch / impl::fileTimeTicksPerSec + 1;
+    constexpr int64_t maxTime = (std::numeric_limits<int64_t>::max() - impl::fileTimeUnixEpoch) / impl::fileTimeTicksPerSec;
+    const int64_t clampedTime = std::clamp<int64_t>(utcTime, minTime, maxTime);
+
+    const uint64_t ticks = static_cast<uint64_t>(clampedTime * impl::fileTimeTicksPerSec + impl::fileTimeUnixEpoch);
     return {.dwLowDateTime = static_cast<DWORD>(ticks), .dwHighDateTime = static_cast<DWORD>(ticks >> 32)};
 }
 #else

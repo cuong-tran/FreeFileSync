@@ -439,7 +439,29 @@ void moveAndRenameFileSub(const Zstring& pathFrom, const Zstring& pathTo, bool r
     /*  MoveFileEx() without MOVEFILE_COPY_ALLOWED: renames on the same volume, fails with ERROR_NOT_SAME_DEVICE across volumes;
         without MOVEFILE_REPLACE_EXISTING it fails if the target exists, which makes "don't replace" atomic (unlike rename() above).
         A rename that changes the case of the name only is a rename of the item onto itself, which works either way.   */
-    if (!::MoveFileExW(toWinApiPath(pathFrom).c_str(), toWinApiPath(pathTo).c_str(), replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0))
+    const std::wstring pathFromW = toWinApiPath(pathFrom);
+    const std::wstring pathToW   = toWinApiPath(pathTo);
+    bool moved = ::MoveFileExW(pathFromW.c_str(), pathToW.c_str(), replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0);
+
+    /*  rename() replaces a read-only target, MoveFileEx() doesn't (ERROR_ACCESS_DENIED): e.g. setFileContent() could not save a
+        configuration file the user made read-only. Remove the target's read-only attribute and retry; it is not put back after
+        the move: the target is now the source file, with the source's attributes (as with rename()). If the retry fails as
+        well, the target keeps its attribute.  */
+    if (!moved && replaceExisting && ::GetLastError() == ERROR_ACCESS_DENIED)
+        if (const DWORD attrTarget = ::GetFileAttributesW(pathToW.c_str());
+            attrTarget != INVALID_FILE_ATTRIBUTES && (attrTarget & FILE_ATTRIBUTE_READONLY) && !(attrTarget & FILE_ATTRIBUTE_DIRECTORY))
+            if (::SetFileAttributesW(pathToW.c_str(), attrTarget & ~FILE_ATTRIBUTE_READONLY))
+            {
+                moved = ::MoveFileExW(pathFromW.c_str(), pathToW.c_str(), MOVEFILE_REPLACE_EXISTING);
+                if (!moved)
+                {
+                    const DWORD ec = ::GetLastError();
+                    ::SetFileAttributesW(pathToW.c_str(), attrTarget);
+                    ::SetLastError(ec);
+                }
+            }
+
+    if (!moved)
     {
         const DWORD ec = ::GetLastError(); //copy before making other system calls!
         std::wstring errorDescr = formatSystemError("MoveFileEx", ec);
@@ -1308,17 +1330,6 @@ FileCopyResult zen::copyNewFile(const Zstring& sourceFile, const Zstring& target
     },
     fileOut.getBlockSize() /*throw FileError*/); //throw FileError, X
 
-    //the source's attributes (read-only, hidden, ...), like the mode bits on Linux and macOS: through the open handle, which keeps
-    //its write access even when the file becomes read-only; alternate data streams are not copied (yet)
-    if (const DWORD attr = sourceInfo.dwFileAttributes & copiedFileAttributes;
-        attr != 0)
-    {
-        FILE_BASIC_INFO basicInfo = {}; //zero times: "leave unchanged"
-        basicInfo.FileAttributes = attr;
-        if (!::SetFileInformationByHandle(fileOut.getHandle(), FileBasicInfo, &basicInfo, sizeof(basicInfo)))
-            THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot write file attributes of %x."), L"%x", fmtPath(targetFile)), "SetFileInformationByHandle(FileBasicInfo)");
-    }
-
     const FileIndex targetFileIdx = getFileIndex(fileOut.getStatBuffered()); //throw FileError
 
     fileOut.close(); //throw FileError
@@ -1330,6 +1341,18 @@ FileCopyResult zen::copyNewFile(const Zstring& sourceFile, const Zstring& target
         setFileTimeNative(targetFile, sourceInfo.ftLastWriteTime, ProcSymlink::follow); //throw FileError
     }
     catch (const FileError& e) { errorModTime = e; /*might slice derived class?*/ }
+
+    /*  the source's attributes (read-only, hidden, ...), the counterpart of the mode bits Linux and macOS set when they create the file:
+        last, after close(): a file that is read-only already couldn't be deleted through its handle if anything before failed.
+        A failure removes the copy, so that no file is left with the wrong attributes. Alternate data streams are not copied (yet).  */
+    if (const DWORD attr = sourceInfo.dwFileAttributes & copiedFileAttributes;
+        !::SetFileAttributesW(toWinApiPath(targetFile).c_str(), attr != 0 ? attr : FILE_ATTRIBUTE_NORMAL))
+    {
+        const DWORD ec = ::GetLastError();
+        try { removeFilePlain(targetFile); /*throw FileError*/ }
+        catch (const FileError& e) { logExtraError(e.toString()); }
+        throw FileError(replaceCpy(_("Cannot write file attributes of %x."), L"%x", fmtPath(targetFile)), formatSystemError("SetFileAttributes", ec));
+    }
 
     return
     {
