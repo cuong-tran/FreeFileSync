@@ -15,6 +15,9 @@
 #   Automation permission in a dialog that would hold up the job, and create-dmg mounts its read-write image under /Volumes,
 #   outside the job's folders (the self-hosted CI runner sets it). The hdiutil path mounts nothing outside the work folder.
 # - Afterwards the image is mounted read-only: its content is listed and both apps must pass codesign --verify --strict.
+# - macOS 27 deprecates hdiutil's create, attach, detach and convert in favor of "diskutil image" and "diskutil eject": where
+#   "diskutil image" exists, this script uses it (the hdiutil path then makes an APFS image, readable from macOS 10.13 on), else
+#   hdiutil. create-dmg calls hdiutil itself, so its deprecation warnings remain on macOS 27.
 set -euo pipefail
 [ $# -eq 2 ] || { echo "usage: $0 <folder with FreeFileSync.app and RealTimeSync.app> <output.dmg>" >&2; exit 2; }
 src="$1" out="$2"
@@ -25,11 +28,36 @@ version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$src/
 volName="FreeFileSync $version"
 volIcon="$src/FreeFileSync.app/Contents/Resources/FreeFileSync.icns"
 
+# "diskutil image" (macOS 27+) in place of the hdiutil verbs that macOS 27 deprecates
+if diskutil image info --help >/dev/null 2>&1; then haveDiskutilImage=1; else haveDiskutilImage=0; fi
+quiet() # run a command, show its output (progress lines, ...) only if it fails
+{
+    local log
+    if ! log="$("$@" 2>&1)"; then echo "$log" >&2; return 1; fi
+}
+attachImage() # <image> <mount point> readonly|readwrite: never under /Volumes, invisible in Finder
+{
+    if [ "$haveDiskutilImage" = 1 ]; then
+        quiet diskutil image attach $([ "$3" = readonly ] && echo --readOnly) --nobrowse --mountPoint "$2" "$1"
+    else
+        hdiutil attach -quiet "-$3" -nobrowse -noautoopen -noverify -mountpoint "$2" "$1"
+    fi
+}
+detachImage() # <mount point> [force]
+{
+    if [ "$haveDiskutilImage" = 1 ]; then
+        if [ "${2:-}" = force ]; then diskutil unmount force "$1" >/dev/null 2>&1 || true; fi
+        quiet diskutil eject "$1"
+    else
+        hdiutil detach -quiet ${2:+-force} "$1"
+    fi
+}
+
 work="$(mktemp -d "$(t="${TMPDIR:-/tmp}"; echo "${t%/}")/wrap-mac-dmg.XXXXXX")" # explicit template (TMPDIR without its trailing slash): macOS 27's mktemp -d ignores TMPDIR
 mountPoint=""
 cleanup()
 {
-    if [ -n "$mountPoint" ]; then hdiutil detach -force "$mountPoint" >/dev/null 2>&1 || true; fi
+    if [ -n "$mountPoint" ]; then detachImage "$mountPoint" force >/dev/null 2>&1 || true; fi
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -65,7 +93,7 @@ fi
 detachOurs()
 {
     local v
-    while IFS= read -r v; do hdiutil detach -force "$v" >/dev/null 2>&1 || true; done < <(mountedLikeImage)
+    while IFS= read -r v; do detachImage "$v" force >/dev/null 2>&1 || true; done < <(mountedLikeImage)
 }
 
 createDmg() # extra create-dmg options...
@@ -75,21 +103,30 @@ createDmg() # extra create-dmg options...
         --icon FreeFileSync.app 150 170 --icon RealTimeSync.app 330 170 --app-drop-link 510 170 \
         --hdiutil-retries 10 "$@" "$out" "$staging"
 }
-# without the Finder window layout: hdiutil alone, with the volume icon; the read-write copy is mounted inside the work folder
+# without the Finder window layout: diskutil image or hdiutil alone, with the volume icon; the read-write copy is mounted inside the
+# work folder
 hdiutilDmg()
 {
     local rw="$work/rw.dmg" rwMount="$work/rw-mnt"
     ln -s /Applications "$staging/Applications"
     cp -X "$volIcon" "$staging/.VolumeIcon.icns"
-    hdiutil create -quiet -volname "$volName" -srcfolder "$staging" -fs HFS+ -format UDRW -ov "$rw"
+    if [ "$haveDiskutilImage" = 1 ]; then
+        quiet diskutil image create from --format RAW --volumeName "$volName" "$staging" "$rw"
+    else
+        hdiutil create -quiet -volname "$volName" -srcfolder "$staging" -fs HFS+ -format UDRW -ov "$rw"
+    fi
     mkdir -p "$rwMount"
     mountPoint="$rwMount" # detached by cleanup() if a step below fails
-    hdiutil attach -quiet -readwrite -nobrowse -noautoopen -noverify -mountpoint "$rwMount" "$rw"
+    attachImage "$rw" "$rwMount" readwrite
     # kHasCustomIcon (0x0400) in the Finder flags of the volume root: bytes 8-9 of its 32-byte FinderInfo
     xattr -wx com.apple.FinderInfo 0000000000000000040000000000000000000000000000000000000000000000 "$rwMount"
-    hdiutil detach -quiet "$rwMount"
+    detachImage "$rwMount"
     mountPoint=""
-    hdiutil convert -quiet "$rw" -format UDZO -ov -o "$out"
+    if [ "$haveDiskutilImage" = 1 ]; then
+        quiet diskutil image create from --format UDZO "$rw" "$out"
+    else
+        hdiutil convert -quiet "$rw" -format UDZO -ov -o "$out"
+    fi
     rm -f "$rw"
 }
 method=""
@@ -105,15 +142,15 @@ else
 fi
 if [ -z "$method" ]; then
     hdiutilDmg
-    method="hdiutil (volume icon, no window layout)"
+    method="$([ "$haveDiskutilImage" = 1 ] && echo "diskutil image" || echo hdiutil) (volume icon, no window layout)"
 fi
 echo "[wrap-mac-dmg] made with $method: $out"
 
 #check: content and signatures as the user gets them
-hdiutil verify "$out"
+hdiutil verify "$out" # not deprecated by macOS 27; "diskutil image" has no verify
 mountPoint="$work/mnt"
 mkdir -p "$mountPoint"
-hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mountPoint" "$out" >/dev/null
+attachImage "$out" "$mountPoint" readonly
 echo "[wrap-mac-dmg] content of $(basename "$out") ($volName):"
 ls -la "$mountPoint"
 [ -L "$mountPoint/Applications" ] || { echo "no Applications link in the image" >&2; exit 1; }
@@ -122,6 +159,6 @@ for app in FreeFileSync RealTimeSync; do
     codesign --verify --strict --verbose=2 "$mountPoint/$app.app"
     echo "[wrap-mac-dmg] $app.app: $(lipo -archs "$mountPoint/$app.app/Contents/MacOS/$app"), signature valid"
 done
-hdiutil detach "$mountPoint" >/dev/null
+detachImage "$mountPoint"
 mountPoint=""
 ls -lh "$out"
