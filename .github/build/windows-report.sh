@@ -47,7 +47,7 @@ std_flag() {
 macro_value() {
     local value
     value="$(printf '#include <%s>\n' "$2" | "$CXX" -std=c++2c -x c++ -dM -E - 2>/dev/null | awk -v m="$1" '$1 == "#define" && $2 == m { $1 = ""; $2 = ""; sub(/^  /, ""); print; exit }')"
-    if [ -n "$value" ]; then echo "$value"; elif printf '#include <%s>\n' "$2" | "$CXX" -std=c++2c -x c++ -dM -E - 2>/dev/null | grep -q "^#define $1\$"; then echo "(defined)"; else echo "(not defined)"; fi
+    if [ -n "$value" ]; then echo "$value"; elif printf '#include <%s>\n' "$2" | "$CXX" -std=c++2c -x c++ -dM -E - 2>/dev/null | grep -q "^#define $1 *\$"; then echo "(defined)"; else echo "(not defined)"; fi
 }
 
 # standard headers zen code commonly gets transitively from libstdc++ (as in macos-report.sh)
