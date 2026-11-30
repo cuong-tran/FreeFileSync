@@ -8,8 +8,8 @@
 #            -std=c++26 and -std=c++2c the compiler accepts, which C++ library features compile and link, and a syntax check
 #            of the zen headers that have no platform-specific includes.
 #        windows-report.sh zen-compile <deps prefix>
-#            Syntax-checks every zen/*.cpp (except crash_report_sentry.cpp, built only with FFS_SENTRY=1) and zen/socket.h
-#            for Windows x64 against the libraries in <deps prefix>, with the makefiles' clang warning flags. Prints all errors
+#            Syntax-checks every zen/*.cpp (except crash_report_sentry.cpp, built only with FFS_SENTRY=1, and the macOS-only
+#            *_mac.cpp) and zen/socket.h for Windows x64 against the libraries in <deps prefix>, with the makefiles' clang warning flags. Prints all errors
 #            of every file (no -Wfatal-errors), then a work list: per file its first error, and the distinct errors and
 #            missing headers with the files they occur in. Exit code 1 if a file doesn't compile.
 #        windows-report.sh check-exe <deps prefix> <output.exe>
@@ -45,9 +45,15 @@ std_flag() {
 
 # macro_value <name> <header>: the value of a predefined or header macro for the target ("(not defined)" otherwise)
 macro_value() {
-    local value
-    value="$(printf '#include <%s>\n' "$2" | "$CXX" -std=c++2c -x c++ -dM -E - 2>/dev/null | awk -v m="$1" '$1 == "#define" && $2 == m { $1 = ""; $2 = ""; sub(/^  /, ""); print; exit }')"
-    if [ -n "$value" ]; then echo "$value"; elif printf '#include <%s>\n' "$2" | "$CXX" -std=c++2c -x c++ -dM -E - 2>/dev/null | grep -q "^#define $1 *\$"; then echo "(defined)"; else echo "(not defined)"; fi
+    # the compiler's macro list is captured first and searched as a whole: a reader that stops early (awk's exit, grep -q)
+    # could end the compiler with SIGPIPE
+    local macros line value
+    macros="$(printf '#include <%s>\n' "$2" | "$CXX" -std=c++2c -x c++ -dM -E - 2>/dev/null)"
+    line="$(awk -v m="$1" '$1 == "#define" && $2 == m { print; exit }' <<<"$macros")"
+    if [ -z "$line" ]; then echo "(not defined)"; return; fi
+    value="${line#"#define $1"}"
+    value="${value#"${value%%[![:space:]]*}"}" # trimmed: a macro defined without a value leaves blanks
+    echo "${value:-(defined)}"
 }
 
 # standard headers zen code commonly gets transitively from libstdc++ (as in macos-report.sh)
@@ -116,12 +122,12 @@ int main() { std::expected<int, int> e = 1; return *e - 1; }'
     for file in "${probeFiles[@]}" zen/json.h; do
         local extra=()
         [ "$file" = zen/json.h ] && extra=(-include zen/utf.h)
-        if probe_compile "$log" "$std" "$file" "${extra[@]}"; then
+        if probe_compile "$log" "$std" "$file" ${extra[@]+"${extra[@]}"}; then
             echo "    $file: ok"
         else
             echo "    $file: FAILED"
             grep -m1 -B1 'error:' "$log" | sed 's/^/        /'
-            if probe_compile "$log" "$std" "$file" "${STD_INCLUDES[@]}" "${extra[@]}"; then
+            if probe_compile "$log" "$std" "$file" "${STD_INCLUDES[@]}" ${extra[@]+"${extra[@]}"}; then
                 echo "        with std includes: ok (only missing #includes)"
             else
                 echo "        with std includes: FAILED"
@@ -148,20 +154,24 @@ int main() { std::expected<int, int> e = 1; return *e - 1; }'
 zen_compile() {
     local prefix="${1:?usage: windows-report.sh zen-compile <deps prefix>}" std file log
     std="$(std_flag)"
-    local flags=("$std" -ferror-limit=0) flag
+    # <cstdlib> first: zen/i18n.h, which the makefiles force-include, calls std::abs(int64_t) without including it, so without
+    # it every file would stop there and the work list would show nothing else (item 1 of the list, fixed in M4 step 2)
+    local flags=("$std" -ferror-limit=0 -include cstdlib) flag
     for flag in "${BASE_FLAGS[@]}"; do [ "$flag" = -Wfatal-errors ] || flags+=("$flag"); done
     # the libraries' own flags (CURL_STATICLIB for the static libcurl), as the makefiles will take them from pkg-config
     local pcFlags
     read -r -a pcFlags <<<"$(PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig" pkg-config --cflags libcurl libssh2 libidn2 openssl zlib 2>/dev/null)"
-    flags+=("${pcFlags[@]}" -I"$prefix/include")
-    echo "zen on Windows x64: $("$CXX" --version | sed -n 1p), $std, libraries from $prefix"
+    flags+=(${pcFlags[@]+"${pcFlags[@]}"} -I"$prefix/include") # empty arrays: see build-wxwidgets.sh
+    echo "zen on Windows x64: $("$CXX" --version | sed -n 1p), $std, libraries from $prefix; <cstdlib> pre-included (see above)"
     local ok=0 failed=() extra workDir
     workDir="$(mktemp -d)"
     # headers that no zen/*.cpp includes (socket.h: afs/sftp.cpp, afs/gdrive.cpp) are checked on their own
     for file in "$ROOT"/zen/*.cpp "$ROOT"/zen/socket.h; do
         [ -f "$file" ] || continue
         file="zen/$(basename "$file")"
+        # crash_report_sentry.cpp is built only with FFS_SENTRY=1; the macOS implementations (*_mac.*) are not built for Windows
         [ "$file" = zen/crash_report_sentry.cpp ] && continue
+        [[ "$file" == *_mac.* ]] && continue
         log="$workDir/$(basename "$file").log"
         if [[ "$file" == *.h ]]; then extra=(-x c++ -include "$file" /dev/null); else extra=("$file"); fi
         if (cd "$ROOT" && "$CXX" "${flags[@]}" "${extra[@]}") >"$log" 2>&1 && ! grep -q 'error:' "$log"; then
@@ -214,10 +224,15 @@ check_exe() {
     "$CXX" "$std" -O2 -Wall -static $cflags $wxFlags "$ROOT/.github/build/windows-check.cpp" -o "$out" $wxLibs $libs || return 1
     "$HOST-strip" "$out"
     ls -l "$out"
-    # all DLLs it imports must be part of Windows (static C++ library, no libc++.dll or libwinpthread-1.dll)
+    # all DLLs it imports must be part of Windows (static C++ library, no libc++.dll or libwinpthread-1.dll); objdump's output
+    # is captured first: "objdump | grep -q" could end objdump with SIGPIPE at the first match, which pipefail turns into "no match"
+    local headers imports dll
+    headers="$("$HOST-objdump" -p "$out")" || return 1
+    imports="$(sed -n 's/^[[:space:]]*DLL Name: //p' <<<"$headers")"
+    [ -n "$imports" ] || { echo "error: no imported DLLs found in $out (objdump output not understood)" >&2; return 1; }
     echo "imports:"
-    "$HOST-objdump" -p "$out" | sed -n 's/^\s*DLL Name: /    /p'
-    if "$HOST-objdump" -p "$out" | grep -iqE 'DLL Name: (libc\+\+|libunwind|libwinpthread|zlib|libcrypto|libssl|libcurl|libssh2|libidn2|wx)'; then
+    while IFS= read -r dll; do echo "    $dll"; done <<<"$imports"
+    if grep -iqE '^(libc\+\+|libunwind|libwinpthread|zlib|libcrypto|libssl|libcurl|libssh2|libidn2|wx)' <<<"$imports"; then
         echo "error: $out imports a DLL that should have been linked statically" >&2
         return 1
     fi
