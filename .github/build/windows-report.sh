@@ -206,9 +206,12 @@ zen_compile() {
         # header that not every failed file reports (one that all of them repeat, such as build_info.h's, says nothing about
         # the file; it is in the list of distinct errors below)
         echo "== Work list: first error per file (in the file itself; [header] first error from an included header that not every failed file shares)"
-        local errors own shared line
+        # zen/i18n.h, checked on its own, is left out of the count: the other files are checked with it pre-included
+        local errors own shared line others=0
         local -A headerErrorFiles=()
         for file in "${failed[@]}"; do
+            [ "$file" = zen/i18n.h ] && continue
+            others=$((others + 1))
             errors="$(grep 'error:' "$workDir/$(basename "$file").log" | sed -E 's|^'"$ROOT"'/||; s|^\./||')"
             while IFS= read -r line; do
                 [ -n "$line" ] && headerErrorFiles["$line"]=$(( ${headerErrorFiles["$line"]:-0} + 1 ))
@@ -219,7 +222,7 @@ zen_compile() {
             own="$(awk -v f="$file:" 'index($0, f) == 1 { print; exit }' <<<"$errors")"
             shared=""
             while IFS= read -r line; do
-                if [ -n "$line" ] && [ "${headerErrorFiles["$line"]:-0}" -lt ${#failed[@]} ]; then shared="$line"; break; fi
+                if [ -n "$line" ] && [ "${headerErrorFiles["$line"]:-0}" -lt "$others" ]; then shared="$line"; break; fi
             done < <(awk -v f="$file:" 'index($0, f) != 1' <<<"$errors")
             echo "  $file: ${own:-(none in the file itself)}"
             [ -z "$shared" ] || echo "      [header] $shared"
