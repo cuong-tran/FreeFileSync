@@ -11,6 +11,10 @@
 #   ARCH:         arm64 or x86_64 (default: the host's); the other one is cross-compiled and runs under Rosetta 2 if installed
 #   ZEN_TEST_COMPILE_ONLY=1: build, but don't run (e.g. x86_64 on an arm64 machine without Rosetta)
 #   ZEN_TEST_ALL_ERRORS=1: report all compile errors of each file, not just the first (no -Wfatal-errors)
+#   Windows (x64, UCRT):
+#   FFS_TARGET=win-x86_64: on Linux, cross-build zen_test.exe with llvm-mingw (.github/build/fetch-llvm-mingw.sh; FFS_LLVM_MINGW,
+#                 FFS_BUILD_DIR as there) and run it with ZEN_TEST_RUNNER (default: wine; empty: don't run, like ZEN_TEST_COMPILE_ONLY=1)
+#   ZEN_TEST_PREBUILT=1: don't build, run the zen_test(.exe) in ZEN_TEST_BIN, e.g. on Windows (Git Bash) with the .exe built on Linux
 #
 # Linux needs the glib/gio dev packages (pkg-config); macOS needs Xcode or its command line tools (clang, SDK). The macOS deployment
 # target is the apps' (FFS_MACOS_DEPLOYMENT_TARGET in .github/build/common.sh). Nothing is left behind: build output and test folders
@@ -28,14 +32,36 @@ trap 'wait; rm -rf "$WORK"' EXIT # wait: compile jobs still running after a fail
 BIN="${ZEN_TEST_BIN:-$WORK/bin}"
 mkdir -p "$BIN"
 
-# zen sources per platform: shared POSIX code plus the platform's own files (zen/*_mac.*)
+# zen sources per platform: shared POSIX code plus the platform's own files (zen/*_mac.*, zen/*_win.cpp)
 ZEN_SOURCES=(file_access file_io file_traverser file_path resolve_path zstring sys_info sys_version process_exec process_priority thread sys_error format_unit legacy_compiler crash_scrub)
+EXE=""        # file name extension of the test programs
+RUNNER=()     # runs a test program: e.g. wine
 case "$(uname -s)" in
     Linux)
+        if [ "${FFS_TARGET:-}" = win-x86_64 ]; then
+            # Windows x64 with the UCRT, cross-compiled with llvm-mingw; the target macros (Windows 10 API, Unicode) as for the apps
+            LLVM_MINGW_VERSION="$(sed -nE 's/^FFS_LLVM_MINGW_VERSION=([0-9]+).*/\1/p' "$ROOT/.github/build/common.sh")"
+            LLVM_MINGW_DIR="${FFS_LLVM_MINGW:-${FFS_BUILD_DIR:-$ROOT/.build}/toolchains/llvm-mingw-$LLVM_MINGW_VERSION-ucrt-ubuntu-22.04-x86_64}"
+            if [ "${ZEN_TEST_PREBUILT:-0}" != 1 ]; then
+                [ -x "$LLVM_MINGW_DIR/bin/x86_64-w64-mingw32-clang++" ] || { echo "no llvm-mingw in $LLVM_MINGW_DIR: run .github/build/fetch-llvm-mingw.sh first (or set FFS_LLVM_MINGW)" >&2; exit 2; }
+                export PATH="$LLVM_MINGW_DIR/bin:$PATH"
+            fi
+            CXX="${CXX:-x86_64-w64-mingw32-clang++}"
+            PLATFORM_CFLAGS="$(sed -nE 's/^winTargetFlags := (.*)$/\1/p' "$ROOT/FreeFileSync/Source/platform.mk")"
+            [ -n "$PLATFORM_CFLAGS" ] || { echo "no winTargetFlags in FreeFileSync/Source/platform.mk" >&2; exit 2; }
+            # static: no libc++ or winpthread DLL next to the .exe; the system DLLs zen uses
+            PLATFORM_LIBS="-static -lbcrypt -lshell32 -lole32 -luuid -ladvapi32"
+            ZEN_SOURCES+=(file_io_win file_traverser_win process_exec_win sys_info_win)
+            EXE=.exe
+            read -r -a RUNNER <<< "${ZEN_TEST_RUNNER-wine}"
+            [ ${#RUNNER[@]} -gt 0 ] || ZEN_TEST_COMPILE_ONLY=1
+        else
+            [ -z "${FFS_TARGET:-}" ] || [ "$FFS_TARGET" = linux ] || { echo "FFS_TARGET=$FFS_TARGET: not built by Tests/zen/run.sh on Linux" >&2; exit 2; }
         CXX="${CXX:-g++}"
         PLATFORM_CFLAGS="$(pkg-config --cflags glib-2.0 gio-2.0)" # zstring.cpp, sys_error.cpp, recycler.cpp
         PLATFORM_LIBS="$(pkg-config --libs glib-2.0 gio-2.0)"
         ZEN_SOURCES+=(dir_watcher recycler)
+        fi
         ;;
     Darwin)
         CXX="${CXX:-clang++}" # Xcode's clang
@@ -46,12 +72,19 @@ case "$(uname -s)" in
         PLATFORM_LIBS="-arch $ARCH -mmacosx-version-min=$DEPLOYMENT_TARGET -framework CoreFoundation -framework CoreServices -framework Foundation"
         ZEN_SOURCES+=(sys_error_mac.mm dir_watcher_mac.cpp recycler_mac.mm)
         ;;
+    MINGW*|MSYS*|CYGWIN*)
+        # Windows (Git Bash): runs the test programs built on Linux (FFS_TARGET=win-x86_64); no toolchain here
+        [ "${ZEN_TEST_PREBUILT:-0}" = 1 ] && [ -n "${ZEN_TEST_BIN:-}" ] ||
+            { echo "Tests/zen/run.sh on Windows runs prebuilt test programs only: set ZEN_TEST_PREBUILT=1 and ZEN_TEST_BIN" >&2; exit 2; }
+        EXE=.exe
+        ;;
     *)
         echo "Tests/zen/run.sh: no build setup for $(uname -s) yet" >&2
         exit 2
         ;;
 esac
 
+if [ "${ZEN_TEST_PREBUILT:-0}" != 1 ]; then
 # same language standard and warnings as FreeFileSync/Source/Makefile, but with assert() enabled (no -DNDEBUG)
 CXXFLAGS_TEST=(-std=c++26 -O1 -g -pthread -DWXINTL_NO_GETTEXT_MACRO -I"$ROOT" -include "zen/i18n.h"
     -Wall "$([ "${ZEN_TEST_ALL_ERRORS:-0}" = 1 ] && echo -Wno-fatal-errors || echo -Wfatal-errors)" -Wshadow -Wmissing-include-dirs -Wswitch-enum -Wcast-align -Wnon-virtual-dtor -Wimplicit-fallthrough -Wundef -Wpedantic -Wredundant-decls
@@ -116,15 +149,16 @@ if [ -s "$FAILED_LIST" ]; then
     exit 1
 fi
 # shellcheck disable=SC2086
-"$CXX" -pthread "${STDLIB_FLAGS[@]}" "${CXXFLAGS_USER[@]}" "${OBJECTS[@]}" $PLATFORM_LIBS "${LDFLAGS_USER[@]}" -o "$BIN/zen_test"
+"$CXX" -pthread "${STDLIB_FLAGS[@]}" "${CXXFLAGS_USER[@]}" "${OBJECTS[@]}" $PLATFORM_LIBS "${LDFLAGS_USER[@]}" -o "$BIN/zen_test$EXE"
 # shellcheck disable=SC2086
 "$CXX" -pthread "${STDLIB_FLAGS[@]}" "${CXXFLAGS_USER[@]}" "$BIN/main.o" "$BIN/fallback_test_legacy_compiler.o" "$BIN/fallback_legacy_compiler.o" \
-    $PLATFORM_LIBS "${LDFLAGS_USER[@]}" -o "$BIN/zen_test_fallback"
+    $PLATFORM_LIBS "${LDFLAGS_USER[@]}" -o "$BIN/zen_test_fallback$EXE"
 
 if [ "${ZEN_TEST_COMPILE_ONLY:-0}" = 1 ]; then
-    echo "== built $BIN/zen_test (ZEN_TEST_COMPILE_ONLY=1: not run)"
+    echo "== built $BIN/zen_test$EXE (not run: ZEN_TEST_COMPILE_ONLY=1 or no ZEN_TEST_RUNNER)"
     exit 0
 fi
+fi # ZEN_TEST_PREBUILT
 
 echo "== test"
 SANDBOX="$WORK/sandbox"
@@ -132,14 +166,19 @@ mkdir -p "$SANDBOX/home/.local/share" "$SANDBOX/tests"
 # ZEN_TEST_SANDBOX: tells zen_test that HOME etc. point into a sandbox, see main.cpp; ZEN_TEST_*: expected by test_paths.cpp
 # (zen reads the environment once at startup, so the tests can't set them themselves); ZEN_TEST_REAL_HOME: the macOS trash is
 # in the real home (test_recycler.cpp)
+# the test folder as the test program sees it: Wine takes Windows paths (Z:\tmp\...); Git Bash on Windows converts by itself
+TEST_ROOT="$SANDBOX/tests"
+if [ ${#RUNNER[@]} -gt 0 ] && [[ "$(basename "${RUNNER[0]}")" == wine* ]]; then
+    TEST_ROOT="$(winepath -w "$TEST_ROOT")"
+fi
 ZEN_TEST_REAL_HOME="${HOME:-}" HOME="$SANDBOX/home" XDG_DATA_HOME="$SANDBOX/home/.local/share" XDG_CONFIG_HOME="$SANDBOX/home/.config" \
 ZEN_TEST_SANDBOX="$SANDBOX" ZEN_TEST_VAR="zen test value" ZEN_TEST_EMPTY="" \
-    "$BIN/zen_test" --root "$SANDBOX/tests" "$@"
+    "${RUNNER[@]}" "$BIN/zen_test$EXE" --root "$TEST_ROOT" "$@"
 
 # the from_chars() fallback, unless other tests were selected
 if [ $# -eq 0 ] || printf '%s\n' "$@" | grep -qx legacyCompilerFromChars; then
     echo "== test (from_chars fallback forced on)"
-    "$BIN/zen_test_fallback" --root "$SANDBOX/tests" legacyCompilerFromChars
+    "${RUNNER[@]}" "$BIN/zen_test_fallback$EXE" --root "$TEST_ROOT" legacyCompilerFromChars
 fi
 
 # the test removes its own folders; anything left is a bug in the test

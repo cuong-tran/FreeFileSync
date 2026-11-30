@@ -8,6 +8,7 @@
 #include <ctime>
 #include "basic_math.h"
 #include "zstring.h"
+#include "build_info.h"
 
 namespace zen
 {
@@ -150,8 +151,13 @@ TimeComp getUtcTime(time_t utc)
     utc -= secsPer400Years * cycles400;
 
     std::tm ctc = {};
+#if defined ZEN_WIN
+    if (::gmtime_s(&ctc, &utc) != 0) //UCRT: C11 Annex K argument order, error code instead of pointer
+        return TimeComp();
+#else
     if (::gmtime_r(&utc, &ctc) == nullptr) //Linux, macOS: apparently NO limits (tested years 0 to 10.000!)
         return TimeComp();
+#endif
 
     ctc.tm_year += 400 * cycles400;
 
@@ -177,8 +183,13 @@ TimeComp getLocalTime(time_t utc)
     utc -= secsPer400Years * cycles400;
 
     std::tm ctc = {};
+#if defined ZEN_WIN
+    if (::localtime_s(&ctc, &utc) != 0)
+        return TimeComp();
+#else
     if (::localtime_r(&utc, &ctc) == nullptr)
         return TimeComp();
+#endif
 
     ctc.tm_year += 400 * cycles400;
 
@@ -217,7 +228,11 @@ std::pair<time_t, bool /*success*/> utcToTimeT(const TimeComp& tc)
     const int cycles400 = numeric::intDivFloor(ctc.tm_year + 1900 - 1970, 400);
     ctc.tm_year -= 400 * cycles400;
 
+#if defined ZEN_WIN
+    const time_t utc = ::_mkgmtime(&ctc);
+#else
     const time_t utc = ::timegm(&ctc);
+#endif
     if (utc == -1)
         return {};
 

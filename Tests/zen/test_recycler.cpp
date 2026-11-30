@@ -16,6 +16,9 @@ using namespace zen;
 using namespace zentest;
 
 
+#if defined ZEN_WIN //no Windows implementation of zen/recycler.h yet (IFileOperation): M4 step 3
+NOT_PORTED_YET_TEST_CASE(recycler, "recycle bin (zen/recycler.h), M4 step 3")
+#else
 SANDBOX_TEST_CASE(recycler)
 {
     const Zstring prefix = Zstr("zen_test ") + numberTo<Zstring>(std::random_device()()) + Zstr(' ');
@@ -72,3 +75,4 @@ SANDBOX_TEST_CASE(recycler)
     //"fails if item is not existing (anymore)"
     CHECK_THROWS_NOT(FileError, RecycleBinUnavailable, moveToRecycleBin(appendPath(testDir, "missing")));
 }
+#endif

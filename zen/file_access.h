@@ -8,7 +8,12 @@
 #include "file_path.h" //we'll need this later anyway!
 #include "file_error.h"
 #include "serialize.h" //IoCallback
+#if defined ZEN_WIN
+    #include "basic_math.h" //intDivFloor
+    #include "win.h" //FILETIME
+#else
     #include <sys/stat.h>
+#endif
 
 namespace zen
 {
@@ -18,11 +23,32 @@ namespace zen
 const int FAT_FILE_TIME_PRECISION_SEC = 2; //https://devblogs.microsoft.com/oldnewthing/?p=83
 //https://web.archive.org/web/20141127143832/http://support.microsoft.com/kb/127830
 
+#if defined ZEN_WIN
+using FileIndex = uint64_t; //BY_HANDLE_FILE_INFORMATION: nFileIndexHigh/Low (NTFS: the file reference number)
+using FileTimeNative = FILETIME; //100-ns intervals since 1601-01-01 (UTC)
+
+namespace impl
+{
+constexpr int64_t fileTimeUnixEpoch = 116'444'736'000'000'000; //1970-01-01 as FILETIME
+constexpr int64_t fileTimeTicksPerSec = 10'000'000;
+}
+inline time_t nativeFileTimeToTimeT(const FILETIME& ft) //follow File Explorer: always round down!
+{
+    const int64_t ticks = static_cast<int64_t>((static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime) - impl::fileTimeUnixEpoch;
+    return numeric::intDivFloor(ticks, impl::fileTimeTicksPerSec);
+}
+inline FILETIME timetToNativeFileTime(time_t utcTime)
+{
+    const uint64_t ticks = static_cast<uint64_t>(static_cast<int64_t>(utcTime) * impl::fileTimeTicksPerSec + impl::fileTimeUnixEpoch);
+    return {.dwLowDateTime = static_cast<DWORD>(ticks), .dwHighDateTime = static_cast<DWORD>(ticks >> 32)};
+}
+#else
 using FileIndex = ino_t;
 using FileTimeNative = timespec;
 
 inline time_t nativeFileTimeToTimeT(const timespec& ft) { return ft.tv_sec; } //follow File Explorer: always round down!
 inline timespec timetToNativeFileTime(time_t utcTime) { return {.tv_sec = utcTime}; }
+#endif
 
 enum class ItemType
 {

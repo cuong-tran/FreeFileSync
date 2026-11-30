@@ -8,7 +8,11 @@
 #include "thread.h"
 #include "zstring.h"
 #include "build_info.h"
+#if defined ZEN_WIN
+    #include "win.h"
+#else
     #include <unistd.h>
+#endif
 #if defined ZEN_MAC
     #include <crt_externs.h> //_NSGetEnviron
 #endif
@@ -38,6 +42,20 @@ std::optional<PathComponents> zen::parsePathComponents(const Zstring& itemPath)
     };
 
     std::optional<PathComponents> pc; //"/media/zenju/" and "/Volumes/" should not fail to parse
+
+#if defined ZEN_WIN
+    //drive: "C:\" (also "C:", which appendSeparator() completes); network share: "\\server\share" (without separator, like the
+    //volume roots above); a share needs both names
+    if (itemPath.size() >= 2 && isAsciiAlpha(itemPath[0]) && itemPath[1] == ':' && (itemPath.size() == 2 || itemPath[2] == FILE_NAME_SEPARATOR))
+        pc = doParse(1 /*sepCountVolumeRoot*/, true /*rootWithSep*/);
+    else if (startsWith(itemPath, Zstr("\\\\")) && !startsWith(itemPath, Zstr("\\\\?\\")) && !startsWith(itemPath, Zstr("\\\\.\\")))
+    {
+        const Zstring share = afterFirst(Zstring(itemPath.begin() + 2, itemPath.end()), FILE_NAME_SEPARATOR, IfNotFoundReturn::none);
+        if (!startsWith(itemPath, Zstr("\\\\") + Zstring(1, FILE_NAME_SEPARATOR)) && !beforeFirst(share, FILE_NAME_SEPARATOR, IfNotFoundReturn::all).empty())
+            pc = doParse(4 /*sepCountVolumeRoot*/, false /*rootWithSep*/);
+    }
+    return pc;
+#endif
 
 #if defined ZEN_MAC
     if (!pc && startsWith(itemPath, "/Volumes/")) //e.g. /Volumes/DEVICE_NAME: mount points of external/network volumes
@@ -166,6 +184,11 @@ std::weak_ordering zen::compareNativePath(const Zstring& lhs, const Zstring& rhs
         => follow the default, independent of the actual volume: equal if equal after Unicode normalization and upper-case
         mapping; a case-sensitive APFS volume still compares "a" and "A" as the same path here */
     return compareNoCase(lhs, rhs);
+#elif defined ZEN_WIN
+    /*  NTFS, FAT, exFAT and SMB shares are case-insensitive (but case-preserving) and normalization-sensitive: they upper-case
+        each UTF-16 code unit by a fixed table and keep NFC and NFD names apart => compare the same way (like upstream's
+        CompareStringOrdinal(bIgnoreCase)); a folder with per-directory case sensitivity (WSL) still compares "a" and "A" as equal */
+    return compareNoCaseOrdinal(lhs, rhs);
 #else
     return lhs <=> rhs;
 #endif
@@ -176,8 +199,10 @@ std::weak_ordering zen::compareNativePath(const Zstring& lhs, const Zstring& rhs
 namespace
 {
     constinit Global<const std::unordered_map<Zstring, Zstring>> globalEnvVars;
+#if !defined ZEN_WIN
     GLOBAL_RUN_ONCE(getEnvironmentVar("")); //ensure init happens during static construction at the latest (=> very likely on main thread)
     //                                        so that accessing environ/_NSGetEnviron should be thread-safe
+#endif
 }
 
 
@@ -189,6 +214,29 @@ std::optional<Zstring> zen::getEnvironmentVar(const ZstringView name)
         getenv_s() to the rescue!? not implemented on GCC, apparently *still* not threadsafe!!!
 
         => *eff* this: make a global copy during start up! */
+#if defined ZEN_WIN
+    //GetEnvironmentVariableW() is thread-safe (unlike getenv()), and Windows variable names are case-insensitive, so ask Windows
+    //each time instead of keeping a copy
+    (void)globalEnvVars;
+    if (name.empty())
+        return {};
+    const std::wstring nameW = utfTo<std::wstring>(name);
+    std::wstring buf(1024, L'\0');
+    for (;;)
+    {
+        ::SetLastError(ERROR_SUCCESS); //an empty variable returns 0, like an unset one
+        const DWORD len = ::GetEnvironmentVariableW(nameW.c_str(), buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0)
+        {
+            if (::GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+                return {};
+            return Zstring(); //set, but empty
+        }
+        if (len < buf.size())
+            return utfTo<Zstring>(std::wstring_view(buf.data(), len));
+        buf.resize(len); //len includes the terminating null when the buffer is too small
+    }
+#endif
     globalEnvVars.setOnce([] //don't just rely on GLOBAL_RUN_ONCE: allow calling this function at ANY time during static initialization
     {
         assert(runningOnMainThread());
@@ -222,3 +270,43 @@ std::optional<Zstring> zen::getEnvironmentVar(const ZstringView name)
 }
 
 
+
+
+#if defined ZEN_WIN
+std::wstring zen::toWinApiPath(const Zstring& path)
+{
+    std::wstring pathW = utfTo<std::wstring>(path);
+
+    if (startsWith(pathW, LR"(\\?\)") || startsWith(pathW, LR"(\\.\)")) //prefixed already, or a device path (\\.\PhysicalDrive0)
+        return pathW;
+
+    const bool drivePath = pathW.size() >= 3 && isAsciiAlpha(pathW[0]) && pathW[1] == L':' && (pathW[2] == L'\\' || pathW[2] == L'/');
+    const bool uncPath   = pathW.size() >= 3 && (pathW[0] == L'\\' || pathW[0] == L'/') && (pathW[1] == L'\\' || pathW[1] == L'/') &&
+                           pathW[2] != L'\\' && pathW[2] != L'/';
+    if (!drivePath && !uncPath) //relative ("folder\file", "C:file", "\\file"): resolved by Win32 against the current directory
+        return pathW;
+
+    std::replace(pathW.begin(), pathW.end(), L'/', L'\\');
+
+    //"." and ".." elements are not resolved for a prefixed path: leave those to Win32 (FreeFileSync's paths never have them)
+    bool hasDotElement = false;
+    split(pathW, L'\\', [&](const std::wstring_view elem) { if (elem == L"." || elem == L"..") hasDotElement = true; });
+    if (hasDotElement)
+        return pathW;
+
+    if (drivePath)
+        return LR"(\\?\)" + pathW;
+    else
+        return LR"(\\?\UNC\)" + pathW.substr(2);
+}
+
+
+Zstring zen::fromWinApiPath(std::wstring_view path)
+{
+    if (startsWith(path, LR"(\\?\UNC\)"))
+        return utfTo<Zstring>(LR"(\\)" + std::wstring(path.substr(8)));
+    if (startsWith(path, LR"(\\?\)") && path.size() >= 6 && isAsciiAlpha(path[4]) && path[5] == L':') //\\?\C:..., not \\?\Volume{GUID}\...
+        return utfTo<Zstring>(path.substr(4));
+    return utfTo<Zstring>(path);
+}
+#endif

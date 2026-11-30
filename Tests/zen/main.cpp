@@ -64,7 +64,12 @@ int main(int argc, char* argv[])
         std::cerr << "folder already exists: " << basePath << '\n';
         return 2;
     }
-    const fs::path baseCanonical = fs::canonical(basePath); //tests compare paths: avoid symlinks in the temp folder path (e.g. /tmp => /private/tmp on macOS)
+    fs::path baseCanonical = fs::canonical(basePath); //tests compare paths: avoid symlinks in the temp folder path (e.g. /tmp => /private/tmp on macOS)
+#ifdef ZEN_WIN
+    //Windows: canonical() is GetFinalPathNameByHandleW(): "\\?\C:\..." (also long names for 8.3 short ones, e.g. RUNNER~1),
+    //but zen's paths have no "\\?\" prefix (zen adds it at the Win32 call, toWinApiPath())
+    baseCanonical = toPath(zen::fromWinApiPath(baseCanonical.wstring()));
+#endif
 
     const bool inSandbox = std::getenv("ZEN_TEST_SANDBOX") != nullptr;
     size_t skippedCount = 0;
