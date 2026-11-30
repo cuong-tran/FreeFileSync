@@ -495,6 +495,9 @@ void updateTopButton(wxBitmapButton& btn,
         btnImg = layOver(rectangleImage(btnImg.GetSize(), highlightCol), btnImg, wxALIGN_CENTER);
 
     setButtonLabel(btn, btnImg, 0 /*pad*/);
+#if defined ZEN_MAC //label and variant are drawn into the image: VoiceOver would read the tooltip ("Start comparison") instead
+    zen::macos::nameButtonForAccessibility(btn.GetHandle(), (btn.GetLabelText() + L", " + varName).utf8_str());
+#endif
 }
 }
 
@@ -1009,6 +1012,21 @@ imgFileManagerSmall_([]
         }
         btn.SetToolTip(tooltip);
     };
+#if defined ZEN_MAC //the Cmd shortcuts of the menu items (applyMacMenuConventions() below; the F-keys still work) in Mac notation;
+    //Control+Tab for swapping sides (onLocalKeyEvent()): the system keeps Cmd+Tab
+    setCommandToolTip(*m_bpButtonNew,         _("&New"),                  L"\u2318N");
+    setCommandToolTip(*m_bpButtonOpen,        _("&Open..."),              L"\u2318O");
+    setCommandToolTip(*m_bpButtonSave,        _("&Save"),                 L"\u2318S");
+    setCommandToolTip(*m_bpButtonSaveAs,      _("Save &as..."),           L"\u21e7\u2318S");
+    setCommandToolTip(*m_bpButtonSaveAsBatch, _("Save as &batch job..."), L"");
+
+    setCommandToolTip(*m_bpButtonToggleLog,   _("Show &log"),                 L"\u2318L");
+    setCommandToolTip(*m_buttonCompare,       _("Start &comparison"),         L"\u2318R");
+    setCommandToolTip(*m_bpButtonCmpConfig,   _("C&omparison settings"),      L"\u23181");
+    setCommandToolTip(*m_bpButtonSyncConfig,  _("S&ynchronization settings"), L"\u23183");
+    setCommandToolTip(*m_buttonSync,          _("Start &synchronization"),    L"\u2318\u21a9");
+    setCommandToolTip(*m_bpButtonSwapSides,   _("Swap sides"),                L"\u2303\u21e5");
+#else
     setCommandToolTip(*m_bpButtonNew,         _("&New"),                  L"Ctrl+N"); //
     setCommandToolTip(*m_bpButtonOpen,        _("&Open..."),              L"Ctrl+O"); //
     setCommandToolTip(*m_bpButtonSave,        _("&Save"),                 L"Ctrl+S"); //reuse texts from GUI builder
@@ -1021,6 +1039,7 @@ imgFileManagerSmall_([]
     setCommandToolTip(*m_bpButtonSyncConfig,  _("S&ynchronization settings"), L"F8"); //
     setCommandToolTip(*m_buttonSync,          _("Start &synchronization"),    L"F9"); //
     setCommandToolTip(*m_bpButtonSwapSides,   _("Swap sides"),                L"Ctrl+Tab");
+#endif
 
     //m_bpButtonCmpContext ->SetToolTip(m_bpButtonCmpConfig ->GetToolTipText());
     //m_bpButtonSyncContext->SetToolTip(m_bpButtonSyncConfig->GetToolTipText());
@@ -1134,6 +1153,19 @@ imgFileManagerSmall_([]
     Bind(wxEVT_MENU, [this](wxCommandEvent& event) { if (!isBlockedForAppMenu()) onMenuQuit(event); /*onClose() vetoes during comparison/sync*/ else wxBell(); }, wxID_EXIT);
 
     menuEdit_ = &addEditMenu(*m_menubar, 1 /*after "File"*/); //Cmd+V, Cmd+Z, ... in text fields, also in dialogs
+
+    //About/Settings wording, Cmd shortcuts in place of F-keys (which keep working)
+    applyMacMenuConventions(*m_menubar, *this,
+    {
+        {m_menuItemShowLog,      L"Ctrl+L"},
+        {m_menuItemCompare,      L"Ctrl+R"},
+        {m_menuItemCompSettings, L"Ctrl+1"}, //the order of the three settings buttons
+        {m_menuItemFilter,       L"Ctrl+2"},
+        {m_menuItemSyncSettings, L"Ctrl+3"},
+        {m_menuItemSynchronize,  L"Ctrl+Return"},
+        {m_menuItemHelp,         L"Ctrl+?"},
+        {m_menuItemAbout,        L""},
+    });
 #endif
 
     //calculate witdh of folder pair manually (if scrollbars are visible)
@@ -1305,7 +1337,16 @@ void MainDialog::setGlobalCfgOnInit(const GlobalConfig& globalCfg)
     //caveat: set/get language asymmmetry! setLanguage(globalCfg.programLanguage); //throw FileError
     //we need to set language before creating this class!
 
+#if defined ZEN_MAC
+    /*  macOS' fonts and controls take more points than GTK's take pixels: at 900 x 600 the folder path boxes are about 150 points
+        wide and paths are cut (docs/MAC_TEST_REPORT.md, F10). Larger default, up to 90% of the screen; centered, as before  */
+    const wxRect workArea = wxDisplay(this).GetClientArea();
+    const wxSize defaultSize(std::min(dipToWxsize(1400), workArea.width  * 9 / 10),
+                             std::min(dipToWxsize(880),  workArea.height * 9 / 10));
+    WindowLayout::setInitial(*this, {layout.mainDlg.size, layout.mainDlg.pos, layout.mainDlg.isMaximized}, defaultSize);
+#else
     WindowLayout::setInitial(*this, {layout.mainDlg.size, layout.mainDlg.pos, layout.mainDlg.isMaximized}, {dipToWxsize(900), dipToWxsize(600)} /*defaultSize*/);
+#endif
 
     //set column attributes
     m_gridMainL   ->setColumnConfig(convertColAttributes(layout.fileColumnAttribsLeft,  getFileGridDefaultColAttribsLeft()));
@@ -2510,6 +2551,10 @@ void MainDialog::onLocalKeyEvent(wxKeyEvent& event) //process key events without
                     swapSides();
                     return; //-> swallow event!
             }
+#if defined ZEN_MAC //wxOSX: ControlDown() is Cmd, and the system keeps Cmd+Tab for the app switcher => the real Control key + Tab
+        if (event.GetModifiers() == wxMOD_RAW_CONTROL && (keyCode == WXK_TAB || keyCode == WXK_NUMPAD_TAB))
+            return swapSides(); //-> swallow event!
+#endif
 
         switch (keyCode)
         {
@@ -4669,7 +4714,11 @@ void MainDialog::updateGlobalFilterButton()
     setButtonLabel(*m_bpButtonFilter, greyScaleIfDisabled(loadImage("options_filter"), !isNullFilter(currentCfg_.mainCfg.globalFilter)));
     m_bpButtonFilter->SetMinSize(m_bpButtonFilter->GetMinSize() + wxSize(dipToWxsize(15), 0)); //make the filter button wider
 
+#if defined ZEN_MAC //Cmd+2 (applyMacMenuConventions()), as the other buttons' tooltips
+    m_bpButtonFilter->SetToolTip(_("Filter") + L" (\u23182)" + getFilterSummaryForTooltip(currentCfg_.mainCfg.globalFilter));
+#else
     m_bpButtonFilter->SetToolTip(_("Filter") + L" (F7)" + getFilterSummaryForTooltip(currentCfg_.mainCfg.globalFilter));
+#endif
     //m_bpButtonFilterContext->SetToolTip(m_bpButtonFilter->GetToolTipText());
 }
 
@@ -6639,7 +6688,11 @@ void MainDialog::setGridViewType(GridViewType vt)
     //if (m_bpButtonViewType->isActive() == value) return; support polling -> what about initialization?
 
     m_bpButtonViewType->setActive(vt == GridViewType::action);
+#if defined ZEN_MAC //no "(F11)": macOS gives F11 to Show Desktop by default
+    m_bpButtonViewType->SetToolTip(vt == GridViewType::action ? _("Action") : _("Difference"));
+#else
     m_bpButtonViewType->SetToolTip((vt == GridViewType::action ? _("Action") : _("Difference")) + L" (F11)");
+#endif
 
     //toggle display of sync preview in middle grid
     filegrid::setViewType(*m_gridMainC, vt);

@@ -151,6 +151,9 @@ MainDialog::MainDialog(const Zstring& cfgFilePath) :
     Bind(wxEVT_MENU, [this, appMenuAllowed](wxCommandEvent& event) { if (appMenuAllowed()) onMenuQuit (event); else wxBell(); }, wxID_EXIT);
 
     addEditMenu(*m_menubar1, 1 /*after "File"*/); //Cmd+V, Cmd+Z, ... in text fields, also in dialogs
+
+    //"About RealTimeSync", Cmd+Shift+S for Save As, Cmd+? for help (F1 keeps working)
+    applyMacMenuConventions(*m_menubar1, *this, {{m_menubar1->FindItem(wxID_HELP), L"Ctrl+?"}, {m_menuItemAbout, L""}});
 #endif
 
     //notify about (logical) application main window => program won't quit, but stay on this dialog

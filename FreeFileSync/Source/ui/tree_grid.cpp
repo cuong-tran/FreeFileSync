@@ -845,16 +845,31 @@ private:
                     if (showPercentBar_)
                     {
                         wxRect areaPerc(rectTmp.x, rectTmp.y + dipToWxsize(2), percentageBarWidth_, rectTmp.height - dipToWxsize(4));
+#if defined ZEN_MAC
+                        /*  dark mode: a white box with pastel fill and black text in every row glares (docs/MAC_TEST_REPORT.md, F11): same
+                            hues, dark, white text; the file grid has dark variants of its colors, too. Light mode: upstream's colors  */
+                        const bool darkPercentBar = wxSystemSettings::GetAppearance().IsDark();
+                        auto darken = [](const wxColor& c, double f) { return wxColor(static_cast<unsigned char>(c.Red() * f), static_cast<unsigned char>(c.Green() * f), static_cast<unsigned char>(c.Blue() * f)); };
+                        const wxColor colPercentBack   = darkPercentBar ? darken(wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOW), 1.3) : getColorPercentBackground();
+                        const wxColor colPercentBorder = darkPercentBar ? wxColor(0x6c, 0x6c, 0x6c) : getColorPercentBorder();
+                        const wxColor colPercentFill   = darkPercentBar ? darken(getColorForLevel(node->level_), 0.4) : getColorForLevel(node->level_);
+                        const wxColor colPercentText   = darkPercentBar ? *wxWHITE : *wxBLACK;
+#else
+                        const wxColor colPercentBack   = getColorPercentBackground();
+                        const wxColor colPercentBorder = getColorPercentBorder();
+                        const wxColor colPercentFill   = getColorForLevel(node->level_);
+                        const wxColor colPercentText   = *wxBLACK;
+#endif
                         //clear background
-                        drawFilledRectangle(dc, areaPerc, getColorPercentBackground(), getColorPercentBorder(), dipToWxsize(1));
+                        drawFilledRectangle(dc, areaPerc, colPercentBack, colPercentBorder, dipToWxsize(1));
                         areaPerc.Deflate(dipToWxsize(1));
 
                         //inner area
                         wxRect areaPercTmp = areaPerc;
                         areaPercTmp.width = numeric::intDivRound(areaPercTmp.width * node->percent_, 100);
-                        clearArea(dc, areaPercTmp, getColorForLevel(node->level_));
+                        clearArea(dc, areaPercTmp, colPercentFill);
 
-                        wxDCTextColourChanger textColorPercent(dc, *wxBLACK); //accessibility: always set both foreground AND background colors!
+                        wxDCTextColourChanger textColorPercent(dc, colPercentText); //accessibility: always set both foreground AND background colors!
                         drawCellText(dc, areaPerc, numberTo<std::wstring>(node->percent_) + L"%", wxALIGN_CENTER);
 
                         rectTmp.x     += percentageBarWidth_ + 2 * gapSize_;
