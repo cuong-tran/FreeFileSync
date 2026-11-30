@@ -1658,7 +1658,11 @@ private:
         return std::wstring();
     }
 
+#if defined ZEN_MAC //no "(F11)": macOS gives F11 to Show Desktop by default
+    std::wstring getToolTip(ColumnType colType) const override { return getColumnLabel(colType); }
+#else
     std::wstring getToolTip(ColumnType colType) const override { return getColumnLabel(colType) + L" (F11)"; }
+#endif
 
     void renderColumnLabel(wxDC& dc, const wxRect& rect, ColumnType colType, bool enabled, bool highlighted) override
     {
