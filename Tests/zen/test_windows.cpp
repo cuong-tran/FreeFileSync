@@ -33,10 +33,11 @@ std::string getAttribLetters(const Zstring& itemPath) //throw SysError
     if (exitCode != 0)
         throw SysError(L"attrib: exit code " + numberTo<std::wstring>(exitCode) + L": " + utfTo<std::wstring>(output));
     //"A    SH  R       C:\folder\file": letters in front of the path
-    const size_t pathPos = output.find(itemPath.substr(0, 3)); //drive "C:\"
-    if (pathPos == Zstring::npos)
+    const std::string out = utfTo<std::string>(output);
+    const size_t pathPos = out.find(utfTo<std::string>(itemPath).substr(0, 3)); //drive "C:\"
+    if (pathPos == std::string::npos)
         throw SysError(L"attrib: unexpected output: " + utfTo<std::wstring>(output));
-    return std::string(output.begin(), output.begin() + pathPos);
+    return out.substr(0, pathPos);
 }
 
 void setAttribs(const Zstring& itemPath, const Zstring& flags) //throw SysError; e.g. "+r +h"

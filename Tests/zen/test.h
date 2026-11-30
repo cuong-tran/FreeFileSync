@@ -144,7 +144,7 @@ inline Zstring toZ(const std::filesystem::path& path)
 inline bool wineLacks([[maybe_unused]] const std::string& feature)
 {
 #ifdef ZEN_WIN
-    static const bool onWine = contains(zen::getOsVersion().osName, L"(Wine "); //sys_version.cpp names Wine and its version
+    static const bool onWine = zen::contains(zen::getOsVersion().osName, L"(Wine "); //sys_version.cpp names Wine and its version
     if (onWine)
     {
         wineLimitations.push_back(feature);
