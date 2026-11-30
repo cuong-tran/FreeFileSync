@@ -47,7 +47,25 @@ std_flag() {
 macro_value() {
     local value
     value="$(printf '#include <%s>\n' "$2" | "$CXX" -std=c++2c -x c++ -dM -E - 2>/dev/null | awk -v m="$1" '$1 == "#define" && $2 == m { $1 = ""; $2 = ""; sub(/^  /, ""); print; exit }')"
-    echo "${value:-(not defined)}"
+    if [ -n "$value" ]; then echo "$value"; elif printf '#include <%s>\n' "$2" | "$CXX" -std=c++2c -x c++ -dM -E - 2>/dev/null | grep -q "^#define $1\$"; then echo "(defined)"; else echo "(not defined)"; fi
+}
+
+# standard headers zen code commonly gets transitively from libstdc++ (as in macos-report.sh)
+STD_INCLUDES=()
+for header in type_traits utility cstdlib cmath cstring cstdint limits memory string string_view vector algorithm functional; do
+    STD_INCLUDES+=(-include "$header")
+done
+
+# probe_compile <log> <std flag> <file> <extra flags...>: syntax-check a .cpp, or a header on its own; true without errors
+probe_compile() {
+    local log="$1" std="$2" file="$3"
+    shift 3
+    if [[ "$file" == *.h ]]; then
+        (cd "$ROOT" && "$CXX" "$std" "${BASE_FLAGS[@]}" "$@" -x c++ -include "$file" /dev/null) >"$log" 2>&1
+    else
+        (cd "$ROOT" && "$CXX" "$std" "${BASE_FLAGS[@]}" "$@" "$file") >"$log" 2>&1
+    fi
+    ! grep -q 'error:' "$log"
 }
 
 toolchain_report() {
@@ -83,30 +101,31 @@ int main() { std::expected<int, int> e = 1; return *e - 1; }'
     echo "llvm-mingw $LLVM_MINGW_VERSION in $LLVM_MINGW_DIR"
     echo "$("$CXX" --version | sed -n 1p), target $("$CXX" -dumpmachine)"
     echo "libc++: $(macro_value _LIBCPP_VERSION version)"
-    echo "mingw-w64: $(macro_value __MINGW64_VERSION_STR windows.h)"
+    echo "mingw-w64: $(macro_value __MINGW64_VERSION_MAJOR windows.h).$(macro_value __MINGW64_VERSION_MINOR windows.h).$(macro_value __MINGW64_VERSION_BUGFIX windows.h)"
     echo "_WIN32_WINNT (oldest Windows the headers target by default): $(macro_value _WIN32_WINNT windows.h)"
-    echo "C runtime: __MSVCRT_VERSION__ $(macro_value __MSVCRT_VERSION__ windows.h), _UCRT $(macro_value _UCRT windows.h) (UCRT if 0xE00 and defined)"
+    echo "C runtime: __MSVCRT_VERSION__ $(macro_value __MSVCRT_VERSION__ windows.h) (0xE00: UCRT), _UCRT $(macro_value _UCRT windows.h)"
     echo "linker: $("$HOST-ld" --version 2>&1 | sed -n 1p)"
     echo "resource compiler: $("$HOST-windres" --version 2>&1 | sed -n 1p)"
     for std in c++26 c++2c; do
         if echo 'int main() {}' | "$CXX" -std="$std" -x c++ -fsyntax-only - 2>/dev/null; then echo "-std=$std: accepted"; else echo "-std=$std: rejected"; fi
     done
     std="$(std_flag)"
-    echo "zen probe ($std):"
+    echo "zen probe ($std; after a failure again with common standard headers pre-included, which separates a missing #include from a gap of the toolchain):"
     log="$(mktemp)"
     for file in "${probeFiles[@]}" zen/json.h; do
         local extra=()
         [ "$file" = zen/json.h ] && extra=(-include zen/utf.h)
-        if [[ "$file" == *.h ]]; then
-            (cd "$ROOT" && "$CXX" "$std" "${BASE_FLAGS[@]}" "${extra[@]}" -x c++ -include "$file" /dev/null) >"$log" 2>&1
+        if probe_compile "$log" "$std" "$file" "${extra[@]}"; then
+            echo "    $file: ok"
         else
-            (cd "$ROOT" && "$CXX" "$std" "${BASE_FLAGS[@]}" "$file") >"$log" 2>&1
-        fi
-        if grep -q 'error:' "$log"; then
             echo "    $file: FAILED"
             grep -m1 -B1 'error:' "$log" | sed 's/^/        /'
-        else
-            echo "    $file: ok"
+            if probe_compile "$log" "$std" "$file" "${STD_INCLUDES[@]}" "${extra[@]}"; then
+                echo "        with std includes: ok (only missing #includes)"
+            else
+                echo "        with std includes: FAILED"
+                grep -m1 -B1 'error:' "$log" | sed 's/^/            /'
+            fi
         fi
     done
     echo "C++ library features (compiled and linked with -static):"
@@ -160,7 +179,7 @@ zen_compile() {
         echo
         echo "== Work list: first error per file"
         for file in "${failed[@]}"; do
-            echo "  $file: $(grep -m1 'error:' "$workDir/$(basename "$file").log" | sed -E 's|^'"$ROOT"'/||')"
+            echo "  $file: $(grep -m1 'error:' "$workDir/$(basename "$file").log" | sed -E 's|^'"$ROOT"'/||; s|^\./||')"
         done
         echo
         echo "== Work list: missing headers (header: files whose compile stops there)"
@@ -171,7 +190,7 @@ zen_compile() {
         echo "== Work list: distinct errors (count, location: message; files whose compile reports it)"
         for file in "${failed[@]}"; do
             grep -E 'error:' "$workDir/$(basename "$file").log" | grep -v "file not found" |
-                sed -E 's|^'"$ROOT"'/||; s|^([^:]+:[0-9]+):[0-9]+: |\1: |' | sed "s|\$|\t$file|"
+                sed -E 's|^'"$ROOT"'/||; s|^\./||; s|^([^:]+:[0-9]+):[0-9]+: |\1: |' | sed "s|\$|\t$file|"
         done | sort | uniq | awk -F'\t' '{ n[$1]++; files[$1] = files[$1] " " $2 } END { for (e in n) printf "%5d  %s;%s\n", n[e], e, files[e] }' | sort -k2
     fi
     rm -rf "$workDir"

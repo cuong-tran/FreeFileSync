@@ -8,8 +8,9 @@
 #   build machine, and uploads the build log with a manifest. Then the informational toolchain report, the compile probe
 #   of zen/ for Windows (allowed to fail: its log ends with the work list of M4 step 2) and the toolchain check program
 #   (.github/build/windows-check.cpp, all libraries linked statically).
-# - "Wine": runs the check program under Ubuntu's Wine, including an HTTPS request whose certificate must verify against the
-#   Windows certificate store (Wine's comes from the host's CA certificates) and one with an expired certificate, which must fail.
+# - "Wine": runs the check program under Ubuntu's Wine (.github/build/run-windows-check.sh), including an HTTPS request whose
+#   certificate must verify against the Windows certificate store (Wine's comes from the host's CA certificates) and one to a
+#   local TLS server with a self-signed certificate, which must be refused.
 # - "Windows": the same on windows-2025, natively.
 name: Windows build
 
@@ -200,6 +201,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends wine wine64
           wine --version
 
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v8
         with:
           name: windows-check-x86_64
@@ -208,7 +211,7 @@ jobs:
         run: wineboot --init && wineserver --wait
 
       - name: Run the toolchain check program
-        run: wine ./windows-check.exe --https https://github.com/ --https-bad https://expired.badssl.com/
+        run: .github/build/run-windows-check.sh ./windows-check.exe wine
 
   windows:
     name: Windows
@@ -219,9 +222,12 @@ jobs:
       run:
         shell: bash
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v8
         with:
           name: windows-check-x86_64
 
+      # the local TLS server is the openssl of Git for Windows, which comes with the runner image
       - name: Run the toolchain check program
-        run: ./windows-check.exe --https https://github.com/ --https-bad https://expired.badssl.com/
+        run: .github/build/run-windows-check.sh ./windows-check.exe
