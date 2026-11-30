@@ -15,9 +15,11 @@
 #   Automation permission in a dialog that would hold up the job, and create-dmg mounts its read-write image under /Volumes,
 #   outside the job's folders (the self-hosted CI runner sets it). The hdiutil path mounts nothing outside the work folder.
 # - Afterwards the image is mounted read-only: its content is listed and both apps must pass codesign --verify --strict.
-# - macOS 27 deprecates hdiutil's create, attach, detach and convert in favor of "diskutil image" and "diskutil eject": where
-#   "diskutil image" exists, this script uses it (the hdiutil path then makes an APFS image, readable from macOS 10.13 on), else
-#   hdiutil. create-dmg calls hdiutil itself, so its deprecation warnings remain on macOS 27.
+# - macOS 27 deprecates hdiutil's create, attach, detach and convert in favor of "diskutil image" and "diskutil eject" and warns
+#   about them unless -quiet is given. Where "diskutil image" exists, this script attaches and ejects images with diskutil; it still
+#   creates and converts them with hdiutil -quiet, because "diskutil image create" makes only APFS (or FAT) volumes, and an APFS
+#   volume made by a new macOS is not known to open on the oldest one the apps support (13.3); the image stays HFS+ in UDZO.
+#   create-dmg calls hdiutil itself, so its deprecation warnings remain on macOS 27.
 set -euo pipefail
 [ $# -eq 2 ] || { echo "usage: $0 <folder with FreeFileSync.app and RealTimeSync.app> <output.dmg>" >&2; exit 2; }
 src="$1" out="$2"
@@ -43,13 +45,32 @@ attachImage() # <image> <mount point> readonly|readwrite: never under /Volumes, 
         hdiutil attach -quiet "-$3" -nobrowse -noautoopen -noverify -mountpoint "$2" "$1"
     fi
 }
-detachImage() # <mount point> [force]
+plistValue() # <key path> : from a plist on stdin, empty if missing
+{
+    plutil -extract "$1" raw -o - - 2>/dev/null || true
+}
+imageDiskOf() # <mount point>: the disk image's whole disk (e.g. disk4), for an APFS volume the disk of its container's physical store
+{
+    local disk store
+    disk="$(diskutil info -plist "$1" 2>/dev/null | plistValue ParentWholeDisk)"
+    [ -n "$disk" ] || return 1
+    store="$(diskutil info -plist "$disk" 2>/dev/null | plistValue APFSPhysicalStores.0.APFSPhysicalStore)" # synthesized APFS container
+    if [ -n "$store" ]; then
+        disk="$(diskutil info -plist "$store" 2>/dev/null | plistValue ParentWholeDisk)"
+        [ -n "$disk" ] || return 1
+    fi
+    echo "$disk"
+}
+detachImage() # <mount point> [force]: unmount and detach the image mounted there; fails (with a message) if it can't
 {
     if [ "$haveDiskutilImage" = 1 ]; then
-        if [ "${2:-}" = force ]; then diskutil unmount force "$1" >/dev/null 2>&1 || true; fi
-        quiet diskutil eject "$1"
+        # eject the image's disk, not the mount point: after an unmount the path is a plain folder diskutil can't resolve
+        local disk
+        disk="$(imageDiskOf "$1")" || { echo "[wrap-mac-dmg] no disk image mounted at $1" >&2; return 1; }
+        if [ "${2:-}" = force ]; then quiet diskutil unmount force "$1" || true; fi # the eject below reports what is left
+        quiet diskutil eject "$disk" || { echo "[wrap-mac-dmg] could not eject $disk (mounted at $1)" >&2; return 1; }
     else
-        hdiutil detach -quiet ${2:+-force} "$1"
+        hdiutil detach -quiet ${2:+-force} "$1" || { echo "[wrap-mac-dmg] could not detach the image at $1" >&2; return 1; }
     fi
 }
 
@@ -57,7 +78,7 @@ work="$(mktemp -d "$(t="${TMPDIR:-/tmp}"; echo "${t%/}")/wrap-mac-dmg.XXXXXX")" 
 mountPoint=""
 cleanup()
 {
-    if [ -n "$mountPoint" ]; then detachImage "$mountPoint" force >/dev/null 2>&1 || true; fi
+    if [ -n "$mountPoint" ]; then detachImage "$mountPoint" force || echo "[wrap-mac-dmg] WARNING: the image mounted at $mountPoint may still be attached (diskutil list)" >&2; fi
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -93,7 +114,7 @@ fi
 detachOurs()
 {
     local v
-    while IFS= read -r v; do detachImage "$v" force >/dev/null 2>&1 || true; done < <(mountedLikeImage)
+    while IFS= read -r v; do detachImage "$v" force || echo "[wrap-mac-dmg] WARNING: could not detach $v" >&2; done < <(mountedLikeImage)
 }
 
 createDmg() # extra create-dmg options...
@@ -103,18 +124,14 @@ createDmg() # extra create-dmg options...
         --icon FreeFileSync.app 150 170 --icon RealTimeSync.app 330 170 --app-drop-link 510 170 \
         --hdiutil-retries 10 "$@" "$out" "$staging"
 }
-# without the Finder window layout: diskutil image or hdiutil alone, with the volume icon; the read-write copy is mounted inside the
-# work folder
+# without the Finder window layout: hdiutil (and diskutil to attach) alone, with the volume icon; the read-write copy is mounted inside
+# the work folder
 hdiutilDmg()
 {
     local rw="$work/rw.dmg" rwMount="$work/rw-mnt"
     ln -s /Applications "$staging/Applications"
     cp -X "$volIcon" "$staging/.VolumeIcon.icns"
-    if [ "$haveDiskutilImage" = 1 ]; then
-        quiet diskutil image create from --format RAW --volumeName "$volName" "$staging" "$rw"
-    else
-        hdiutil create -quiet -volname "$volName" -srcfolder "$staging" -fs HFS+ -format UDRW -ov "$rw"
-    fi
+    hdiutil create -quiet -volname "$volName" -srcfolder "$staging" -fs HFS+ -format UDRW -ov "$rw"
     mkdir -p "$rwMount"
     mountPoint="$rwMount" # detached by cleanup() if a step below fails
     attachImage "$rw" "$rwMount" readwrite
@@ -122,11 +139,7 @@ hdiutilDmg()
     xattr -wx com.apple.FinderInfo 0000000000000000040000000000000000000000000000000000000000000000 "$rwMount"
     detachImage "$rwMount"
     mountPoint=""
-    if [ "$haveDiskutilImage" = 1 ]; then
-        quiet diskutil image create from --format UDZO "$rw" "$out"
-    else
-        hdiutil convert -quiet "$rw" -format UDZO -ov -o "$out"
-    fi
+    hdiutil convert -quiet "$rw" -format UDZO -ov -o "$out"
     rm -f "$rw"
 }
 method=""
@@ -142,7 +155,7 @@ else
 fi
 if [ -z "$method" ]; then
     hdiutilDmg
-    method="$([ "$haveDiskutilImage" = 1 ] && echo "diskutil image" || echo hdiutil) (volume icon, no window layout)"
+    method="hdiutil (volume icon, no window layout)"
 fi
 echo "[wrap-mac-dmg] made with $method: $out"
 
