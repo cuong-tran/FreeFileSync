@@ -125,12 +125,17 @@ int main(int argc, char* argv[])
         else
             reportFailure("main", 0, "not ported yet: " + np + " (set ZEN_TEST_ALLOW_NOT_PORTED=1 while the port is in progress)");
 
+    for (const std::string& wl : wineLimitations)
+        std::cout << "not tested under Wine (Wine lacks it, Windows runs it): " << wl << std::endl;
+
     std::cout << "== zen tests: " << tests.size() - skippedCount - notPortedTests.size() << " test cases, " << checkCount << " checks, " <<
               failureCount << " failures, " << knownIssueCount << " known issues";
     if (skippedCount > 0)
         std::cout << ", " << skippedCount << " skipped (no sandbox)";
     if (!notPortedTests.empty())
         std::cout << ", " << notPortedTests.size() << " not ported yet";
+    if (!wineLimitations.empty())
+        std::cout << ", " << wineLimitations.size() << " parts skipped under Wine";
     std::cout << std::endl;
     return failureCount == 0 ? 0 : 1;
 }

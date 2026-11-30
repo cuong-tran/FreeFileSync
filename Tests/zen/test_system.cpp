@@ -132,6 +132,9 @@ TEST_CASE(processExec)
 
 TEST_CASE(processPriority)
 {
+    if (wineLacks("background processing mode (Wine: SetPriorityClass(PROCESS_MODE_BACKGROUND_BEGIN) fails with ERROR_INVALID_PARAMETER)"))
+        return;
+
     //background: lower I/O priority (Linux: ioprio class "best effort" 6, macOS: IOPOL_UTILITY), restored by the destructor
     CHECK_NO_THROW(SetProcessPriority{ProcessPriority::background});
     CHECK_NO_THROW(SetProcessPriority{ProcessPriority::normal});
