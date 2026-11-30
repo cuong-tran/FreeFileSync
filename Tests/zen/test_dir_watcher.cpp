@@ -10,6 +10,10 @@
 using namespace zen;
 using namespace zentest;
 
+#if defined ZEN_WIN //no Windows implementation of zen/dir_watcher.h yet (ReadDirectoryChangesW): M4 step 3
+NOT_PORTED_YET_TEST_CASE(dirWatcher, "directory watcher (zen/dir_watcher.h), M4 step 3")
+#else
+
 
 namespace
 {
@@ -265,4 +269,5 @@ TEST_CASE(dirWatcherUnmount)
         ++checkCount;
     }
 }
+#endif
 #endif

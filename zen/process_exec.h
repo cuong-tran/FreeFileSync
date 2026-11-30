@@ -6,7 +6,7 @@
 #pragma once
 
 #include "file_error.h"
-#if defined ZEN_MAC
+#if defined ZEN_MAC || defined ZEN_WIN
     #include <mutex>
 #endif
 
@@ -28,6 +28,12 @@ void openWithDefaultApp(const Zstring& itemPath); //throw FileError
 /*  macOS has no pipe2(), SOCK_CLOEXEC or accept4(): a file descriptor created without an atomic close-on-exec flag leaks into a
     child process that another thread forks before FD_CLOEXEC is set. Hold this lock from creating such a descriptor until
     FD_CLOEXEC is set: consoleExecute() holds it from creating its pipe until fork() returns. Not covered: forks outside zen.  */
+[[nodiscard]] std::unique_lock<std::mutex> lockFdInheritance();
+#elif defined ZEN_WIN
+/*  Windows, the same problem with handles: an inheritable handle leaks into every child that another thread starts with
+    CreateProcess(bInheritHandles = TRUE) and no PROC_THREAD_ATTRIBUTE_HANDLE_LIST (e.g. wxExecute()). Hold this lock from creating
+    an inheritable handle until the CreateProcess() that hands it on returns, and around every CreateProcess() that inherits handles
+    without a handle list: consoleExecute() does. Not covered: processes started outside zen.  */
 [[nodiscard]] std::unique_lock<std::mutex> lockFdInheritance();
 #endif
 }

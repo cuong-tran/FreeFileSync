@@ -10,6 +10,7 @@
 #include "sys_version.h"
 
 #include "build_info.h"
+#if !defined ZEN_WIN //Windows: zen/sys_info_win.cpp
     #include <iostream>
     #include "symlink_target.h"
     #include "file_io.h"
@@ -353,3 +354,4 @@ bool zen::runningElevated() //throw FileError
     return getLoginUser() != "root"; //throw FileError
     //consider "root login" like "UAC disabled" on Windows
 }
+#endif

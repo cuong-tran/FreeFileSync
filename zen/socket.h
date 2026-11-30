@@ -6,6 +6,11 @@
 #pragma once
 
 #include "sys_error.h"
+
+#if defined ZEN_WIN
+    //Windows sockets (Winsock 2) come with M4 step 3 of docs/PORTING_PLAN.md; until then this header declares nothing on Windows,
+    //and its users (afs/sftp.cpp, afs/gdrive.cpp) are not built there yet
+#else
     #include <idn2.h>
     #include <unistd.h> //close
     #include <signal.h>
@@ -315,3 +320,4 @@ void setNonBlocking(SocketType socket, bool nonBlocking) //throw SysError
         THROW_LAST_SYS_ERROR(nonBlocking ? "fcntl(F_SETFL, O_NONBLOCK)" : "fcntl(F_SETFL, ~O_NONBLOCK)");
 }
 }
+#endif

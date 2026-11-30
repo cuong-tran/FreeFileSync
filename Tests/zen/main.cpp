@@ -16,17 +16,35 @@ using namespace zentest;
 namespace fs = std::filesystem;
 
 
-int main(int argc, char* argv[])
+namespace
 {
+int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0] is the program
+{
+    const size_t argc = argv.size();
+
+    //hidden mode for the command line round trip of escapeCommandArg() (test_system.cpp): prints each argument as hex of its UTF-8
+    //bytes, one per line, so that neither the console's code page nor blanks can change what the test compares
+    if (argc >= 2 && argv[1] == "--print-args")
+    {
+        for (size_t i = 2; i < argc; ++i)
+        {
+            std::cout << "ARG ";
+            for (const unsigned char c : argv[i])
+                std::cout << "0123456789abcdef"[c >> 4] << "0123456789abcdef"[c & 15];
+            std::cout << '\n';
+        }
+        return 0;
+    }
+
     fs::path rootPath = fs::temp_directory_path();
     std::vector<std::string> selected;
     bool listOnly = false;
 
-    for (int i = 1; i < argc; ++i)
+    for (size_t i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
         if (arg == "--root" && i + 1 < argc)
-            rootPath = toPath(argv[++i]);
+            rootPath = toPath(Zstring(argv[++i]));
         else if (arg == "--list")
             listOnly = true;
         else if (arg.starts_with("--"))
@@ -64,7 +82,16 @@ int main(int argc, char* argv[])
         std::cerr << "folder already exists: " << basePath << '\n';
         return 2;
     }
-    const fs::path baseCanonical = fs::canonical(basePath); //tests compare paths: avoid symlinks in the temp folder path (e.g. /tmp => /private/tmp on macOS)
+    fs::path baseCanonical = fs::canonical(basePath); //tests compare paths: avoid symlinks in the temp folder path (e.g. /tmp => /private/tmp on macOS)
+#ifdef ZEN_WIN
+    //Windows: canonical() is GetFinalPathNameByHandleW(): "\\?\C:\..." (also long names for 8.3 short ones, e.g. RUNNER~1),
+    //but zen's paths have no "\\?\" prefix (zen adds it at the Win32 call, toWinApiPath())
+    //(done here, not with zen::fromWinApiPath(): zen_test_fallback links main.cpp without zen/file_path.cpp)
+    if (std::wstring p = baseCanonical.wstring(); p.starts_with(LR"(\\?\UNC\)"))
+        baseCanonical = LR"(\\)" + p.substr(8);
+    else if (p.starts_with(LR"(\\?\)"))
+        baseCanonical = p.substr(4);
+#endif
 
     const bool inSandbox = std::getenv("ZEN_TEST_SANDBOX") != nullptr;
     size_t skippedCount = 0;
@@ -93,8 +120,15 @@ int main(int argc, char* argv[])
         }
 
         std::error_code ec;
-        fs::permissions(testPath, fs::perms::owner_all, fs::perm_options::add, ec); //in case a test left it read-only
-        fs::remove_all(testPath, ec);
+        const fs::path testPathLong = toPath(toZ(testPath)); //Windows: "\\?\" prefix, for long names and names with trailing blanks or dots
+        fs::permissions(testPathLong, fs::perms::owner_all, fs::perm_options::add, ec); //in case a test left it read-only
+        //...and everything in it: remove_all() fails on read-only items on Windows (the read-only attribute), and on read-only folders
+        std::error_code ecIt;
+        for (auto it = fs::recursive_directory_iterator(testPathLong, ecIt); !ecIt && it != fs::recursive_directory_iterator(); it.increment(ecIt))
+            if (std::error_code ecLink; !it->is_symlink(ecLink))
+                fs::permissions(it->path(), fs::perms::owner_all, fs::perm_options::add, ec);
+        ec.clear();
+        fs::remove_all(testPathLong, ec);
         if (ec)
             reportFailure(tc.name, 0, "cannot remove test folder: " + ec.message());
 
@@ -116,12 +150,36 @@ int main(int argc, char* argv[])
         else
             reportFailure("main", 0, "not ported yet: " + np + " (set ZEN_TEST_ALLOW_NOT_PORTED=1 while the port is in progress)");
 
+    for (const std::string& wl : wineLimitations)
+        std::cout << "not tested under Wine (Wine lacks it, Windows runs it): " << wl << std::endl;
+
     std::cout << "== zen tests: " << tests.size() - skippedCount - notPortedTests.size() << " test cases, " << checkCount << " checks, " <<
               failureCount << " failures, " << knownIssueCount << " known issues";
     if (skippedCount > 0)
         std::cout << ", " << skippedCount << " skipped (no sandbox)";
     if (!notPortedTests.empty())
         std::cout << ", " << notPortedTests.size() << " not ported yet";
+    if (!wineLimitations.empty())
+        std::cout << ", " << wineLimitations.size() << " parts skipped under Wine";
     std::cout << std::endl;
     return failureCount == 0 ? 0 : 1;
 }
+}
+
+
+#ifdef ZEN_WIN
+//Windows: wmain (linked with -municode): the arguments as UTF-16, converted to UTF-8 without loss; main()'s char arguments would be in
+//the ANSI code page, which can't hold every name
+int wmain(int argc, wchar_t* argv[])
+{
+    std::vector<std::string> args;
+    for (int i = 0; i < argc; ++i)
+        args.push_back(zen::utfTo<std::string>(std::wstring_view(argv[i])));
+    return runTests(args);
+}
+#else
+int main(int argc, char* argv[])
+{
+    return runTests(std::vector<std::string>(argv, argv + argc));
+}
+#endif

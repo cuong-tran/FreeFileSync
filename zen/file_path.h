@@ -6,10 +6,15 @@
 #pragma once
 
 #include "zstring.h"
+#include "build_info.h"
 
 namespace zen
 {
+#if defined ZEN_WIN
+    const Zchar FILE_NAME_SEPARATOR = '\\';
+#else
     const Zchar FILE_NAME_SEPARATOR = '/';
+#endif
 
 /* forbidden characters in file names:
    Windows: <>:"/\|?*   https://docs.microsoft.com/de-de/windows/win32/fileio/naming-a-file#naming-conventions
@@ -50,6 +55,20 @@ struct LessNativePath { bool operator()(const Zstring& lhs, const Zstring& rhs) 
 //------------------------------------------------------------------------------------------
 
 std::optional<Zstring> getEnvironmentVar(const ZstringView name);
+
+#if defined ZEN_WIN
+/*  The one place where a path meets the Win32 API: Zstring is UTF-8 on every platform, Win32 takes UTF-16.
+    toWinApiPath(): UTF-16, and absolute paths get the "\\?\" prefix, which lifts MAX_PATH (260 characters) without the
+    application manifest's longPathAware setting, and passes names that Win32 would otherwise alter (trailing dots and blanks):
+        C:\folder           ->  \\?\C:\folder
+        \\server\share\dir  ->  \\?\UNC\server\share\dir
+    A prefixed path is used as is: it must be absolute, with backslash separators and without "." or ".." elements. So "/" is
+    turned into a backslash (never part of a Windows name), and a path with a "." or ".." element, a relative path or a device path is passed
+    without prefix (subject to MAX_PATH).
+    fromWinApiPath(): UTF-8, and a "\\?\" or "\\?\UNC\" prefix removed (e.g. from GetFinalPathNameByHandleW()).          */
+std::wstring toWinApiPath(const Zstring& path);
+Zstring fromWinApiPath(std::wstring_view path);
+#endif
 
 
 }
