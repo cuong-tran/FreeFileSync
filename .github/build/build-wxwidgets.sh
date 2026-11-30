@@ -16,7 +16,8 @@ NAME="wxWidgets-$WXWIDGETS_VERSION"
 DEPS=()
 [ "$FFS_TARGET" != win-x86_64 ] || DEPS+=(zlib) # Windows: zlib from the prefix (build-zlib.sh), elsewhere the system's
 
-if is_installed "$NAME" "${DEPS[@]}"; then
+# ${DEPS[@]+...}: an empty array is an unbound variable for "set -u" in bash before 4.4
+if is_installed "$NAME" ${DEPS[@]+"${DEPS[@]}"}; then
     log "$NAME already installed in $INSTALL_DIR"
     exit 0
 fi
@@ -76,4 +77,4 @@ fi
 make -j "$JOBS"
 make install
 [ "$FFS_TARGET" = linux ] || verify_target_arch "$(find "$INSTALL_DIR/lib" -maxdepth 1 -name 'libwx_*core*.a' -print -quit)"
-mark_installed "$NAME" "${DEPS[@]}"
+mark_installed "$NAME" ${DEPS[@]+"${DEPS[@]}"}
