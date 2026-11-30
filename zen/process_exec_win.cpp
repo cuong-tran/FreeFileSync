@@ -17,17 +17,33 @@
 using namespace zen;
 
 
+std::unique_lock<std::mutex> zen::lockFdInheritance()
+{
+    static constinit std::mutex handleInheritanceMutex; //trivially destructible: no shutdown order issue
+    return std::unique_lock(handleInheritanceMutex);
+}
+
+
 Zstring zen::escapeCommandArg(const Zstring& arg)
 {
-    /*  one argument for the command line that consoleExecute() hands to cmd.exe:
-        - quoted if it has blanks or characters cmd.exe gives a meaning (& | < > ^ ( ) ;): inside quotes cmd.exe takes them literally
-        - quotes are escaped as \" and backslashes before a quote are doubled, the rules of CommandLineToArgvW() and the C runtime
+    /*  An argument passes two parsers: consoleExecute() hands the command line to cmd.exe (/d /v:off /s /c), which starts the program,
+        and the program's C runtime (or CommandLineToArgvW()) splits what it gets into arguments. It must arrive byte for byte:
+        - argv layer: the argument in quotes, quotes inside as \", backslashes before a quote and before the closing quote doubled
           https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments
-        - %VAR% is expanded by cmd.exe even inside quotes and can't be escaped there: FreeFileSync's own commands use it on purpose  */
-    if (!arg.empty() && std::none_of(arg.begin(), arg.end(), [](const char c) { return contains(" \t\"&|<>^();,=", c); }))
+        - cmd.exe layer: cmd.exe toggles its quoted state at every quote (it knows no \") and expands %VAR% everywhere, also inside
+          quotes. Inside its quoted state & | < > ( ) ^ are literal, and ! is too (delayed expansion is off: /v:off). So:
+          1. no " and no %: the quoted argument as is; cmd.exe is in its quoted state for all of it (also fine for a program path,
+             which cmd.exe needs in plain quotes to find a program in a folder with blanks)
+          2. with " or %: ^ before every character cmd.exe gives a meaning, the argument's own quotes included. cmd.exe then never
+             enters its quoted state for this argument and removes every caret. %PATH% becomes ^%PATH^%: cmd.exe looks for a
+             variable "PATH^", finds none, keeps the text, and then drops the carets
+          https://learn.microsoft.com/en-us/archive/blogs/twistylittlepassagesallalike/everyone-quotes-command-line-arguments-the-wrong-way
+        Line breaks and NUL can't pass cmd.exe at all (it ends the command there): consoleExecute() rejects them with SysError.
+        Callers must not put quotes around the result (FreeFileSync removes them from its macros: main_dlg.cpp).  */
+    if (!arg.empty() && std::none_of(arg.begin(), arg.end(), [](const char c) { return contains(" \t\"%&|<>^()!;,=", c); }))
         return arg;
 
-    Zstring output = Zstr("\"");
+    Zstring quoted = Zstr("\"");
     size_t backslashes = 0;
     for (const char c : arg)
     {
@@ -37,14 +53,25 @@ Zstring zen::escapeCommandArg(const Zstring& arg)
         {
             if (c == '"')
                 for (size_t i = 0; i < backslashes + 1; ++i) //double the backslashes before a quote, and escape the quote
-                    output += '\\';
+                    quoted += '\\';
             backslashes = 0;
         }
-        output += c;
+        quoted += c;
     }
     for (size_t i = 0; i < backslashes; ++i) //backslashes before the closing quote are doubled
-        output += '\\';
-    output += '"';
+        quoted += '\\';
+    quoted += '"';
+
+    if (!contains(arg, '"') && !contains(arg, '%'))
+        return quoted; //case 1
+
+    Zstring output; //case 2
+    for (const char c : quoted)
+    {
+        if (contains("()%!^\"<>&|", c))
+            output += '^';
+        output += c;
+    }
     return output;
 }
 
@@ -72,7 +99,8 @@ Zstring decodeConsoleOutput(const std::string& output)
 
 std::pair<int /*exit code*/, Zstring> zen::consoleExecute(const Zstring& cmdLine, std::optional<int> timeoutMs) //throw SysError, SysErrorTimeOut
 {
-    /*  cmd.exe /d /s /c "<command line>": /d no AutoRun commands from the registry, /s: the quotes around the command line are removed
+    /*  cmd.exe /d /v:off /s /c "<command line>": /d no AutoRun commands from the registry, /v:off no !VAR! expansion (escapeCommandArg()),
+        /s: the quotes around the command line are removed
         as they are, whatever is inside. cmd.exe from the system folder, never one in the current folder.
 
         Output: STDOUT and STDERR go to a temporary file the child inherits, not to a pipe: a pipe would need a reader while waiting
@@ -85,11 +113,19 @@ std::pair<int /*exit code*/, Zstring> zen::consoleExecute(const Zstring& cmdLine
     systemDir.resize(sysDirLen);
     const std::wstring cmdExePath = systemDir + L"\\cmd.exe";
 
-    std::wstring cmdLineW = L"\"" + cmdExePath + L"\" /d /s /c \"" + utfTo<std::wstring>(cmdLine) + L'"'; //CreateProcessW() may modify it
+    //cmd.exe ends a command at a line break, and nothing can escape one (see escapeCommandArg()): fail instead of running a cut command
+    if (std::any_of(cmdLine.begin(), cmdLine.end(), [](const char c) { return c == '\n' || c == '\r' || c == '\0'; }))
+        throw SysError(formatSystemError("consoleExecute", L"", L"The command line contains a line break, which cmd.exe cannot pass on."));
+
+    //  /v:off: no delayed expansion of !VAR!, whatever the registry says (escapeCommandArg() relies on it)
+    std::wstring cmdLineW = L"\"" + cmdExePath + L"\" /d /v:off /s /c \"" + utfTo<std::wstring>(cmdLine) + L'"'; //CreateProcessW() may modify it
 
     Zstring tempFilePath;
     try { tempFilePath = appendPath(getTempFolderPath(), Zstr("FFS-") + utfTo<Zstring>(formatAsHexString(generateGUID()))); /*throw FileError*/ }
     catch (const FileError& e) { throw SysError(replaceCpy(e.toString(), L"\n\n", L'\n')); }
+
+    //from the first inheritable handle until CreateProcess() returns: no other child may inherit these handles (see lockFdInheritance())
+    std::unique_lock inheritanceLock = lockFdInheritance();
 
     SECURITY_ATTRIBUTES secAttr = {};
     secAttr.nLength = sizeof(secAttr);
@@ -143,6 +179,10 @@ std::pair<int /*exit code*/, Zstring> zen::consoleExecute(const Zstring& cmdLine
                           &startupInfo.StartupInfo,     //lpStartupInfo
                           &procInfo))                   //lpProcessInformation
         THROW_LAST_SYS_ERROR("CreateProcess");
+    //the child has its copies: ours stay open while we wait, so they must not be inheritable any more when the lock is released
+    ::SetHandleInformation(hTempFile, HANDLE_FLAG_INHERIT, 0);
+    ::SetHandleInformation(hNul,      HANDLE_FLAG_INHERIT, 0);
+    inheritanceLock.unlock();
     ZEN_ON_SCOPE_EXIT(::CloseHandle(procInfo.hThread));
     ZEN_ON_SCOPE_EXIT(::CloseHandle(procInfo.hProcess));
 
