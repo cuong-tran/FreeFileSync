@@ -102,8 +102,9 @@ int main(int argc, char* argv[])
         }
 
         std::error_code ec;
-        fs::permissions(testPath, fs::perms::owner_all, fs::perm_options::add, ec); //in case a test left it read-only
-        fs::remove_all(testPath, ec);
+        const fs::path testPathLong = toPath(toZ(testPath)); //Windows: "\\?\" prefix, for long names and names with trailing blanks or dots
+        fs::permissions(testPathLong, fs::perms::owner_all, fs::perm_options::add, ec); //in case a test left it read-only
+        fs::remove_all(testPathLong, ec);
         if (ec)
             reportFailure(tc.name, 0, "cannot remove test folder: " + ec.message());
 
