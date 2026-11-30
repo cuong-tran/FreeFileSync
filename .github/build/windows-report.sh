@@ -154,27 +154,36 @@ int main() { std::expected<int, int> e = 1; return *e - 1; }'
 zen_compile() {
     local prefix="${1:?usage: windows-report.sh zen-compile <deps prefix>}" std file log
     std="$(std_flag)"
-    # <cstdlib> first: zen/i18n.h, which the makefiles force-include, calls std::abs(int64_t) without including it, so without
-    # it every file would stop there and the work list would show nothing else (item 1 of the list, fixed in M4 step 2)
-    local flags=("$std" -ferror-limit=0 -include cstdlib) flag
+    local flags=("$std" -ferror-limit=0) flag
     for flag in "${BASE_FLAGS[@]}"; do [ "$flag" = -Wfatal-errors ] || flags+=("$flag"); done
     # the libraries' own flags (CURL_STATICLIB for the static libcurl), as the makefiles will take them from pkg-config
     local pcFlags
     read -r -a pcFlags <<<"$(PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig" pkg-config --cflags libcurl libssh2 libidn2 openssl zlib 2>/dev/null)"
     flags+=(${pcFlags[@]+"${pcFlags[@]}"} -I"$prefix/include") # empty arrays: see build-wxwidgets.sh
-    echo "zen on Windows x64: $("$CXX" --version | sed -n 1p), $std, libraries from $prefix; <cstdlib> pre-included (see above)"
-    local ok=0 failed=() extra workDir
+    echo "zen on Windows x64: $("$CXX" --version | sed -n 1p), $std, libraries from $prefix"
+    local ok=0 failed=() extra workDir fileFlags preinclude=""
     workDir="$(mktemp -d)"
-    # headers that no zen/*.cpp includes (socket.h: afs/sftp.cpp, afs/gdrive.cpp) are checked on their own
-    for file in "$ROOT"/zen/*.cpp "$ROOT"/zen/socket.h; do
-        [ -f "$file" ] || continue
-        file="zen/$(basename "$file")"
+    # zen/i18n.h first, on its own and exactly as the makefiles force-include it into every file. While it doesn't compile
+    # (it calls std::abs(int64_t) without <cstdlib>), every other file would stop at the same line, so they get <cstdlib>
+    # pre-included until it does; once it compiles, nothing is pre-included and every file is checked as the makefiles build it.
+    # Headers that no zen/*.cpp includes (socket.h: afs/sftp.cpp, afs/gdrive.cpp) are checked on their own too.
+    for file in zen/i18n.h "$ROOT"/zen/*.cpp "$ROOT"/zen/socket.h; do
+        if [ "$file" != zen/i18n.h ]; then
+            [ -f "$file" ] || continue
+            file="zen/$(basename "$file")"
+        fi
         # crash_report_sentry.cpp is built only with FFS_SENTRY=1; the macOS implementations (*_mac.*) are not built for Windows
         [ "$file" = zen/crash_report_sentry.cpp ] && continue
         [[ "$file" == *_mac.* ]] && continue
         log="$workDir/$(basename "$file").log"
-        if [[ "$file" == *.h ]]; then extra=(-x c++ -include "$file" /dev/null); else extra=("$file"); fi
-        if (cd "$ROOT" && "$CXX" "${flags[@]}" "${extra[@]}") >"$log" 2>&1 && ! grep -q 'error:' "$log"; then
+        fileFlags=("${flags[@]}")
+        if [ "$file" = zen/i18n.h ]; then
+            extra=(-x c++ /dev/null) # BASE_FLAGS force-include it
+        else
+            [ -z "$preinclude" ] || fileFlags=("$std" -include cstdlib "${flags[@]:1}") # before the forced zen/i18n.h
+            if [[ "$file" == *.h ]]; then extra=(-x c++ -include "$file" /dev/null); else extra=("$file"); fi
+        fi
+        if (cd "$ROOT" && "$CXX" "${fileFlags[@]}" "${extra[@]}") >"$log" 2>&1 && ! grep -q 'error:' "$log"; then
             ok=$((ok + 1))
             if grep -q 'warning:' "$log"; then echo "== $file: warnings"; cat "$log"; fi
             rm -f "$log"
@@ -182,22 +191,38 @@ zen_compile() {
             failed+=("$file")
             echo "== $file: FAILED ($(grep -c 'error:' "$log") errors)"
             cat "$log"
+            if [ "$file" = zen/i18n.h ]; then
+                preinclude=1
+                echo "== zen/i18n.h does not compile on its own: the other files get <cstdlib> pre-included before it, so that they"
+                echo "   show their own errors; a missing <cstdlib> elsewhere shows only once zen/i18n.h compiles"
+            fi
         fi
     done
     echo
     echo "== $ok compile, ${#failed[@]} fail${failed[*]:+: ${failed[*]}}"
     if [ ${#failed[@]} -gt 0 ]; then
         echo
-        # the first error located in the file itself (the one to fix there) and, if one comes earlier, the first one from a
-        # shared header (which every file including it repeats)
-        echo "== Work list: first error per file (in the file itself; [header] first error from an included header)"
-        local errors own shared
+        # per file: the first error located in the file itself (the one to fix there), and the first error from an included
+        # header that not every failed file reports (one that all of them repeat, such as build_info.h's, says nothing about
+        # the file; it is in the list of distinct errors below)
+        echo "== Work list: first error per file (in the file itself; [header] first error from an included header that not every failed file shares)"
+        local errors own shared line
+        local -A headerErrorFiles=()
         for file in "${failed[@]}"; do
             errors="$(grep 'error:' "$workDir/$(basename "$file").log" | sed -E 's|^'"$ROOT"'/||; s|^\./||')"
-            own="$(grep -m1 -F "$file:" <<<"$errors")"
-            shared="$(grep -m1 -vF "$file:" <<<"$errors")"
+            while IFS= read -r line; do
+                [ -n "$line" ] && headerErrorFiles["$line"]=$(( ${headerErrorFiles["$line"]:-0} + 1 ))
+            done < <(awk -v f="$file:" 'index($0, f) != 1' <<<"$errors" | sort -u)
+        done
+        for file in "${failed[@]}"; do
+            errors="$(grep 'error:' "$workDir/$(basename "$file").log" | sed -E 's|^'"$ROOT"'/||; s|^\./||')"
+            own="$(awk -v f="$file:" 'index($0, f) == 1 { print; exit }' <<<"$errors")"
+            shared=""
+            while IFS= read -r line; do
+                if [ -n "$line" ] && [ "${headerErrorFiles["$line"]:-0}" -lt ${#failed[@]} ]; then shared="$line"; break; fi
+            done < <(awk -v f="$file:" 'index($0, f) != 1' <<<"$errors")
             echo "  $file: ${own:-(none in the file itself)}"
-            [ -z "$shared" ] || [ "$(grep -m1 . <<<"$errors")" = "$own" ] || echo "      [header] $shared"
+            [ -z "$shared" ] || echo "      [header] $shared"
         done
         echo
         echo "== Work list: missing headers (header: files whose compile stops there)"
@@ -239,8 +264,13 @@ check_exe() {
     [ -n "$imports" ] || { echo "error: no imported DLLs found in $out (objdump output not understood)" >&2; return 1; }
     echo "imports:"
     while IFS= read -r dll; do echo "    $dll"; done <<<"$imports"
-    if grep -iqE '^(libc\+\+|libunwind|libwinpthread|zlib|libcrypto|libssl|libcurl|libssh2|libidn2|wx)' <<<"$imports"; then
-        echo "error: $out imports a DLL that should have been linked statically" >&2
+    # an allow-list: the UCRT's api-ms-win-* sets and DLLs that are part of every Windows; anything else (libc++, libwinpthread,
+    # libssp, libintl, libiconv, a library of the prefix) should have been linked statically
+    local foreign
+    foreign="$(grep -viE '^(api-ms-win-[a-z0-9-]+|kernel32|user32|gdi32|shell32|advapi32|ws2_32|crypt32|bcrypt|ncrypt|ole32|oleaut32|comctl32|comdlg32|uxtheme|oleacc|shlwapi|version|winspool|winspool\.drv|imm32|rpcrt4|winmm|msimg32|iphlpapi|secur32|ntdll|dwmapi|userenv|wininet|winhttp|normaliz|dnsapi|mpr|netapi32|setupapi|cfgmgr32|gdiplus|shcore|propsys|wtsapi32|powrprof)\.(dll|drv)$' <<<"$imports")"
+    if [ -n "$foreign" ]; then
+        echo "error: $out imports DLLs that are not part of Windows (they should have been linked statically):" >&2
+        while IFS= read -r dll; do echo "    $dll"; done <<<"$foreign" >&2
         return 1
     fi
 }
