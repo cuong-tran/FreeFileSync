@@ -40,7 +40,9 @@ elif [ "$FFS_TARGET" = win-x86_64 ]; then
     # trusted as in other Windows programs. No CA bundle path of the build machine is compiled in; a CURLOPT_CAINFO the app
     # sets (upstream passes Resources/cacert.pem for Google Drive) is searched in addition to the store.
     # Schannel, WinIDN and LDAP (wldap32) stay off, so that every platform uses OpenSSL and libidn2.
-    "$SOURCE_DIR/$NAME/configure" \
+    # PKG_CONFIG with --static: configure's link tests need the libraries' private dependencies (the static libcrypto needs
+    # ws2_32, gdi32 and crypt32; libssh2 needs libcrypto and zlib), which plain "pkg-config --libs" leaves out.
+    PKG_CONFIG="pkg-config --static" "$SOURCE_DIR/$NAME/configure" \
         --host="$AUTOCONF_HOST" \
         --prefix="$INSTALL_DIR" \
         --with-openssl="$INSTALL_DIR" \
