@@ -23,11 +23,11 @@ Running log for the multi-platform port. The plan is in [`docs/PORTING_PLAN.md`]
 | CI | macOS jobs on the owner's self-hosted runner (label `self-hosted`) | done, merged as [#15](https://github.com/cuong-tran/FreeFileSync/pull/15) (squash, `b4617dc`) after all checks passed | `79879b9..2d06b25` | two reviews, 16 findings, all fixed |
 | M3 macOS | Fixes from the first test on a real Mac (`docs/MAC_TEST_REPORT.md` on branch `mac-test-report`) | done, merged as [#14](https://github.com/cuong-tran/FreeFileSync/pull/14) (squash, `a108fff`) | `5b2dbe1..mac-test-fixes` | review by a separate reviewer session on the PR: 11 findings, all fixed; branch rewritten once to drop 8 stray `.d` files (owner's instruction) |
 | Review | [#14](https://github.com/cuong-tran/FreeFileSync/pull/14) `mac-test-fixes` (fixed by another session of the owner's) | review loop finished at `c06fbaf` (after a second pass for fixes from testing on a real Mac): 5 rounds, 14 findings (13 fixed, 1 withdrawn), all checks green, no conflicts. GitHub refused the approval (same account as the author); a comment on the PR stands in for it. Not merged by this session | | |
-| M4 Windows | | not started: team set up 2026-11-30, on hold at the owner's request | | |
+| M4 Windows | 1. Toolchain and dependency cross builds | in progress (Windows engineer, since 2026-11-30) | | |
 
-## Paused
+## Paused (lifted 2026-11-30)
 
-M4 (Windows) is paused by the owner (2026-11-25) until the Mac test findings are dealt with. The Mac test fixes are merged ([#14](https://github.com/cuong-tran/FreeFileSync/pull/14)). On 2026-11-30 the owner asked to continue with a team of sessions; the team is set up (see Team) and on hold at the owner's request before any development. To resume: the owner says go; the coordinator then sends "go" to the Windows engineer (M4 step 1) and the macOS engineer (remaining Mac test findings).
+M4 (Windows) is paused by the owner (2026-11-25) until the Mac test findings are dealt with. The Mac test fixes are merged ([#14](https://github.com/cuong-tran/FreeFileSync/pull/14)). On 2026-11-30 the owner asked to continue with a team of sessions; the team was set up (see Team), held briefly at the owner's request, and started the same day: the Windows engineer on M4 step 1, the macOS engineer on the remaining Mac test findings.
 
 ## Team
 
@@ -43,7 +43,7 @@ Set up on 2026-11-30. Each engineer works in its own worktree and branch and nev
 | Upstream integrator | Sonnet 5.5 subagent | checks for upstream releases and keeps `dev` level with `main` before each milestone PR; 2026-11-30: 14.13 (2026-10-16) is the newest, nothing to import, `dev` not behind `main` | |
 | Shared-code engineer, Linux engineer | not staffed | file ownership above keeps shared files single-writer; Linux has no M4 work beyond staying green in CI | |
 
-No Windows machine is available (the Parallels entries in the home folder point to a missing VM, no Docker or Wine): Windows builds and tests run in GitHub Actions only.
+No Windows machine is available (the Parallels entries in the home folder point to a missing VM, no Docker or Wine): Windows builds and tests run in GitHub Actions (Wine on ubuntu, `windows-2025`); the owner is installing CrossOver on the Mac as an extra local device, used only with exes from this repository's CI, in a bottle of its own (`ffs-test`).
 
 ## Mac test report (2026-11-25/26)
 
