@@ -36,6 +36,10 @@ namespace impl
 //item's new path in the trash, so a test can delete what it put there (Windows: "$R<id>.ext"; "$I<id>.ext" beside it has the old path)
 //the result is empty if the item was moved, but the trash didn't tell where to
 Zstring moveToRecycleBinGetTrashPath(const Zstring& itemPath); //throw FileError, RecycleBinUnavailable
+#if defined ZEN_WIN
+//without the check that the item fits into the recycle bin: tests that the second line of defence holds, too
+Zstring moveToRecycleBinNoSizeCheck(const Zstring& itemPath); //throw FileError, RecycleBinUnavailable
+#endif
 }
 #endif
 }

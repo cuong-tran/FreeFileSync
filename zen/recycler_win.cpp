@@ -9,6 +9,8 @@
 #include <exception>
 #include <thread>
 #include "file_access.h"
+#include "file_traverser.h"
+#include "format_unit.h"
 #include "scope_guard.h"
 
 #if defined ZEN_WIN
@@ -17,15 +19,19 @@
 #include <shobjidl.h> //IFileOperation
 #include <shellapi.h> //FOF_*
 #include <sherrors.h> //COPYENGINE_E_*
+#include <commctrl.h> //TDM_CLICK_BUTTON
 
 using namespace zen;
 
 /*  What the shell can't recycle, it deletes for good, and with FOF_NOCONFIRMATION it doesn't ask. To prevent that:
-        1. the path must mean the same item for the shell as for zen (see getShellItem())
-        2. PreDeleteItem(): without TSF_DELETE_RECYCLE_IF_POSSIBLE the volume has no recycle bin => cancel
-        3. FOF_WANTNUKEWARNING: the shell does ask before it deletes for good, e.g. if the item is larger than the recycle bin (which
-           PreDeleteItem() doesn't tell). There is no flag for "no": DialogBlocker declines
-        4. PostDeleteItem(): tells the item's new place in the recycle bin; if there is none, it was deleted => report at least      */
+        1. checkRecyclable(): items that don't fit into the recycle bin never get to the shell. The one check that doesn't depend on what
+           the shell does
+        2. getShellItem(): the path must mean the same item for the shell as for zen
+        3. PreDeleteItem(): without TSF_DELETE_RECYCLE_IF_POSSIBLE the volume has no recycle bin => cancel. The same if the shell goes on
+           with the items inside of a folder: it can't recycle the folder as a whole
+        4. FOF_WANTNUKEWARNING: the shell asks before it deletes for good. There is no flag for "no": DialogDecliner cancels
+        5. afterwards: success only if the shell tells the item's new place in the recycle bin. Whether an item that was not recycled still
+           exists is looked up, not concluded                                                                                              */
 
 namespace
 {
@@ -91,13 +97,27 @@ std::optional<BY_HANDLE_FILE_INFORMATION> getItemInfo(const std::wstring& pathAp
 }
 
 
+bool isSameItem(const BY_HANDLE_FILE_INFORMATION& lhs, const BY_HANDLE_FILE_INFORMATION& rhs)
+{
+    return lhs.dwVolumeSerialNumber == rhs.dwVolumeSerialNumber &&
+           lhs.nFileIndexHigh       == rhs.nFileIndexHigh &&
+           lhs.nFileIndexLow        == rhs.nFileIndexLow;
+}
+
+
+bool itemExists(const std::wstring& pathApi) //throw SysError
+{
+    if (::GetFileAttributesW(pathApi.c_str()) != INVALID_FILE_ATTRIBUTES)
+        return true;
+    if (const DWORD ec = ::GetLastError();
+        ec != ERROR_FILE_NOT_FOUND && ec != ERROR_PATH_NOT_FOUND)
+        throw SysError(formatSystemError("GetFileAttributes", ec));
+    return false;
+}
+
+
 void getShellItem(const Zstring& itemPath, ComPtr<IShellItem>& shellItem) //throw SysError
 {
-    //fail for missing items with the usual error message, and before anything else
-    const std::wstring itemPathApi = toWinApiPath(itemPath);
-    if (::GetFileAttributesW(itemPathApi.c_str()) == INVALID_FILE_ATTRIBUTES)
-        THROW_LAST_SYS_ERROR("GetFileAttributes");
-
     //the shell takes no "\\?\" prefix
     const std::wstring itemPathShell = replaceCpy(utfTo<std::wstring>(itemPath), L'/', L'\\');
 
@@ -110,53 +130,170 @@ void getShellItem(const Zstring& itemPath, ComPtr<IShellItem>& shellItem) //thro
 
     /*  without the prefix, Win32 changes some names: "file." and "file " mean "file" => the shell would delete another item!
         => make sure that both paths lead to the same one                                                                       */
-    const std::optional<std::wstring> shellPath = getFileSystemPath(*shellItem.get());
-    const std::optional<BY_HANDLE_FILE_INFORMATION> infoItem  = getItemInfo(itemPathApi);
-    const std::optional<BY_HANDLE_FILE_INFORMATION> infoShell = shellPath ? getItemInfo(toWinApiPath(utfTo<Zstring>(*shellPath))) : std::nullopt;
-    if (!infoItem || !infoShell ||
-        infoItem->dwVolumeSerialNumber != infoShell->dwVolumeSerialNumber ||
-        infoItem->nFileIndexHigh       != infoShell->nFileIndexHigh ||
-        infoItem->nFileIndexLow        != infoShell->nFileIndexLow ||
-        getItemName(utfTo<Zstring>(*shellPath)).size() != getItemName(utfTo<Zstring>(itemPathShell)).size()) //hard links: same file, but other name
+    const bool sameItem = [&]
+    {
+        const std::optional<std::wstring> shellPath = getFileSystemPath(*shellItem.get());
+        if (!shellPath)
+            return false;
+
+        const std::wstring itemPathApi = toWinApiPath(itemPath);
+        const std::optional<BY_HANDLE_FILE_INFORMATION> infoItem  = getItemInfo(itemPathApi);
+        if (!infoItem)
+            return false;
+
+        const std::optional<BY_HANDLE_FILE_INFORMATION> infoShell = getItemInfo(toWinApiPath(utfTo<Zstring>(*shellPath)));
+        return infoShell && isSameItem(*infoItem, *infoShell) &&
+               getItemName(utfTo<Zstring>(*shellPath)).size() == getItemName(utfTo<Zstring>(itemPathShell)).size(); //hard links: same file, but other name
+    }();
+    if (!sameItem)
         throw SysError(L"The recycle bin does not support this file name.");
 }
 
 
-//declines the dialogs of the shell on the current thread: they are closed (= cancel) before they show up
-class DialogBlocker
+std::optional<uint64_t> readRegistryNumber(HKEY root, const std::wstring& keyPath, const wchar_t* valueName)
+{
+    DWORD value = 0;
+    DWORD valueSize = sizeof(value);
+    if (::RegGetValueW(root, keyPath.c_str(), valueName, RRF_RT_REG_DWORD, nullptr, &value, &valueSize) != ERROR_SUCCESS)
+        return std::nullopt;
+    return value;
+}
+
+
+struct RecycleBinSettings
+{
+    bool turnedOff = false;
+    uint64_t capacity = 0; //[bytes]; the shell deletes larger items for good
+};
+
+//the settings in the properties of the recycle bin on the desktop: per user and volume, unchanged since Windows Vista
+std::optional<RecycleBinSettings> getRecycleBinSettings(const std::wstring& itemPathApi) //throw SysError; no value: not a local volume
+{
+    //resolves drive letters made by "subst", folders where a volume is mounted, and junctions in the path
+    const HANDLE hItem = ::CreateFileW(itemPathApi.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (hItem == INVALID_HANDLE_VALUE)
+        THROW_LAST_SYS_ERROR("CreateFile");
+    ZEN_ON_SCOPE_EXIT(::CloseHandle(hItem));
+
+    std::wstring volumePath(32768, L'\0');
+    const DWORD charCount = ::GetFinalPathNameByHandleW(hItem, volumePath.data(), static_cast<DWORD>(volumePath.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
+    if (charCount == 0 || charCount >= volumePath.size())
+        return std::nullopt; //e.g. network drive
+    volumePath.resize(charCount); //\\?\Volume{GUID}\folder\file
+
+    const std::wstring volumeGuid = beforeFirst<std::wstring>(afterFirst<std::wstring>(volumePath, L'{', IfNotFoundReturn::none), L'}', IfNotFoundReturn::none);
+    if (volumeGuid.empty())
+        return std::nullopt;
+
+    const std::wstring explorerKey = LR"(Software\Microsoft\Windows\CurrentVersion\Explorer\)";
+    const std::wstring policyKey   = LR"(Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\)";
+    const std::wstring volumeKey   = explorerKey + LR"(BitBucket\Volume\{)" + volumeGuid + L'}';
+    const uint64_t megaByte = 1024 * 1024;
+
+    RecycleBinSettings output;
+    output.turnedOff = readRegistryNumber(HKEY_CURRENT_USER, volumeKey, L"NukeOnDelete").value_or(0) != 0;
+
+    ULARGE_INTEGER volumeSize = {};
+    if (!::GetDiskFreeSpaceExW((LR"(\\?\Volume{)" + volumeGuid + LR"(}\)").c_str(), nullptr, &volumeSize, nullptr))
+        THROW_LAST_SYS_ERROR("GetDiskFreeSpaceEx");
+
+    if (const std::optional<uint64_t> maxCapacity = readRegistryNumber(HKEY_CURRENT_USER, volumeKey, L"MaxCapacity"))
+        output.capacity = *maxCapacity * megaByte;
+    else //the shell saves it when the user recycles something on this volume for the first time: 10% of the first 40 GB, 5% of the rest
+    {
+        const uint64_t firstPart = std::min<uint64_t>(volumeSize.QuadPart, 40 * 1024 * megaByte);
+        output.capacity = (firstPart / 10 + (volumeSize.QuadPart - firstPart) / 20) / megaByte * megaByte;
+    }
+
+    for (const HKEY root : {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER}) //group policy "Maximum allowed Recycle Bin size" [percent]
+        if (const std::optional<uint64_t> percent = readRegistryNumber(root, policyKey, L"RecycleBinSize"))
+            output.capacity = std::min(output.capacity, volumeSize.QuadPart / 100 * *percent);
+
+    return output;
+}
+
+
+uint64_t getItemSize(const Zstring& itemPath) //throw FileError; including subfolders
+{
+    switch (getItemType(itemPath)) //throw FileError
+    {
+        case ItemType::file:
+            return getFileSize(itemPath); //throw FileError
+        case ItemType::symlink:
+            return 0;
+        case ItemType::folder:
+            break;
+    }
+    uint64_t itemSize = 0;
+    auto traverse = [&](this const auto& self, const Zstring& folderPath) -> void //throw FileError
+    {
+        traverseFolder(folderPath, //throw FileError
+        [&](const FileInfo&   fi) { itemSize += fi.fileSize; },
+        [&](const FolderInfo& fi) { self(fi.fullPath); }, //throw FileError
+        [&](const SymlinkInfo&) {});
+    };
+    traverse(itemPath); //throw FileError
+    return itemSize;
+}
+
+
+void checkRecyclable(const Zstring& itemPath) //throw SysError, FileError, RecycleBinUnavailable
+{
+    const std::optional<RecycleBinSettings> settings = getRecycleBinSettings(toWinApiPath(itemPath)); //throw SysError
+    if (!settings)
+        return; //not a local volume: see PreDeleteItem()
+
+    if (settings->turnedOff)
+        throw RecycleBinUnavailable(replaceCpy(_("The recycle bin is not available for %x."), L"%x", fmtPath(itemPath)));
+
+    const uint64_t itemSize = getItemSize(itemPath); //throw FileError
+
+    if (itemSize >= settings->capacity) //the shell's limit, measured on Windows Server 2025: itemSize > capacity
+        throw SysError(L"The item is too large for the recycle bin: " + formatFilesizeShort(itemSize) + L" (maximum: " + formatFilesizeShort(settings->capacity) + L").");
+}
+
+
+//cancels the dialogs of the shell on the current thread, like a user who closes them
+class DialogDecliner
 {
 public:
-    DialogBlocker() //throw SysError
+    DialogDecliner() //throw SysError
     {
-        dialogBlocked_ = false;
+        dialogDeclined_ = false;
         hook_ = ::SetWindowsHookExW(WH_CBT, onWindowEvent, nullptr, ::GetCurrentThreadId());
         if (!hook_)
             THROW_LAST_SYS_ERROR("SetWindowsHookEx");
     }
-    ~DialogBlocker() { ::UnhookWindowsHookEx(hook_); }
+    ~DialogDecliner() { ::UnhookWindowsHookEx(hook_); }
 
-    static bool dialogBlocked() { return dialogBlocked_; }
+    static bool dialogDeclined() { return dialogDeclined_; }
 
 private:
-    DialogBlocker           (const DialogBlocker&) = delete;
-    DialogBlocker& operator=(const DialogBlocker&) = delete;
+    DialogDecliner           (const DialogDecliner&) = delete;
+    DialogDecliner& operator=(const DialogDecliner&) = delete;
 
     static LRESULT CALLBACK onWindowEvent(int code, WPARAM wParam, LPARAM lParam)
     {
-        if (code == HCBT_CREATEWND) //before the window's first message
+        if (code == HCBT_CREATEWND)
         {
+            const HWND hWnd = reinterpret_cast<HWND>(wParam);
+            const LONG style = reinterpret_cast<const CBT_CREATEWNDW*>(lParam)->lpcs->style;
             wchar_t className[64] = {};
-            ::GetClassNameW(reinterpret_cast<HWND>(wParam), className, static_cast<int>(std::size(className)));
-            if (std::wstring_view(className) == L"#32770") //class of all dialogs, including task dialogs; not of COM's hidden windows
+            ::GetClassNameW(hWnd, className, static_cast<int>(std::size(className)));
+            if (std::wstring_view(className) == L"#32770" && !(style & WS_CHILD)) //class of all dialogs, including task dialogs
             {
-                dialogBlocked_ = true;
-                return 1; //"the system destroys the window [...] and CreateWindow() returns NULL"
+                /*  Let it open, and leave messages for it that it finds when it is ready: preventing the window instead (return value 1)
+                    works, too (Windows Server 2025), but it is documented nowhere what the shell takes a missing answer for          */
+                dialogDeclined_ = true;
+                ::PostMessageW(hWnd, WM_CLOSE, 0, 0);
+                ::PostMessageW(hWnd, TDM_CLICK_BUTTON, IDNO, 0); //in case there is no "cancel"; gone already otherwise
             }
         }
         return ::CallNextHookEx(nullptr, code, wParam, lParam);
     }
 
-    static inline thread_local bool dialogBlocked_ = false;
+    static inline thread_local bool dialogDeclined_ = false;
     HHOOK hook_ = nullptr;
 };
 
@@ -164,10 +301,10 @@ private:
 class RecycleSink final : public IFileOperationProgressSink //lives on the stack: no reference counting
 {
 public:
-    bool recycleBinMissing = false;    //the item was not touched
-    bool deletionCancelled = false;    //
-    HRESULT deleteResult = S_OK;       //first error
-    bool itemDeleted = false;
+    bool recycleBinMissing = false;
+    bool deletionCancelled = false;
+    bool partsDeleted = false;             //items inside of a folder
+    HRESULT deleteResult = S_OK;           //first error
     std::optional<std::wstring> trashPath; //the item's new path
 
     //IUnknown
@@ -187,31 +324,37 @@ public:
     ULONG STDMETHODCALLTYPE Release() override { return 1; }
 
     //IFileOperationProgressSink
+    //called for the item itself first; for a folder's content only if the shell can't move the folder as a whole
     HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD dwFlags, IShellItem* /*item*/) override
     {
-        if (dwFlags & TSF_DELETE_RECYCLE_IF_POSSIBLE)
+        if (++preDeleteCount_ > 1)
         {
-            firstItem_ = false;
-            return S_OK;
+            deletionCancelled = true;
+            return E_ABORT;
         }
-        //for the item itself: no recycle bin; for the items in a folder: the folder can't be recycled, e.g. because it is too large
-        (firstItem_ ? recycleBinMissing : deletionCancelled) = true;
-        return E_ABORT;
+        if (!(dwFlags & TSF_DELETE_RECYCLE_IF_POSSIBLE))
+        {
+            recycleBinMissing = true;
+            return E_ABORT;
+        }
+        return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD /*dwFlags*/, IShellItem* /*item*/, HRESULT hrDelete, IShellItem* newlyCreated) override
     {
+        const bool firstItem = ++postDeleteCount_ == 1;
         if (FAILED(hrDelete))
         {
             if (SUCCEEDED(deleteResult))
                 deleteResult = hrDelete;
         }
-        else
+        else if (firstItem) //success without new item: deleted for good, or a folder whose content comes next
         {
-            itemDeleted = true;
             if (newlyCreated)
                 trashPath = getFileSystemPath(*newlyCreated).value_or(std::wstring());
         }
+        else
+            partsDeleted = true;
         return S_OK;
     }
 
@@ -231,15 +374,23 @@ public:
     HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
 
 private:
-    bool firstItem_ = true;
+    int preDeleteCount_  = 0;
+    int postDeleteCount_ = 0;
 };
 
 
-Zstring recycleItem(const Zstring& itemPath) //throw FileError, RecycleBinUnavailable; requires COM (single-threaded apartment)
+Zstring recycleItem(const Zstring& itemPath, bool checkSize) //throw FileError, RecycleBinUnavailable; requires COM (single-threaded apartment)
 {
-    const std::wstring errorMsg = replaceCpy(_("Unable to move %x to the recycle bin."), L"%x", fmtPath(itemPath));
     try
     {
+        //fail for missing items with the usual error message, and before anything else
+        const std::wstring itemPathApi = toWinApiPath(itemPath);
+        if (::GetFileAttributesW(itemPathApi.c_str()) == INVALID_FILE_ATTRIBUTES)
+            THROW_LAST_SYS_ERROR("GetFileAttributes");
+
+        if (checkSize)
+            checkRecyclable(itemPath); //throw SysError, FileError, RecycleBinUnavailable
+
         ComPtr<IShellItem> shellItem;
         getShellItem(itemPath, shellItem); //throw SysError
 
@@ -252,7 +403,7 @@ Zstring recycleItem(const Zstring& itemPath) //throw FileError, RecycleBinUnavai
 
         if (const HRESULT hr = fileOp->SetOperationFlags(FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE |
                                                          FOF_NO_UI | //no progress, confirmation or error dialogs...
-                                                         FOF_WANTNUKEWARNING | //...except for this one, see DialogBlocker
+                                                         FOF_WANTNUKEWARNING | //...except for this one, see DialogDecliner
                                                          FOF_NO_CONNECTED_ELEMENTS | //"page.html" doesn't take the folder "page_files" along
                                                          FOFX_EARLYFAILURE);
             FAILED(hr))
@@ -262,50 +413,50 @@ Zstring recycleItem(const Zstring& itemPath) //throw FileError, RecycleBinUnavai
             FAILED(hr))
             throw SysError(formatShellError("IFileOperation::DeleteItem", hr));
 
-        const DialogBlocker dialogBlocker; //throw SysError
+        const DialogDecliner dialogDecliner; //throw SysError
 
         const HRESULT hrPerform = fileOp->PerformOperations();
+
+        if (sink.trashPath)
+            return utfTo<Zstring>(*sink.trashPath);
+
+        if (!itemExists(itemPathApi)) //throw SysError
+            throw SysError(formatSystemError("IFileOperation::PerformOperations", L"", L"The item was deleted permanently instead of moving it to the recycle bin."));
 
         if (sink.recycleBinMissing)
             throw RecycleBinUnavailable(replaceCpy(_("The recycle bin is not available for %x."), L"%x", fmtPath(itemPath)));
 
-        //*not* RecycleBinUnavailable: FreeFileSync deletes permanently then
-        if (sink.deletionCancelled || DialogBlocker::dialogBlocked())
-            throw SysError(L"The item is too large for the recycle bin, or cannot be recycled for another reason. It was not deleted.");
+        if (sink.partsDeleted)
+            throw SysError(formatSystemError("IFileOperation::PerformOperations", L"", L"Only parts of the folder were deleted."));
 
-        if (FAILED(sink.deleteResult)) //PerformOperations() may return S_OK for these
+        //e.g. an item in use; PerformOperations() may return S_OK for these
+        if (FAILED(sink.deleteResult) && !sink.deletionCancelled && !DialogDecliner::dialogDeclined())
             throw SysError(formatShellError("IFileOperation::PerformOperations, PostDeleteItem", sink.deleteResult));
+
+        //*not* RecycleBinUnavailable: FreeFileSync deletes permanently then
+        if (sink.deletionCancelled || DialogDecliner::dialogDeclined())
+            throw SysError(L"The recycle bin cannot take the item, e.g. because it is too large or in use. It was not deleted.");
+
         if (FAILED(hrPerform))
             throw SysError(formatShellError("IFileOperation::PerformOperations", hrPerform));
 
-        BOOL anyAborted = FALSE;
-        if (const HRESULT hr = fileOp->GetAnyOperationsAborted(&anyAborted);
-            FAILED(hr))
-            throw SysError(formatShellError("IFileOperation::GetAnyOperationsAborted", hr));
-        if (anyAborted || !sink.itemDeleted)
-            throw SysError(formatSystemError("IFileOperation::PerformOperations", L"", L"Operation was aborted."));
-
-        if (!sink.trashPath)
-            throw SysError(formatSystemError("IFileOperation::PerformOperations", L"", L"The item was deleted permanently instead of moving it to the recycle bin."));
-
-        return utfTo<Zstring>(*sink.trashPath);
+        throw SysError(formatSystemError("IFileOperation::PerformOperations", L"", L"Operation was aborted."));
     }
-    catch (const SysError& e) { throw FileError(errorMsg, e.toString()); }
-}
+    catch (const SysError& e) { throw FileError(replaceCpy(_("Unable to move %x to the recycle bin."), L"%x", fmtPath(itemPath)), e.toString()); }
 }
 
 
-Zstring zen::impl::moveToRecycleBinGetTrashPath(const Zstring& itemPath) //throw FileError, RecycleBinUnavailable
+Zstring recycleOnOwnThread(const Zstring& itemPath, bool checkSize) //throw FileError, RecycleBinUnavailable
 {
     /*  A thread of its own for each call:
         - IFileOperation needs a single-threaded COM apartment (STA). The calling thread may have none or be in the multithreaded one,
           and must not be changed
         - the shell dispatches window messages while it works: on the main thread FreeFileSync's own events would be handled in between
-        - DialogBlocker must not catch FreeFileSync's own dialogs
+        - DialogDecliner must not catch FreeFileSync's own dialogs
         Costs 2 to 5 ms; the shell itself needs about 20 ms per item (Windows Server 2025)                                          */
     Zstring trashPath;
     std::exception_ptr exception;
-    std::thread([&]
+    auto recycle = [&]
     {
         try
         {
@@ -314,14 +465,28 @@ Zstring zen::impl::moveToRecycleBinGetTrashPath(const Zstring& itemPath) //throw
                 throw FileError(replaceCpy(_("Unable to move %x to the recycle bin."), L"%x", fmtPath(itemPath)), formatHResult("CoInitializeEx", hr));
             ZEN_ON_SCOPE_EXIT(::CoUninitialize());
 
-            trashPath = recycleItem(itemPath); //throw FileError, RecycleBinUnavailable
+            trashPath = recycleItem(itemPath, checkSize); //throw FileError, RecycleBinUnavailable
         }
         catch (...) { exception = std::current_exception(); }
-    }).join();
+    };
+    std::thread(recycle).join();
 
     if (exception)
         std::rethrow_exception(exception); //throw FileError, RecycleBinUnavailable
     return trashPath;
+}
+}
+
+
+Zstring zen::impl::moveToRecycleBinGetTrashPath(const Zstring& itemPath) //throw FileError, RecycleBinUnavailable
+{
+    return recycleOnOwnThread(itemPath, true /*checkSize*/); //throw FileError, RecycleBinUnavailable
+}
+
+
+Zstring zen::impl::moveToRecycleBinNoSizeCheck(const Zstring& itemPath) //throw FileError, RecycleBinUnavailable
+{
+    return recycleOnOwnThread(itemPath, false /*checkSize*/); //throw FileError, RecycleBinUnavailable
 }
 
 
