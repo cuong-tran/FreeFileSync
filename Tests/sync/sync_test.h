@@ -78,12 +78,14 @@ struct SyncCfg
 
     fff::FilterConfig filter;
     bool copyPermissions = false;
+    size_t autoRetryCount = 0; //the setting "automatic retry"
 };
 
 struct RunResult
 {
     //recorded by the ProcessCallback
-    std::vector<std::string> errors;   //reportError() (always answered "ignore"), reportFatalError(), logMessage(error)
+    std::vector<std::string> errors;   //reportError() (answered "ignore" after SyncCfg::autoRetryCount retries), reportFatalError(), logMessage(error)
+    std::vector<std::string> retries;  //reportError() answered "retry": FreeFileSync logs them as information, not as error
     std::vector<std::string> warnings; //reportWarning(), logMessage(warning)
 
     //what compare() planned, active rows only

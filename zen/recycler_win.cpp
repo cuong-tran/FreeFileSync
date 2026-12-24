@@ -8,11 +8,14 @@
 #include "recycler.h"
 #include <exception>
 #include <functional>
+#include <mutex>
+#include <set>
 #include <thread>
 #include <system_error>
 #include "file_access.h"
 #include "file_traverser.h"
 #include "format_unit.h"
+#include "globals.h"
 #include "scope_guard.h"
 
 #if defined ZEN_WIN
@@ -34,7 +37,7 @@ using namespace zen;
             c) items inside of a folder: the shell can't recycle the folder as a whole => cancel
         2. FOF_WANTNUKEWARNING: the shell asks before it deletes for good. There is no flag for "no": DialogDecliner cancels
         3. afterwards: success only if the shell tells the item's new place in the recycle bin. What happened to an item that was not
-           recycled is looked up, not concluded
+           recycled is looked up, not concluded: ErrorDeletedPermanently if it is gone
 
     If the limit is not known, only 2. and 3. are left: 2. is documented, but tested on Windows Server 2025 only.
     Before anything else, getShellItem(): the path must mean the same item for the shell as for zen                                       */
@@ -447,15 +450,40 @@ private:
 };
 
 
-Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& testOptions) //throw FileError, RecycleBinUnavailable
+/*  Items that turned out to be deleted instead of recycled. If FreeFileSync tries again (automatically or by the user), the item is missing,
+    which it takes for "nothing left to do". Its log then has the first attempt as information, but no error => repeat the error          */
+class DeletedItems
+{
+public:
+    void insert(const Zstring& itemPath) { std::lock_guard dummy(lockPaths_); paths_.insert(itemPath); }
+    void erase (const Zstring& itemPath) { std::lock_guard dummy(lockPaths_); paths_.erase (itemPath); }
+    bool contains(const Zstring& itemPath) { std::lock_guard dummy(lockPaths_); return paths_.contains(itemPath); }
+
+private:
+    std::mutex lockPaths_;
+    std::set<Zstring, LessNativePath> paths_;
+};
+constinit Global<DeletedItems> globalDeletedItems;
+GLOBAL_RUN_ONCE(globalDeletedItems.set(std::make_unique<DeletedItems>()));
+
+
+Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& testOptions) //throw FileError, RecycleBinUnavailable, ErrorDeletedPermanently
 {
     //requires COM (single-threaded apartment)
     const std::wstring errorMsg = replaceCpy(_("Unable to move %x to the recycle bin."), L"%x", fmtPath(itemPath));
+    const std::wstring errorDeleted = L"The item is gone, but it is not in the recycle bin: it was deleted permanently.";
+    const auto deletedItems = globalDeletedItems.get();
     try
     {
         const std::wstring itemPathApi = toWinApiPath(itemPath);
         if (!itemExists(itemPathApi)) //throw SysError
+        {
+            if (deletedItems && deletedItems->contains(itemPath))
+                throw ErrorDeletedPermanently(errorMsg, errorDeleted);
             throw SysError(formatSystemError("GetFileAttributes", static_cast<ErrorCode>(ERROR_FILE_NOT_FOUND)));
+        }
+        if (deletedItems)
+            deletedItems->erase(itemPath);
 
         ComPtr<IShellItem> shellItem;
         getShellItem(itemPath, shellItem); //throw SysError
@@ -476,7 +504,7 @@ Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& tes
 
         if (const HRESULT hr = fileOp->SetOperationFlags(FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE |
                                                          FOF_NO_UI | //no progress, confirmation or error dialogs...
-                                                         FOF_WANTNUKEWARNING | //...except for this one, see DialogDecliner
+                                                         (testOptions.allowDestruction ? 0 : FOF_WANTNUKEWARNING) | //...except for this one, see DialogDecliner
                                                          FOF_NO_CONNECTED_ELEMENTS | //"page.html" doesn't take the folder "page_files" along
                                                          FOFX_EARLYFAILURE);
             FAILED(hr))
@@ -489,6 +517,9 @@ Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& tes
         const DialogDecliner dialogDecliner; //throw SysError
 
         const HRESULT hrPerform = fileOp->PerformOperations();
+
+        if (testOptions.onAfterShell)
+            testOptions.onAfterShell();
 
         if (sink.trashPath)
             return utfTo<Zstring>(*sink.trashPath);
@@ -508,7 +539,11 @@ Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& tes
             return !itemInfo || !itemInfoNow || isSameItem(*itemInfo, *itemInfoNow);
         }();
         if (!itemStillThere)
-            throw SysError(L"The item is gone, but it is not in the recycle bin: it was deleted permanently.");
+        {
+            if (deletedItems)
+                deletedItems->insert(itemPath);
+            throw ErrorDeletedPermanently(errorMsg, errorDeleted);
+        }
 
         if (sink.partsDeleted)
             throw SysError(formatSystemError("IFileOperation::PerformOperations", L"", L"Only parts of the folder were deleted."));
@@ -529,7 +564,7 @@ Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& tes
 }
 
 
-Zstring recycleOnOwnThread(const Zstring& itemPath, const impl::RecycleTestOptions& testOptions) //throw FileError, RecycleBinUnavailable
+Zstring recycleOnOwnThread(const Zstring& itemPath, const impl::RecycleTestOptions& testOptions) //throw FileError, RecycleBinUnavailable, ErrorDeletedPermanently
 {
     /*  A thread of its own for each call:
         - IFileOperation needs a single-threaded COM apartment (STA). The calling thread may have none or be in the multithreaded one,
@@ -548,7 +583,7 @@ Zstring recycleOnOwnThread(const Zstring& itemPath, const impl::RecycleTestOptio
                 throw FileError(replaceCpy(_("Unable to move %x to the recycle bin."), L"%x", fmtPath(itemPath)), formatHResult("CoInitializeEx", hr));
             ZEN_ON_SCOPE_EXIT(::CoUninitialize());
 
-            trashPath = recycleItem(itemPath, testOptions); //throw FileError, RecycleBinUnavailable
+            trashPath = recycleItem(itemPath, testOptions); //throw FileError, RecycleBinUnavailable, ErrorDeletedPermanently
         }
         catch (...) { exception = std::current_exception(); }
     };
@@ -568,15 +603,15 @@ Zstring recycleOnOwnThread(const Zstring& itemPath, const impl::RecycleTestOptio
 }
 
 
-Zstring zen::impl::moveToRecycleBinGetTrashPath(const Zstring& itemPath) //throw FileError, RecycleBinUnavailable
+Zstring zen::impl::moveToRecycleBinGetTrashPath(const Zstring& itemPath) //throw FileError, RecycleBinUnavailable, ErrorDeletedPermanently
 {
-    return recycleOnOwnThread(itemPath, {}); //throw FileError, RecycleBinUnavailable
+    return recycleOnOwnThread(itemPath, {}); //throw FileError, RecycleBinUnavailable, ErrorDeletedPermanently
 }
 
 
-Zstring zen::impl::moveToRecycleBinTest(const Zstring& itemPath, const RecycleTestOptions& testOptions) //throw FileError, RecycleBinUnavailable
+Zstring zen::impl::moveToRecycleBinTest(const Zstring& itemPath, const RecycleTestOptions& testOptions) //throw FileError, RecycleBinUnavailable, ErrorDeletedPermanently
 {
-    return recycleOnOwnThread(itemPath, testOptions); //throw FileError, RecycleBinUnavailable
+    return recycleOnOwnThread(itemPath, testOptions); //throw FileError, RecycleBinUnavailable, ErrorDeletedPermanently
 }
 
 

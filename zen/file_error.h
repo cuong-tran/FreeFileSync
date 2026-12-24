@@ -28,6 +28,7 @@ DEFINE_NEW_FILE_ERROR(ErrorTargetExisting)
 DEFINE_NEW_FILE_ERROR(ErrorFileLocked)
 DEFINE_NEW_FILE_ERROR(ErrorMoveUnsupported)
 DEFINE_NEW_FILE_ERROR(RecycleBinUnavailable)
+DEFINE_NEW_FILE_ERROR(ErrorDeletedPermanently) //the item is gone, but it is not in the recycle bin (Windows only): not to be taken for success
 
 
 //CAVEAT: thread-local Win32 error code is easily overwritten => evaluate *before* making any (indirect) system calls:

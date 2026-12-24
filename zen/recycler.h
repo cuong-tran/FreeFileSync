@@ -19,6 +19,7 @@ namespace zen
     Windows: -> Recycler API (IFileOperation) always available
              -> can be called from any thread: needs no COM initialization by the caller, and doesn't change its state
              -> RecycleBinUnavailable only if there is none; items the recycle bin can't take (e.g. path too long): FileError
+             -> ErrorDeletedPermanently: the item is gone, but not in the recycle bin. Should never happen, see recycler_win.cpp
 
     Linux: Compiler flags: `pkg-config --cflags gio-2.0`
            Linker   flags: `pkg-config --libs gio-2.0`
@@ -41,8 +42,10 @@ Zstring moveToRecycleBinGetTrashPath(const Zstring& itemPath); //throw FileError
 struct RecycleTestOptions
 {
     bool checkSize = true;
+    bool allowDestruction = false; //the shell deletes permanently without asking, if it can't recycle
+    std::function<void()> onAfterShell; //called after the shell is done, before the result is checked
 };
-Zstring moveToRecycleBinTest(const Zstring& itemPath, const RecycleTestOptions& testOptions); //throw FileError, RecycleBinUnavailable
+Zstring moveToRecycleBinTest(const Zstring& itemPath, const RecycleTestOptions& testOptions); //throw FileError, RecycleBinUnavailable, ErrorDeletedPermanently
 #endif
 }
 #endif

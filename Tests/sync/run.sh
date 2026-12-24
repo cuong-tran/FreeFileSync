@@ -91,6 +91,14 @@ eval "CXX_CMD=($ENGINE_CXX)"           # our own makefile's output: split into w
 eval "CXX_FLAGS=($ENGINE_CXXFLAGS)"
 eval "LD_FLAGS=($ENGINE_LDFLAGS)"
 
+# Linux: the test programs' own function gets the engine's calls of zen::moveToRecycleBin() (test_recycler_error.cpp)
+if [ "$(uname -s)" = Linux ]; then
+    symbol="$(nm "$ENGINE_LIB" 2>/dev/null | awk '$2 == "T" && $3 ~ /^_ZN3zen16moveToRecycleBinE/ { print $3 }' | sort -u)"
+    [ "$(wc -w <<< "$symbol")" -eq 1 ] || { echo "zen::moveToRecycleBin() not found in $ENGINE_LIB" >&2; exit 1; }
+    CXX_FLAGS+=("-DSYNC_TEST_WRAP_RECYCLER=\"$symbol\"")
+    LD_FLAGS+=("-Wl,--wrap=$symbol")
+fi
+
 echo "== build tests"
 FAILED_LIST="$WORK/failed-compiles"
 : > "$FAILED_LIST"
