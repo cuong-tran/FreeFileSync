@@ -11,6 +11,7 @@
 #include <zen/file_traverser.h>
 #include <zen/process_exec.h>
 #include <zen/symlink_target.h>
+#include <zen/scope_guard.h>
 #include <zen/sys_info.h>
 #include <zen/win.h>
 #include "test.h"
@@ -330,7 +331,7 @@ TEST_CASE(windowsEscapeCommandArg)
     /*  escapeCommandArg() through cmd.exe to a program that prints the arguments it gets (zen_test --print-args, see main.cpp), called
         directly and by a .cmd file that passes %* on, for which cmd.exe parses the arguments a second time: each accepted argument
         must arrive byte for byte, each refused one must throw before anything runs. The programs are in a folder whose name needs
-        quoting and escaping as well. A command that gets out of an argument would print INJECTED.  */
+        quoting and escaping as well. A command that gets out of an argument would print INJECTED, a redirection create a file.  */
     //Wine's cmd.exe (its own implementation) doesn't find a program whose name has a % taken out of the quotes ("...\"^%\"..."); Windows' does
     const Zstring exeDir = appendPath(testDir, wineLacks("a program name with \"^%\" for cmd.exe (Wine's cmd.exe)") ?
                                       "dir with blanks & (parens) !x!" : "dir with blanks & (parens) 50% !x!");
@@ -343,6 +344,11 @@ TEST_CASE(windowsEscapeCommandArg)
     const Zstring runExeAnsi   = escapeCommandArg(appendPath(exeDir, "zen test.exe")) + " --print-ansi-args"; //
     const Zstring runBatch     = escapeCommandArg(appendPath(exeDir, "pass on.cmd"));                    //
     const Zstring runBatchCall = escapeCommandArg(appendPath(exeDir, "call pass on.cmd"));               //
+
+    //redirections create their file in the current folder
+    const fs::path workingDirBefore = fs::current_path();
+    fs::current_path(fs::path(utfTo<std::wstring>(testDir))); //not toPath(): cmd.exe doesn't start in a "\\?\" folder
+    ZEN_ON_SCOPE_EXIT(fs::current_path(workingDirBefore));
 
     auto getOutput = [](Zstring cmdLine, const std::vector<Zstring>& args) -> std::pair<int, Zstring> //throw SysError
     {
@@ -394,6 +400,9 @@ TEST_CASE(windowsEscapeCommandArg)
         //percent expansion: %NAME%, search and replace, substrings, batch file parameters
         {"%"}, {"%%"}, {"50% off"}, {"a%b%c"}, {"%PATH%"}, {"%ZEN_TEST_VAR%"}, {"%%OS%%"}, {"^%PATH^%"}, {"%=ExitCode%"}, {"%1"}, {"%*"}, {"%~1"}, {"%~dp0"},
         {"%OS:a=b%"}, {"%OS:~0,1%"}, {"%cd:~,%"}, {"%CMDCMDLINE%"}, {"%CMDCMDLINE:~0,1%&echo INJECTED&"}, {"%CMDCMDLINE:x=%&echo INJECTED&"},
+        //an undefined variable: batch files remove %x: together with a quote after the %, the rest would be outside of quotes ("call")
+        {"%x:>injected.txt"}, {"%x:>>injected.txt"}, {"%x:<nofile"}, {"%x:<nofile >injected.txt"}, {"%x: 2>injected.txt"}, {"%x:^>injected.txt"}, {"a%x:>injected.txt %y:"},
+        {"%x:|echo INJECTED"}, {"%x:||echo INJECTED"}, {"%x:&echo INJECTED"}, {"%x:&&echo INJECTED"}, {"%x:^&echo INJECTED"}, {"%x:)&echo INJECTED"}, {"%x:%y:&echo INJECTED"}, {"%x:>injected.txt&echo INJECTED"},
         {"x&echo INJECTED %CMDCMDLINE:x=%"}, {"100%&echo INJECTED&"}, {"a%b:&echo INJECTED&"}, {"%:&echo INJECTED&"}, {"a%\\"}, {"\\%"}, {"a\\%b\\"},
         //a % and a : of different arguments
         {"C:\\50% off", "C:\\x&echo INJECTED&"}, {"C:\\50% off", "C:\\100% x&echo INJECTED&"}, {"%OS", "OS%"},
@@ -440,6 +449,13 @@ TEST_CASE(windowsEscapeCommandArg)
             CHECK(!startsWith(output, "INJECTED") && !contains(output, "\nINJECTED"));
         }
         catch (const SysError& e) { reportFailure(__FILE__, __LINE__, argsText + ": " + utfTo<std::string>(e.toString())); }
+
+        for (const fs::directory_entry& entry : fs::directory_iterator(toPath(testDir)))
+            if (toZ(entry.path().filename()) != getItemName(exeDir))
+            {
+                reportFailure(__FILE__, __LINE__, argsText + ": created the file " + toPrintable(toZ(entry.path().filename())));
+                fs::remove(entry.path());
+            }
     }
 
     //quotation marks are refused, whatever is around them. The first group ran the command before that was so:
@@ -487,6 +503,18 @@ TEST_CASE(windowsEscapeCommandArg)
     {
         const auto [exitCode, output] = getOutput(runExe, {Zstring(9000, 'a')}); //throw SysError
         CHECK(exitCode != 0 && !contains(output, "ARG"));
+
+        //...and one that gets too long only in a .cmd file, when it replaces %*
+        const Zstring padding(1000, 'b');
+        writeFile(appendPath(exeDir, "pass on long.cmd"), "@\"%~dp0zen test.exe\" --print-args " + utfTo<std::string>(padding) + " %*\r\n");
+        const Zstring runBatchLong = escapeCommandArg(appendPath(exeDir, "pass on long.cmd")); //throw SysError
+        const Zstring longArg(7600, 'a');
+
+        CHECK(printArgs(runBatch,     {longArg}) == std::vector<Zstring>({longArg}));          //throw SysError; short enough for the first parse
+        CHECK(printArgs(runBatchLong, {"short"}) == std::vector<Zstring>({padding, "short"})); //
+
+        const auto [exitCodeLong, outputLong] = getOutput(runBatchLong, {longArg}); //throw SysError
+        CHECK(exitCodeLong != 0 && !contains(outputLong, "ARG"));
     }
 }
 #endif
