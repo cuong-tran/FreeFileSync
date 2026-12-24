@@ -460,6 +460,12 @@ Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& tes
         ComPtr<IShellItem> shellItem;
         getShellItem(itemPath, shellItem); //throw SysError
 
+        //recognize the item later on; not possible on network drives that make up IDs each time an item is opened
+        std::optional<BY_HANDLE_FILE_INFORMATION> itemInfo = getItemInfo(itemPathApi);
+        if (const std::optional<BY_HANDLE_FILE_INFORMATION> itemInfo2 = getItemInfo(itemPathApi);
+            itemInfo && (!itemInfo2 || !isSameItem(*itemInfo, *itemInfo2)))
+            itemInfo = std::nullopt;
+
         //must live longer than "fileOp", which refers to it
         RecycleSink sink([&] { if (testOptions.checkSize) checkFitsIntoRecycleBin(itemPath); /*throw FileError, SysError*/ });
 
@@ -493,7 +499,14 @@ Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& tes
         if (sink.checkError)
             std::rethrow_exception(sink.checkError); //throw FileError, SysError
 
-        const bool itemStillThere = itemExists(itemPathApi); //throw SysError
+        const bool itemStillThere = [&]
+        {
+            if (!itemExists(itemPathApi)) //throw SysError
+                return false;
+            //or is it a new item with the same name, made by another program?
+            const std::optional<BY_HANDLE_FILE_INFORMATION> itemInfoNow = getItemInfo(itemPathApi);
+            return !itemInfo || !itemInfoNow || isSameItem(*itemInfo, *itemInfoNow);
+        }();
         if (!itemStillThere)
             throw SysError(L"The item is gone, but it is not in the recycle bin: it was deleted permanently.");
 
