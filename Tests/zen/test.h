@@ -194,6 +194,18 @@ inline Zstring nativeRelPath(Zstring relPath)
     return relPath;
 }
 
+#ifdef ZEN_WIN
+//Windows recycle bin: an item is moved to "$R<id>.ext", its old path is in "$I<id>.ext" beside it. Delete the latter after the former
+inline void removeTrashInfo(const Zstring& trashPath)
+{
+    const Zstring trashName = zen::getItemName(trashPath);
+    const Zstring infoPath = zen::beforeLast(trashPath, zen::FILE_NAME_SEPARATOR, zen::IfNotFoundReturn::none) + "\\$I" + Zstring(trashName.begin() + 2, trashName.end());
+    std::error_code ec;
+    if (!zen::startsWith(trashName, "$R") || !std::filesystem::remove(toPath(infoPath), ec))
+        reportFailure(__FILE__, __LINE__, "can't remove from the recycle bin: " + toPrintable(infoPath));
+}
+#endif
+
 //macOS: a test that moves items into the user's real trash (it can't be redirected) calls this with each path an item may end up
 //at, before moving it. With FFS_TEST_TRASH_LOG set (the self-hosted CI runner: .github/build/mac-runner.sh), the path is appended
 //to that file, so that the job's cleanup can delete what a cancelled or crashed run left in the trash. Names must start with

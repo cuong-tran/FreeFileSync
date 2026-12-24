@@ -17,7 +17,8 @@ namespace zen
    --------------------
 
     Windows: -> Recycler API (IFileOperation) always available
-             -> COM needs to be initialized before calling any of these functions! CoInitializeEx/CoUninitialize
+             -> can be called from any thread: needs no COM initialization by the caller, and doesn't change its state
+             -> RecycleBinUnavailable only if the volume has none; items the recycle bin can't take (e.g. path too long): FileError
 
     Linux: Compiler flags: `pkg-config --cflags gio-2.0`
            Linker   flags: `pkg-config --libs gio-2.0`
@@ -28,11 +29,11 @@ namespace zen
 //fails if item is not existing (anymore)
 void moveToRecycleBin(const Zstring& itemPath); //throw FileError, RecycleBinUnavailable
 
-#if defined ZEN_MAC
+#if defined ZEN_MAC || defined ZEN_WIN
 namespace impl
 {
-//macOS: the trash can't be redirected for tests (unlike $XDG_DATA_HOME on Linux): moveToRecycleBin() that returns the
-//item's new path in the trash, so a test can delete what it put there
+//macOS, Windows: the trash can't be redirected for tests (unlike $XDG_DATA_HOME on Linux): moveToRecycleBin() that returns the
+//item's new path in the trash, so a test can delete what it put there (Windows: "$R<id>.ext"; "$I<id>.ext" beside it has the old path)
 //the result is empty if the item was moved, but the trash didn't tell where to
 Zstring moveToRecycleBinGetTrashPath(const Zstring& itemPath); //throw FileError, RecycleBinUnavailable
 }
