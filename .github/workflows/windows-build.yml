@@ -1,13 +1,13 @@
 # Windows CI (M4 of docs/PORTING_PLAN.md): Windows x64 (UCRT) is cross-compiled on Linux with llvm-mingw (clang, lld, libc++),
-# tested under Wine on Linux and natively on GitHub's Windows runner. FreeFileSync itself does not build for Windows yet
-# (M4 step 4+); this workflow builds what it will need, and zen/.
+# tested under Wine on Linux and natively on GitHub's Windows runner. The apps do not build for Windows yet (M4 step 5);
+# this workflow builds the libraries, zen/ and the engine library. The engine's tests are in sync-tests.yml and zip-sync.yml.
 #
 # - "Libraries": fetches the pinned llvm-mingw (.github/build/fetch-llvm-mingw.sh, checksummed) and builds zlib, OpenSSL,
 #   libssh2, libidn2, libcurl and wxWidgets (wxMSW) as static libraries with the .github/build scripts (FFS_TARGET=win-x86_64),
 #   cached like the Linux and macOS libraries; checks that every library holds x86-64 COFF objects only and no path of the
 #   build machine, and uploads the build log with a manifest. Then the informational toolchain report, a compile of every
-#   zen/ source for Windows, the toolchain check program (.github/build/windows-check.cpp, all libraries linked statically) and
-#   the network check program (.github/build/windows-net-check.cpp: zen's sockets, HTTP and OpenSSL code).
+#   zen/ source for Windows, the engine library, the toolchain check program (.github/build/windows-check.cpp, all libraries
+#   linked statically) and the network check program (.github/build/windows-net-check.cpp: zen's sockets, HTTP and OpenSSL code).
 # - "Wine": runs the check programs under Ubuntu's Wine (.github/build/run-windows-check.sh), including an HTTPS request whose
 #   certificate must verify against the Windows certificate store (Wine's comes from the host's CA certificates) and one to a
 #   local TLS server with a self-signed certificate, which must be refused.
@@ -167,6 +167,14 @@ jobs:
           path: zen-compile-win-x86_64.txt
           archive: false
           if-no-files-found: ignore
+
+      # the engine library (comparison, synchronization, file systems, configuration, zen/), as Tests/sync links it
+      - name: Build the engine
+        if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
+        run: |
+          make -C FreeFileSync/Source -k -j "$(nproc)" TARGET_OS=win engine > engine.log 2>&1 || { grep -E 'error:|Error [0-9]' engine.log || cat engine.log; exit 1; }
+          grep 'warning:' engine.log | sort | uniq -c || true
+          ls -l FreeFileSync/Build/Obj/FreeFileSync_x64/libffs_engine.a
 
       # a console program linking all libraries statically, run by the next two jobs
       - name: Build the toolchain check program
