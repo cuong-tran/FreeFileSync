@@ -1276,7 +1276,8 @@ private:
     void traverseWithException(const AfsPath& dirPath, AFS::TraverserCallback& cb) //throw FileError, X
     {
         for (const SftpItem& item : getDirContentFlat(login_, dirPath)) //throw FileError
-        {            const AfsPath itemPath(appendPath(dirPath.value, item.itemName));
+        {
+            const AfsPath itemPath(appendPath(dirPath.value, item.itemName));
 
             switch (item.details.type)
             {

@@ -1812,7 +1812,8 @@ private:
         }
 
         for (const FtpItem& item : items)
-        {            const AfsPath itemPath(appendPath(dirPath.value, item.itemName));
+        {
+            const AfsPath itemPath(appendPath(dirPath.value, item.itemName));
 
             switch (item.type)
             {
