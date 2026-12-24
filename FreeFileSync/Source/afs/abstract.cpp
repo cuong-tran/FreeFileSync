@@ -5,6 +5,7 @@
 // *****************************************************************************
 
 #include "abstract.h"
+#include <algorithm>
 #include <zen/serialize.h>
 #include <zen/guid.h>
 #include <zen/crc.h>
@@ -87,8 +88,75 @@ void AFS::traverseFolder(const AfsPath& folderPath, //throw FileError
                          const std::function<void(const SymlinkInfo& si)>& onSymlink) const
 {
     auto ft = std::make_shared<FlatTraverserCallback>(onFile, onFolder, onSymlink); //throw FileError
-    traverseFolderRecursive({{folderPath, ft}}, 1 /*parallelOps*/); //throw FileError
+    traverseFolderRecursive(checkItemNames({{folderPath, ft}}), 1 /*parallelOps*/); //throw FileError
 }
+
+
+#if defined ZEN_WIN
+/*  Servers, cloud drives and archives can have item names that are paths on Windows: "a\b", "..\..\x" (Linux allows '\', Google Drive also '/', "..")
+    => copying or deleting such an item could hit another one, even outside the base folder
+    => report it like an item that can't be read: neither synchronized nor deleted, on both sides, and a folder is not traversed         */
+namespace
+{
+class ItemNameChecker : public AFS::TraverserCallback
+{
+public:
+    using GetDisplayPath = std::function<std::wstring(const AfsPath& folderPath)>;
+
+    ItemNameChecker(const AfsPath& folderPath, const std::shared_ptr<TraverserCallback>& cb, const GetDisplayPath& getDisplayPath) :
+        folderPath_(folderPath), cb_(cb), getDisplayPath_(getDisplayPath) {}
+
+private:
+    void onFile(const AFS::FileInfo& fi) override //throw X
+    {
+        if (checkName(fi.itemName)) //throw X
+            cb_->onFile(fi); //throw X
+    }
+
+    HandleLink onSymlink(const AFS::SymlinkInfo& si) override //throw X
+    {
+        return checkName(si.itemName) ? cb_->onSymlink(si) : HandleLink::skip; //throw X
+    }
+
+    std::shared_ptr<TraverserCallback> onFolder(const AFS::FolderInfo& fi) override //throw X
+    {
+        if (checkName(fi.itemName)) //throw X
+            if (std::shared_ptr<TraverserCallback> cbSub = cb_->onFolder(fi)) //throw X
+                return std::make_shared<ItemNameChecker>(AfsPath(appendPath(folderPath_.value, fi.itemName)), cbSub, getDisplayPath_);
+        return nullptr;
+    }
+
+    HandleError reportDirError (const ErrorInfo& errorInfo)                          override { return cb_->reportDirError (errorInfo); }           //throw X
+    HandleError reportItemError(const ErrorInfo& errorInfo, const Zstring& itemName) override { return cb_->reportItemError(errorInfo, itemName); } //
+
+    bool checkName(const Zstring& itemName) //throw X; returns false if the item must be skipped
+    {
+        if (!itemName.empty() && itemName != Zstr(".") && itemName != Zstr("..") &&
+            std::none_of(itemName.begin(), itemName.end(), [](Zchar c) { return c == Zstr('\\') || c == Zstr('/') || c == Zstr('\0'); }))
+            return true;
+
+        const std::wstring errorMsg = replaceCpy(_("Cannot read directory %x."), L"%x", fmtPath(getDisplayPath_(folderPath_))) + L"\n\n" +
+                                      replaceCpy<std::wstring>(L"The item name %x is not supported on Windows.", L"%x", fmtPath(itemName));
+        for (size_t retryNumber = 0;; ++retryNumber)
+            if (cb_->reportItemError({errorMsg, std::chrono::steady_clock::now(), retryNumber}, itemName) == HandleError::ignore) //throw X
+                return false;
+    }
+
+    const AfsPath folderPath_;
+    const std::shared_ptr<TraverserCallback> cb_;
+    const GetDisplayPath getDisplayPath_;
+};
+}
+
+
+AFS::TraverserWorkload AFS::checkItemNames(const TraverserWorkload& workload) const
+{
+    TraverserWorkload output;
+    for (const auto& [folderPath, cb] : workload)
+        output.emplace_back(folderPath, std::make_shared<ItemNameChecker>(folderPath, cb, [this](const AfsPath& path) { return getDisplayPath(path); }));
+    return output;
+}
+#endif
 
 
 //already existing: undefined behavior! (e.g. fail/overwrite/auto-rename)
