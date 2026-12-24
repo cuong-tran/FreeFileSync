@@ -25,7 +25,7 @@ Running log for the multi-platform port. The plan is in [`docs/PORTING_PLAN.md`]
 | Review | [#14](https://github.com/cuong-tran/FreeFileSync/pull/14) `mac-test-fixes` (fixed by another session of the owner's) | review loop finished at `c06fbaf` (after a second pass for fixes from testing on a real Mac): 5 rounds, 14 findings (13 fixed, 1 withdrawn), all checks green, no conflicts. GitHub refused the approval (same account as the author); a comment on the PR stands in for it. Not merged by this session | | |
 | M4 Windows | 1. Toolchain and dependency cross builds | done, merged into `dev` from [#16](https://github.com/cuong-tran/FreeFileSync/pull/16) (`eea4aac`) after all checks passed | `7b09b27..cf21eba` plus CI fixes `e9b1289`, `6671a39`, `8e7b699`, `da501a6`, `86643a6`, `61cfd6f`, `21fdca3`; review fixes `3220dc5^..7b9ca8f` | two reviews (Opus, high), 11 findings: all fixed |
 | M4 Windows | 2. `zen` core with UTF-16 boundary and long paths | done, merged into `dev` from [#18](https://github.com/cuong-tran/FreeFileSync/pull/18) (`db8e9bb`); all checks green except the Linux "Sentry build" job, red on every branch since the runner image changed (see Open issues) | `2012488..0d463a7`, review fixes `0d463a7..97faf89` | four reviews (Opus, high), 18 findings: 12 fixed, 6 recorded for step 5 |
-| M4 Windows | 3. `zen` features: watcher, recycle bin, shutdown, sockets | in review: [#21](https://github.com/cuong-tran/FreeFileSync/pull/21) (draft into `dev`, branch `claude/m4-windows-zen-features`); windows-2025 zen tests 47 cases, 2315 checks, 0 failures, watcher 20 of 20; first-review fixes in progress | | first review (Opus, high): 7 findings, 2 important (both in `zen/recycler_win.cpp`) |
+| M4 Windows | 3. `zen` features: watcher, recycle bin, shutdown, sockets | in review: [#21](https://github.com/cuong-tran/FreeFileSync/pull/21) (draft into `dev`, branch `claude/m4-windows-zen-features`); windows-2025 zen tests 47 cases, 2315 checks, 0 failures, watcher 20 of 20; first-review fixes at `c87e7f8` (windows-2025: 2339 checks, 0 failures), second-review fixes in progress | | first review (Opus, high): 7 findings, 2 important; second review: 6 closed, 1 partly, 7 new (3 important) |
 | M3 macOS | Leftovers: RealTimeSync dependency files, rebuild-everything fix in the Makefile, icon prerequisite, CONTRIBUTING.md | done, merged as [#19](https://github.com/cuong-tran/FreeFileSync/pull/19) (squash, `7f7f832`) with the owner's OK; all checks green except the Linux "Sentry build" job (red on every branch) | `bdfb1bc..98052f0` | two reviews (Opus, high), 3 nits fixed, 2 kept |
 | CI | Linux "Sentry build": options-dialog scenarios blocked by upstream's 14.14 update dialog | done, merged into `dev` as [#20](https://github.com/cuong-tran/FreeFileSync/pull/20) (squash) after all checks passed | `86f0ac7`, `90ade20`, `8ea1a84` | two reviews (Opus, high): 3 nits fixed |
 | M3 macOS | Remaining findings of the first real-Mac test (F4 assert, F9, F10, F11, F13, F16, F18) | done, merged as [#17](https://github.com/cuong-tran/FreeFileSync/pull/17) (squash, `3e3821e`) after all checks passed, with the owner's OK | `9d3dab8..6fd877b` | two reviews (Opus, high), 9 findings: 7 fixed, 2 kept |
@@ -429,10 +429,17 @@ Result of the step so far: `zen/dir_watcher_win.cpp` (`ReadDirectoryChangesW`), 
 
 | # | Finding | Severity | Outcome |
 |---|---|---|---|
-| 1 | The check for "deleted permanently" cannot fire after a cancelled or blocked operation: the item's existence is never checked, so on a Windows version that treats the blocked dialog as consent an oversized file would be destroyed while the user is told it was not deleted | important | open |
-| 2 | The progress sink is destroyed before the `IFileOperation` that references it | important, latent | open |
-| 3 | Shares with unstable file IDs fail every deletion with a misleading error instead of "recycle bin unavailable" | nit | open |
-| 4 | `std::thread` can throw `std::system_error` past the documented error types | nit | open |
-| 5 | Watcher comment wrong about parents: a watched folder's parents cannot be renamed | nit | open |
-| 6 | Recycle bin tests lack symlinks, long children of a short folder, a child in use | nit | open |
-| 7 | Tests don't check that a free drive letter was found | nit | open |
+| 1 | The check for "deleted permanently" cannot fire after a cancelled or blocked operation: the item's existence is never checked, so on a Windows version that treats the blocked dialog as consent an oversized file would be destroyed while the user is told it was not deleted | important | partly fixed in `7bf7e8d` (size check before the shell is involved, the shell's question cancelled, result judged by the trash path and the disk); the rest is findings 8 to 10 |
+| 2 | The progress sink is destroyed before the `IFileOperation` that references it | important, latent | fixed in `66ca16f` |
+| 3 | Shares with unstable file IDs fail every deletion with a misleading error instead of "recycle bin unavailable" | nit | fixed in `df23da0` |
+| 4 | `std::thread` can throw `std::system_error` past the documented error types | nit | fixed in `51fe3cb` |
+| 5 | Watcher comment wrong about parents: a watched folder's parents cannot be renamed | nit | fixed in `4933f9e` |
+| 6 | Recycle bin tests lack symlinks, long children of a short folder, a child in use | nit | fixed in `c87e7f8` |
+| 7 | Tests don't check that a free drive letter was found | nit | fixed in `b4f7900` |
+| 8 | Second review: "deleted permanently" is thrown as a plain `FileError`, which both `moveToRecycleBinIfExists` wrappers in `afs/abstract.cpp` swallow when the item is gone, so the user is never told | important | open |
+| 9 | Second review: the size check runs before it is known whether the volume has a recycle bin: on removable drives a large file gets "too large" on every sync instead of "recycle bin unavailable" | important | open |
+| 10 | Second review: when the volume cannot be resolved the size check is skipped silently; redirected known folders on a share have a bin whose limit (`BitBucket\KnownFolder`) is never read | important | open |
+| 11 | Second review: a capacity of 0 refuses everything, even empty files | nit | open |
+| 12 | Second review: `RecycleBinSize` policy, the default capacity and `NoRecycleFiles` are untested | nit | open |
+| 13 | Second review: measuring a huge tree doesn't stop at the limit and can't be cancelled | nit | open |
+| 14 | Second review: "it was not deleted" checks only the path, not the file's identity | nit | open |
