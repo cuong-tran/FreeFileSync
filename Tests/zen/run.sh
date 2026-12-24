@@ -51,8 +51,8 @@ case "$(uname -s)" in
             [ -n "$PLATFORM_CFLAGS" ] || { echo "no winTargetFlags in FreeFileSync/Source/platform.mk" >&2; exit 2; }
             # static: no libc++ or winpthread DLL next to the .exe; the system DLLs zen uses
             # -municode: wmain() in main.cpp, for UTF-16 arguments
-            PLATFORM_LIBS="-static -municode -lbcrypt -lshell32 -lole32 -luuid -ladvapi32"
-            ZEN_SOURCES+=(file_io_win file_traverser_win process_exec_win sys_info_win)
+            PLATFORM_LIBS="-static -municode -lbcrypt -lshell32 -lole32 -luuid -ladvapi32 -luser32 -lpowrprof"
+            ZEN_SOURCES+=(file_io_win file_traverser_win process_exec_win sys_info_win dir_watcher_win recycler_win shutdown)
             EXE=.exe
             read -r -a RUNNER <<< "${ZEN_TEST_RUNNER-wine}"
             [ ${#RUNNER[@]} -gt 0 ] || ZEN_TEST_COMPILE_ONLY=1

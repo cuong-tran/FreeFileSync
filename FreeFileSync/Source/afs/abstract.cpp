@@ -462,6 +462,7 @@ void AFS::RecycleSession::moveToRecycleBinIfExists(const AbstractPath& itemPath,
         moveToRecycleBin(itemPath, logicalRelPath); //throw FileError, RecycleBinUnavailable
     }
     catch (RecycleBinUnavailable&) { throw; } //[!] no need for itemExists() file access!
+    catch (ErrorDeletedPermanently&) { throw; } //[!] item doesn't exist anymore, but that is not what was asked for
     catch (const FileError& e)
     {
         try
@@ -484,6 +485,7 @@ void AFS::moveToRecycleBinIfExists(const AbstractPath& itemPath) //throw FileErr
         moveToRecycleBin(itemPath); //throw FileError, RecycleBinUnavailable
     }
     catch (RecycleBinUnavailable&) { throw; } //[!] no need for itemExists() file access!
+    catch (ErrorDeletedPermanently&) { throw; } //[!] item doesn't exist anymore, but that is not what was asked for
     catch (const FileError& e)
     {
         try

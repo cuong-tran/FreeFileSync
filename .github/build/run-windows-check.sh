@@ -3,11 +3,17 @@
 # request to a public server whose certificate must verify against the Windows certificate store, and one to a local TLS
 # server with a self-signed certificate, which must be refused. The local server is OpenSSL's s_server from the host (Git for
 # Windows has one on GitHub's Windows runners), so the negative check depends on no third-party site.
-# Usage: run-windows-check.sh <windows-check.exe> [runner...]   e.g. "run-windows-check.sh windows-check.exe wine"
+# Then the network check program (windows-net-check.exe, "windows-report.sh net-check-exe"): zen's sockets, HTTP and OpenSSL code against
+# a server of its own, the same local TLS server with its certificate as trusted CA and without, and the public server with
+# FreeFileSync's own CA file.
+# Usage: run-windows-check.sh <windows-check.exe> <windows-net-check.exe> [runner...]
+#        e.g. "run-windows-check.sh windows-check.exe windows-net-check.exe wine"
 set -euo pipefail
 
-exe="${1:?usage: run-windows-check.sh <windows-check.exe> [runner...]}"
-shift
+exe="${1:?usage: run-windows-check.sh <windows-check.exe> <windows-net-check.exe> [runner...]}"
+netExe="${2:?usage: run-windows-check.sh <windows-check.exe> <windows-net-check.exe> [runner...]}"
+shift 2
+caFile="$(dirname -- "$0")/../../FreeFileSync/Build/Resources/cacert.pem"
 port=8443
 goodUrl="https://github.com/"
 badUrl="https://localhost:$port/"
@@ -41,4 +47,9 @@ done
 [ -n "$ready" ] || { cat "$work/server.log"; echo "error: openssl s_server is not answering on port $port" >&2; exit 1; }
 echo "local TLS server with a self-signed certificate on $badUrl"
 
-"$@" "$exe" --https "$goodUrl" --https-bad "$badUrl"
+result=0
+"$@" "$exe" --https "$goodUrl" --https-bad "$badUrl" || result=1
+cp "$caFile" "$work/cacert.pem" # a relative path, for Wine
+echo "== zen's network code"
+"$@" "$netExe" --https "$goodUrl" "$work/cacert.pem" --https "$badUrl" "$work/cert.pem" --https-bad "$badUrl" "$work/cacert.pem" || result=1
+exit $result

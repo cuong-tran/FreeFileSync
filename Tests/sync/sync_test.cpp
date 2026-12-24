@@ -47,7 +47,7 @@ const char* opName(SyncOperation op)
 class RecordingCallback : public ProcessCallback
 {
 public:
-    explicit RecordingCallback(RunResult& result) : result_(result) {}
+    RecordingCallback(RunResult& result, size_t autoRetryCount) : result_(result), autoRetryCount_(autoRetryCount) {}
 
     void initNewPhase(int itemsTotal, int64_t bytesTotal, ProcessPhase phaseId) override {}
     void updateDataProcessed(int itemsDelta, int64_t bytesDelta) override {}
@@ -74,6 +74,11 @@ public:
 
     Response reportError(const ErrorInfo& errorInfo) override
     {
+        if (errorInfo.retryNumber < autoRetryCount_) //like BatchStatusHandler and GuiStatusHandler: only an information in the log
+        {
+            result_.retries.push_back(toUtf8(errorInfo.msg));
+            return ProcessCallback::retry;
+        }
         result_.errors.push_back(toUtf8(errorInfo.msg));
         return ProcessCallback::ignore; //like a batch job with "ignore errors": the sync continues
     }
@@ -82,6 +87,7 @@ public:
 
 private:
     RunResult& result_;
+    const size_t autoRetryCount_;
 };
 
 
@@ -131,7 +137,8 @@ void recordPlan(FolderComparison& folderCmp, RunResult& result)
 RunResult runEngine(const SyncCfg& cfg, bool doSync)
 {
     RunResult result;
-    RecordingCallback callback(result);
+    RecordingCallback callback(result, cfg.autoRetryCount);
+    (void)fetchExtraLog(); //start empty
 
     const MainConfiguration mainCfg = toMainCfg(cfg);
     WarningDialogs warnings; //all warnings on: they end up in result.warnings
@@ -158,6 +165,9 @@ RunResult runEngine(const SyncCfg& cfg, bool doSync)
                     folderCmp,
                     warnings,
                     callback);
+
+    for (const LogEntry& entry : fetchExtraLog()) //like BatchStatusHandler::prepareResult(), GuiStatusHandler...
+        result.extraErrors.push_back(utfTo<std::string>(entry.message));
     return result;
 }
 }
@@ -175,6 +185,7 @@ std::string RunResult::toString() const
     out += "   errors (" + std::to_string(errors.size()) + "):\n";
     for (const std::string& msg : errors)
         out += "      " + replaceCpy(msg, '\n', ' ') + '\n';
+    out += "   retries (" + std::to_string(retries.size()) + ")\n";
     out += "   warnings (" + std::to_string(warnings.size()) + "):\n";
     for (const std::string& msg : warnings)
         out += "      " + replaceCpy(msg, '\n', ' ') + '\n';

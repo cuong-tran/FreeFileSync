@@ -1,5 +1,5 @@
 // Windows-only behavior of zen: the Win32 path helper, read-only items, attributes, junctions, names Windows allows but UTF-8 can't
-// hold, and escapeCommandArg() through cmd.exe. Other platforms have no counterpart of these (their tests are elsewhere).
+// hold, escapeCommandArg() through cmd.exe, and what is special about the directory watcher and the recycle bin on Windows. Other platforms have no counterpart of these (their tests are elsewhere).
 //
 // Attributes are read and set with Windows' own "attrib", junctions created with "mklink /J" (through consoleExecute(), a zen API),
 // so that the checks don't depend on the code under test.
@@ -9,12 +9,18 @@
 #include <zen/file_access.h>
 #include <zen/file_io.h>
 #include <zen/file_traverser.h>
+#include <zen/extra_log.h>
 #include <zen/process_exec.h>
-#include <zen/symlink_target.h>
+#include <zen/recycler.h>
 #include <zen/scope_guard.h>
+#include <zen/shutdown.h>
+#include <zen/symlink_target.h>
 #include <zen/sys_info.h>
 #include <zen/win.h>
+#include <objbase.h> //CoInitializeEx, CoGetApartmentType
+#include <shlobj.h>  //SHGetKnownFolderPath
 #include "test.h"
+#include "watcher_helper.h"
 
 using namespace zen;
 using namespace zentest;
@@ -323,6 +329,891 @@ TEST_CASE(windowsUnpairedSurrogate)
         CHECK(!pathExists(appendPath(testDir, "copy")));
     }
     fs::remove(toPath(testDir) / badName);
+}
+
+
+namespace
+{
+bool changeArrives(DirWatcher& watcher, DirWatcher::ChangeType type, const Zstring& itemPath) //throw FileError
+{
+    std::vector<DirWatcher::Change> backlog;
+    std::vector<DirWatcher::Change> history;
+    if (waitForChange(watcher, [&](const DirWatcher::Change& c) { return c.type == type && c.itemPath == itemPath; }, backlog, &history))
+        return true;
+    std::cerr << "    expected change type " << static_cast<int>(type) << ": " << toPrintable(itemPath) << "; " << history.size() << " other changes" << '\n';
+    history.resize(std::min<size_t>(history.size(), 20));
+    dumpChanges(history);
+    return false;
+}
+
+
+//a letter without a drive; none left is a failure of the test, not a reason to skip it
+std::optional<char> getFreeDriveLetter()
+{
+    for (char letter = 'P'; letter <= 'Y'; ++letter)
+        if (::GetDriveTypeW((std::wstring(1, letter) + L":\\").c_str()) == DRIVE_NO_ROOT_DIR)
+            return letter;
+    reportFailure(__FILE__, __LINE__, "no free drive letter from P: to Y:");
+    return std::nullopt;
+}
+}
+
+
+TEST_CASE(windowsDirWatcher)
+{
+    using ChangeType = DirWatcher::ChangeType;
+
+    if (wineLacks("directory watching below the watched folder, and of the folder itself (ReadDirectoryChangesW())"))
+        return;
+
+    //paths longer than MAX_PATH, Unicode names; writing a file is no "update" of its folder
+    {
+        const Zstring watchedPath = appendPath(appendPath(testDir, Zstring(120, 'a')), Zstring(120, 'b'));
+        const Zstring subPath = appendPath(watchedPath, "\xE6\x97\xA5\xE6\x9C\xAC " + Zstring(120, 'c'));
+        createDirectoryIfMissingRecursion(subPath);
+        DirWatcher watcher(watchedPath); //throw FileError
+
+        const Zstring filePath = appendPath(subPath, "d\xC3\xA9j\xC3\xA0 vu \xF0\x9F\x98\x80.txt");
+        writeFile(filePath, "x");
+        std::vector<DirWatcher::Change> backlog;
+        std::vector<DirWatcher::Change> history;
+        CHECK(waitForChange(watcher, [&](const DirWatcher::Change& c) { return c.type == ChangeType::create && c.itemPath == filePath; }, backlog, &history));
+        removeFilePlain(filePath);
+        CHECK(waitForChange(watcher, [&](const DirWatcher::Change& c) { return c.type == ChangeType::remove && c.itemPath == filePath; }, backlog, &history));
+        CHECK(std::none_of(history.begin(), history.end(), [&](const DirWatcher::Change& c) { return c.itemPath == subPath; }));
+        CHECK(watcher.fetchChanges([] {}, std::chrono::milliseconds(50)).empty());
+    }
+
+    //a junction as watched folder: paths are reported as passed to DirWatcher
+    {
+        const Zstring targetPath = appendPath(testDir, "junction target");
+        createDirectory(targetPath);
+        const Zstring junction = appendPath(testDir, "watched junction");
+        const auto [exitCode, output] = runCmd("mklink /J " + escapeCommandArg(junction) + ' ' + escapeCommandArg(targetPath)); //throw SysError
+        CHECK_EQUAL(exitCode, 0);
+        DirWatcher watcher(junction); //throw FileError
+        writeFile(appendPath(targetPath, "file.txt"), "x");
+        CHECK(changeArrives(watcher, ChangeType::create, appendPath(junction, "file.txt")));
+        CHECK_NO_THROW(removeSymlinkPlain(junction)); //std::filesystem::remove_all() overlooks a junction whose target is gone
+    }
+
+    //changes made through short (8.3) names: reported with the long ones
+    {
+        const Zstring watchedPath = appendPath(testDir, "watched 8.3");
+        const Zstring subPath = appendPath(watchedPath, "folder with long name");
+        createDirectoryIfMissingRecursion(subPath);
+        std::wstring shortPath(1000, L'\0');
+        shortPath.resize(::GetShortPathNameW(toWinApiPath(subPath).c_str(), shortPath.data(), static_cast<DWORD>(shortPath.size())));
+        if (shortPath.empty() || !contains(afterLast(shortPath, L'\\', IfNotFoundReturn::all), L'~'))
+            std::cout << "   no short (8.3) names on this volume" << std::endl;
+        else
+        {
+            DirWatcher watcher(watchedPath); //throw FileError
+            const Zstring subPathShort = appendPath(watchedPath, getItemName(utfTo<Zstring>(shortPath)));
+            writeFile(appendPath(subPathShort, "another long file name.txt"), "x");
+            CHECK(changeArrives(watcher, ChangeType::create, appendPath(subPath, "another long file name.txt")));
+        }
+    }
+
+    //more changes than fit into the buffers: reported as change of the watched folder, and the watch goes on
+    {
+        const Zstring watchedPath = appendPath(testDir, "watched overflow");
+        createDirectory(watchedPath);
+        DirWatcher watcher(watchedPath); //throw FileError
+        for (int i = 0; i < 3000; ++i)
+            writeFile(appendPath(watchedPath, Zstring(200, 'x') + numberTo<Zstring>(i)), "");
+        CHECK(changeArrives(watcher, ChangeType::update, watchedPath));
+        writeFile(appendPath(watchedPath, "after.txt"), "x");
+        CHECK(changeArrives(watcher, ChangeType::create, appendPath(watchedPath, "after.txt")));
+    }
+
+    //the watched folder is renamed: Windows doesn't notify, the folder handle follows it. Reported again and again: the watch is over
+    {
+        const Zstring watchedPath = appendPath(testDir, "watched to rename");
+        createDirectory(watchedPath);
+        DirWatcher watcher(watchedPath); //throw FileError
+        const Zstring renamedPath = appendPath(testDir, "renamed");
+        CHECK_NO_THROW(moveAndRenameItem(watchedPath, renamedPath, false)); //not blocked by the watch
+        CHECK(changeArrives(watcher, ChangeType::baseFolderUnavailable, watchedPath));
+        CHECK(changeArrives(watcher, ChangeType::baseFolderUnavailable, watchedPath));
+    }
+
+    //...and another folder takes its place: changes there would never be seen => also "unavailable"
+    {
+        const Zstring watchedPath = appendPath(testDir, "watched to replace");
+        createDirectory(watchedPath);
+        DirWatcher watcher(watchedPath); //throw FileError
+        moveAndRenameItem(watchedPath, appendPath(testDir, "replaced"), false);
+        createDirectory(watchedPath);
+        CHECK(changeArrives(watcher, ChangeType::baseFolderUnavailable, watchedPath));
+    }
+
+    //the watched folder's parent is renamed
+    {
+        const Zstring watchedPath = appendPath(appendPath(testDir, "parent"), "watched");
+        createDirectoryIfMissingRecursion(watchedPath);
+        std::optional<DirWatcher> watcher;
+        watcher.emplace(watchedPath); //throw FileError
+        std::error_code ec;
+        fs::rename(toPath(appendPath(testDir, "parent")), toPath(appendPath(testDir, "parent renamed")), ec);
+        if (ec) //Windows refuses while something below is open
+        {
+            std::cout << "   parent of a watched folder can't be renamed: " << ec.message() << std::endl;
+            CHECK(watcher->fetchChanges([] {}, std::chrono::milliseconds(50)).empty());
+            watcher.reset(); //the watch is what blocks it, and only as long as it exists
+            CHECK_NO_THROW(fs::rename(toPath(appendPath(testDir, "parent")), toPath(appendPath(testDir, "parent renamed"))));
+        }
+        else
+            CHECK(changeArrives(*watcher, ChangeType::baseFolderUnavailable, watchedPath));
+    }
+
+    //the watched folder is removed: its name is free as soon as this is reported
+    {
+        const Zstring watchedPath = appendPath(testDir, "watched to remove");
+        createDirectory(watchedPath);
+        DirWatcher watcher(watchedPath); //throw FileError
+        CHECK_NO_THROW(removeDirectoryPlainRecursion(watchedPath));
+        CHECK(changeArrives(watcher, ChangeType::baseFolderUnavailable, watchedPath));
+        CHECK_NO_THROW(createDirectory(watchedPath));
+        CHECK_NO_THROW(DirWatcher{watchedPath});
+    }
+
+    //Windows cancels reads when the thread that started them ends: the watch must go on
+    {
+        const Zstring watchedPath = appendPath(testDir, "watched from thread");
+        createDirectory(watchedPath);
+        std::unique_ptr<DirWatcher> watcher;
+        std::thread([&] { watcher = std::make_unique<DirWatcher>(watchedPath); }).join();
+        (void)watcher->fetchChanges([] {}, std::chrono::milliseconds(50)); //throw FileError; may be an "update" of the folder
+        writeFile(appendPath(watchedPath, "file.txt"), "x");
+        CHECK(changeArrives(*watcher, ChangeType::create, appendPath(watchedPath, "file.txt")));
+    }
+
+    //the drive of the watched folder disappears (a drive letter for a folder: no admin rights needed)
+    if (const std::optional<char> letter = getFreeDriveLetter())
+    {
+        const Zstring watchedPath = appendPath(testDir, "watched drive");
+        createDirectory(watchedPath);
+        const Zstring drive = Zstring(1, *letter) + ':';
+        const auto [exitCode, output] = runCmd("subst " + drive + ' ' + escapeCommandArg(watchedPath)); //throw SysError
+        CHECK_EQUAL(exitCode, 0);
+        bool attached = exitCode == 0;
+        ZEN_ON_SCOPE_EXIT(if (attached) try { (void)runCmd("subst " + drive + " /D"); } catch (const SysError&) {});
+
+        DirWatcher watcher(drive + "\\"); //throw FileError
+        writeFile(appendPath(watchedPath, "file.txt"), "x");
+        CHECK(changeArrives(watcher, ChangeType::create, drive + "\\file.txt"));
+
+        CHECK_EQUAL(runCmd("subst " + drive + " /D").first, 0);
+        attached = false;
+        CHECK(changeArrives(watcher, ChangeType::baseFolderUnavailable, drive + "\\"));
+    }
+}
+
+
+namespace
+{
+void deleteFromTrash(const Zstring& trashPath) //throw FileError; only what the test put there
+{
+    if (getItemType(trashPath) == ItemType::file)
+        removeFilePlain(trashPath); //throw FileError
+    else
+        removeDirectoryPlainRecursion(trashPath); //throw FileError; junctions: not followed
+    removeTrashInfo(trashPath);
+}
+
+
+std::string getApartment() //of the current thread
+{
+    APTTYPE type = {};
+    APTTYPEQUALIFIER qualifier = {};
+    if (const HRESULT hr = ::CoGetApartmentType(&type, &qualifier);
+        FAILED(hr))
+        return hr == CO_E_NOTINITIALIZED ? "none" : "error";
+    if (type == APTTYPE_MTA)
+        return qualifier == APTTYPEQUALIFIER_IMPLICIT_MTA ? "none (implicit MTA)" : "MTA"; //implicit: another thread is in the MTA
+    return type == APTTYPE_STA || type == APTTYPE_MAINSTA ? "STA" : "other";
+}
+
+
+}
+
+
+SANDBOX_TEST_CASE(windowsRecycler)
+{
+    if (wineLacks("the recycle bin (IFileOperation)"))
+        return;
+
+    const Zstring prefix = "zen_test " + numberTo<Zstring>(::GetTickCount64()) + ' ';
+
+    //names and paths that mean something else for the shell, or that it can't handle: an error, and nothing is deleted. Not
+    //RecycleBinUnavailable: FreeFileSync deletes permanently then
+    const Zstring plainPath = appendPath(testDir, prefix + "name");
+    writeFile(plainPath, "plain");
+    for (const Zstring& itemPath :
+         {
+             plainPath + '.', plainPath + ' ',
+             appendPath(appendPath(appendPath(testDir, Zstring(120, 'a')), Zstring(120, 'b')), "long.txt"),
+         })
+    {
+        createDirectoryIfMissingRecursion(*getParentFolderPath(itemPath));
+        writeFile(itemPath, "keep");
+        CHECK_THROWS_NOT(FileError, RecycleBinUnavailable, moveToRecycleBin(itemPath));
+        CHECK_EQUAL(readFile(itemPath), std::string("keep"));
+    }
+    CHECK_EQUAL(readFile(plainPath), std::string("plain"));
+
+    //device names: ordinary names for newer Windows versions (with extension, or at all). Either is fine, but nothing in between
+    for (const char* name : {"NUL.txt", "NUL", "COM1"})
+    {
+        const Zstring itemPath = appendPath(testDir, name);
+        writeFile(itemPath, name);
+        try
+        {
+            const Zstring trashPath = impl::moveToRecycleBinGetTrashPath(itemPath); //throw FileError, RecycleBinUnavailable
+            CHECK(!pathExists(itemPath));
+            CHECK_EQUAL(readFile(trashPath), std::string(name));
+            deleteFromTrash(trashPath); //throw FileError
+        }
+        catch (const FileError&) { CHECK_EQUAL(readFile(itemPath), std::string(name)); }
+    }
+
+    //read-only and hidden: recycled without asking
+    CHECK_NO_THROW(setAttribs(plainPath, "+r +h"));
+    CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(plainPath)));
+    CHECK(!pathExists(plainPath));
+
+    //a file in use: an error, the file stays
+    {
+        writeFile(plainPath, "in use");
+        std::ifstream holdOpen(toPath(plainPath), std::ios::binary);
+        CHECK(holdOpen.is_open());
+        try
+        {
+            moveToRecycleBin(plainPath); //throw FileError, RecycleBinUnavailable
+            CHECK(false);
+        }
+        catch (const RecycleBinUnavailable& e) { reportFailure(__FILE__, __LINE__, utfTo<std::string>(e.toString())); }
+        catch (const FileError& e)
+        {
+            std::cout << "   file in use: " << utfTo<std::string>(replaceCpy(e.toString(), L"\n\n", L" ")) << std::endl;
+            CHECK(contains(e.toString(), L"ERROR_SHARING_VIOLATION"));
+        }
+        CHECK(pathExists(plainPath));
+    }
+    CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(plainPath))); //closed: works
+
+    //a junction: the junction only
+    const Zstring targetPath = appendPath(testDir, "junction target");
+    createDirectory(targetPath);
+    writeFile(appendPath(targetPath, "keep.txt"), "keep");
+    const Zstring junction = appendPath(testDir, prefix + "junction");
+    CHECK_EQUAL(runCmd("mklink /J " + escapeCommandArg(junction) + ' ' + escapeCommandArg(targetPath)).first, 0);
+    CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(junction)));
+    CHECK(!pathExists(junction));
+    CHECK_EQUAL(readFile(appendPath(targetPath, "keep.txt")), std::string("keep"));
+
+    //symbolic links: the link only
+    for (const bool folderLink : {false, true})
+    {
+        const Zstring linkPath = appendPath(testDir, prefix + (folderLink ? "folder link" : "file link"));
+        if (folderLink)
+            fs::create_directory_symlink(toPath(targetPath), toPath(linkPath));
+        else
+            fs::create_symlink(toPath(appendPath(targetPath, "keep.txt")), toPath(linkPath));
+
+        Zstring trashPath;
+        CHECK_NO_THROW(trashPath = impl::moveToRecycleBinGetTrashPath(linkPath));
+        CHECK(!pathExists(linkPath));
+        CHECK(!trashPath.empty() && fs::is_symlink(fs::symlink_status(toPath(trashPath)))); //the link itself is in the recycle bin
+        if (!trashPath.empty())
+        {
+            fs::remove(toPath(trashPath)); //std::filesystem: doesn't follow links
+            removeTrashInfo(trashPath);
+        }
+        CHECK_EQUAL(readFile(appendPath(targetPath, "keep.txt")), std::string("keep"));
+    }
+
+    //a folder with an item in use: nothing is recycled or deleted, not even the other items
+    {
+        const Zstring folderPath = appendPath(testDir, prefix + "folder in use");
+        createDirectory(folderPath);
+        for (const char* name : {"a", "in use", "z"})
+            writeFile(appendPath(folderPath, name), name);
+        {
+            std::ifstream holdOpen(toPath(appendPath(folderPath, "in use")), std::ios::binary);
+            CHECK(holdOpen.is_open());
+            CHECK_THROWS_NOT(FileError, RecycleBinUnavailable, moveToRecycleBin(folderPath));
+        }
+        for (const char* name : {"a", "in use", "z"})
+            CHECK_EQUAL(readFile(appendPath(folderPath, name)), std::string(name));
+        CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(folderPath)));
+    }
+
+    //a folder with a short path, but long ones below: recycled with everything in it, or not at all
+    for (const bool checkSize : {true, false})
+    {
+        const Zstring folderPath = appendPath(testDir, prefix + "deep folder");
+        const Zstring relPath = appendPath(appendPath(Zstring(120, 'a'), Zstring(120, 'b')), "file.txt");
+        createDirectoryIfMissingRecursion(*getParentFolderPath(appendPath(folderPath, relPath)));
+        writeFile(appendPath(folderPath, relPath), "deep");
+        try
+        {
+            const Zstring trashPath = checkSize ? impl::moveToRecycleBinGetTrashPath(folderPath) : impl::moveToRecycleBinTest(folderPath, {.checkSize = false}); //throw FileError, RecycleBinUnavailable
+            CHECK(!pathExists(folderPath));
+            CHECK_EQUAL(readFile(appendPath(trashPath, relPath)), std::string("deep"));
+            deleteFromTrash(trashPath); //throw FileError
+            std::cout << "   folder with paths of 260+ characters: recycled" << std::endl;
+        }
+        catch (const RecycleBinUnavailable& e) { reportFailure(__FILE__, __LINE__, utfTo<std::string>(e.toString())); }
+        catch (const FileError& e)
+        {
+            std::cout << "   folder with paths of 260+ characters: " << utfTo<std::string>(replaceCpy(e.toString(), L"\n\n", L" ")) << std::endl;
+            CHECK_EQUAL(readFile(appendPath(folderPath, relPath)), std::string("deep"));
+            removeDirectoryPlainRecursion(folderPath);
+        }
+    }
+
+    //Explorer takes the folder of a saved web page along
+    const Zstring pagePath = appendPath(testDir, prefix + "page.html");
+    const Zstring pageFilesPath = appendPath(testDir, prefix + "page_files");
+    writeFile(pagePath, "x");
+    createDirectory(pageFilesPath);
+    CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(pagePath)));
+    CHECK(!pathExists(pagePath));
+    CHECK(pathExists(pageFilesPath));
+
+    //the calling thread's COM apartment: works in each, and doesn't change
+    CHECK(startsWith(getApartment(), "none"));
+    for (const auto& [name, coInit] :
+         {
+             std::pair<std::string, std::optional<DWORD>>{"none", std::nullopt},
+             std::pair<std::string, std::optional<DWORD>>{"STA", COINIT_APARTMENTTHREADED},
+             std::pair<std::string, std::optional<DWORD>>{"MTA", COINIT_MULTITHREADED},
+         })
+        std::thread([&]
+        {
+            if (coInit)
+                CHECK(SUCCEEDED(::CoInitializeEx(nullptr, *coInit)));
+            const Zstring itemPath = appendPath(testDir, prefix + "from " + utfTo<Zstring>(name));
+            writeFile(itemPath, "x");
+            CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(itemPath)));
+            CHECK(!pathExists(itemPath));
+            CHECK(startsWith(getApartment(), name));
+            if (coInit)
+                ::CoUninitialize();
+        }).join();
+    CHECK(startsWith(getApartment(), "none"));
+
+    //several threads at a time, like FreeFileSync's parallel file operations
+    {
+        std::vector<std::vector<Zstring>> trashPaths(4);
+        std::vector<std::string> errors(4);
+        std::vector<std::thread> workers;
+        for (size_t t = 0; t < trashPaths.size(); ++t)
+            workers.emplace_back([&, t]
+        {
+            try
+            {
+                for (int i = 0; i < 5; ++i)
+                {
+                    const Zstring itemPath = appendPath(testDir, prefix + "thread " + numberTo<Zstring>(t) + ' ' + numberTo<Zstring>(i));
+                    writeFile(itemPath, "x");
+                    trashPaths[t].push_back(impl::moveToRecycleBinGetTrashPath(itemPath)); //throw FileError, RecycleBinUnavailable
+                }
+            }
+            catch (...) { errors[t] = describeCurrentException(); }
+        });
+        for (std::thread& worker : workers)
+            worker.join();
+        for (size_t t = 0; t < trashPaths.size(); ++t)
+        {
+            CHECK_EQUAL(errors[t], std::string());
+            CHECK_EQUAL(trashPaths[t].size(), static_cast<size_t>(5));
+            for (const Zstring& trashPath : trashPaths[t])
+                CHECK_NO_THROW(deleteFromTrash(trashPath));
+        }
+    }
+
+    //no recycle bin: network shares. The administrators' share of the own computer, where it is accessible
+    const Zstring sharePath = "\\\\localhost\\" + Zstring(1, testDir[0]) + '$' + Zstring(testDir.begin() + 2, testDir.end());
+    if (!pathExists(sharePath))
+        std::cout << "   no access to " << toPrintable(sharePath) << ": test without network share" << std::endl;
+    else
+    {
+        const Zstring itemPath = appendPath(sharePath, "on share.txt");
+        writeFile(itemPath, "keep");
+        CHECK_THROWS(RecycleBinUnavailable, moveToRecycleBin(itemPath));
+        CHECK_EQUAL(readFile(itemPath), std::string("keep"));
+    }
+}
+
+
+namespace
+{
+//"MaxCapacity" and "NukeOnDelete" of the recycle bin (HKEY_CURRENT_USER)
+std::optional<DWORD> getRecyclerSetting(const std::wstring& key, const wchar_t* name)
+{
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    if (::RegGetValueW(HKEY_CURRENT_USER, key.c_str(), name, RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS)
+        return std::nullopt;
+    return value;
+}
+
+void setRecyclerSetting(const std::wstring& key, const wchar_t* name, DWORD value)
+{
+    CHECK_EQUAL(::RegSetKeyValueW(HKEY_CURRENT_USER, key.c_str(), name, REG_DWORD, &value, sizeof(value)), static_cast<LSTATUS>(ERROR_SUCCESS));
+}
+
+const wchar_t bitBucketKey[] = LR"(Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\)";
+const wchar_t policyKey   [] = LR"(Software\Microsoft\Windows\CurrentVersion\Policies\Explorer)";
+
+
+//sets registry values of the user, and restores what was there before
+class RegistryGuard
+{
+public:
+    RegistryGuard(const std::wstring& key, const std::vector<std::wstring>& names) : key_(key)
+    {
+        HKEY hKey = nullptr;
+        keyExisted_ = ::RegOpenKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS;
+        if (keyExisted_)
+            ::RegCloseKey(hKey);
+        for (const std::wstring& name : names)
+            before_.emplace_back(name, getRecyclerSetting(key, name.c_str()));
+    }
+
+    ~RegistryGuard()
+    {
+        if (!keyExisted_)
+            ::RegDeleteKeyW(HKEY_CURRENT_USER, key_.c_str());
+        else
+            for (const auto& [name, value] : before_)
+                if (value)
+                    ::RegSetKeyValueW(HKEY_CURRENT_USER, key_.c_str(), name.c_str(), REG_DWORD, &*value, sizeof(*value));
+                else
+                    ::RegDeleteKeyValueW(HKEY_CURRENT_USER, key_.c_str(), name.c_str());
+    }
+
+    void set(const wchar_t* name, DWORD value) const { setRecyclerSetting(key_, name, value); }
+
+private:
+    RegistryGuard           (const RegistryGuard&) = delete;
+    RegistryGuard& operator=(const RegistryGuard&) = delete;
+
+    const std::wstring key_;
+    bool keyExisted_ = false;
+    std::vector<std::pair<std::wstring, std::optional<DWORD>>> before_;
+};
+
+
+//a user folder (Music, Pictures...) redirected for a moment
+class RedirectedFolder
+{
+public:
+    RedirectedFolder(const std::wstring& folderGuid, const Zstring& folderPath) : settings_(bitBucketKey + (LR"(KnownFolder\)" + folderGuid), {L"MaxCapacity", L"NukeOnDelete"})
+    {
+        CHECK(SUCCEEDED(::CLSIDFromString(folderGuid.c_str(), &folderId_)));
+        CHECK(SUCCEEDED(::SHGetKnownFolderPath(folderId_, KF_FLAG_DONT_VERIFY, nullptr, &pathBefore_)) && pathBefore_);
+        if (pathBefore_)
+            CHECK(SUCCEEDED(::SHSetKnownFolderPath(folderId_, 0, nullptr, utfTo<std::wstring>(folderPath).c_str())));
+    }
+
+    ~RedirectedFolder()
+    {
+        if (pathBefore_)
+            CHECK(SUCCEEDED(::SHSetKnownFolderPath(folderId_, 0, nullptr, pathBefore_)));
+        ::CoTaskMemFree(pathBefore_);
+    }
+
+    const RegistryGuard& getSettings() const { return settings_; } //of the recycle bin
+
+private:
+    RedirectedFolder           (const RedirectedFolder&) = delete;
+    RedirectedFolder& operator=(const RedirectedFolder&) = delete;
+
+    const RegistryGuard settings_;
+    GUID folderId_ = {};
+    PWSTR pathBefore_ = nullptr;
+};
+
+
+//file with the given size that needs no space on disk; the recycle bin counts the full size
+void writeSparseFile(const Zstring& filePath, uint64_t fileSize) //throw SysError
+{
+    writeFile(filePath, "");
+    CHECK_EQUAL(runCmd("fsutil sparse setflag " + escapeCommandArg(filePath)).first, 0);
+    CHECK_EQUAL(runCmd("fsutil file seteof " + escapeCommandArg(filePath) + ' ' + numberTo<Zstring>(fileSize)).first, 0);
+}
+
+
+//virtual hard disk with one volume
+class TestVolume
+{
+public:
+    TestVolume(const Zstring& folderPath, int megaBytes, const std::string& fileSystem) : //throw SysError
+        folderPath_(folderPath), selectDisk_("select vdisk file=\"" + utfTo<std::string>(appendPath(folderPath, "volume " + numberTo<Zstring>(megaBytes) + ".vhdx")) + "\"\n")
+    {
+        const std::optional<char> letter = getFreeDriveLetter();
+        if (!letter)
+            throw SysError(L"no free drive letter");
+        drive_ = Zstring(1, *letter) + ":\\";
+
+        const std::string imagePath = utfTo<std::string>(appendPath(folderPath, "volume " + numberTo<Zstring>(megaBytes) + ".vhdx"));
+        ZEN_ON_SCOPE_FAIL(try { runDiskpart(selectDisk_ + "detach vdisk\n"); } catch (const SysError&) {}); //no destructor call: may be attached already
+        runDiskpart("create vdisk file=\"" + imagePath + "\" maximum=" + std::to_string(megaBytes) + " type=expandable\n" + selectDisk_ + "attach vdisk\n"
+                    "create partition primary\nformat fs=" + fileSystem + " quick label=ZENTEST\nassign letter=" + *letter + '\n'); //throw SysError
+        attached_ = true;
+
+        std::wstring volumeName(100, L'\0');
+        CHECK(::GetVolumeNameForVolumeMountPointW(utfTo<std::wstring>(drive_).c_str(), volumeName.data(), static_cast<DWORD>(volumeName.size())));
+        const std::wstring volumeGuid = afterFirst<std::wstring>(beforeFirst<std::wstring>(volumeName, L'}', IfNotFoundReturn::none), L'{', IfNotFoundReturn::none);
+        CHECK(!volumeGuid.empty());
+        settingsKey_ = bitBucketKey + (LR"(Volume\{)" + volumeGuid + L'}');
+        std::cout << "   volume of " << megaBytes << " MB attached as " << utfTo<std::string>(drive_) << std::endl;
+    }
+
+    ~TestVolume()
+    {
+        ::RegDeleteKeyW(HKEY_CURRENT_USER, settingsKey_.c_str());
+        try { detach(); /*throw SysError*/ }
+        catch (const SysError& e) { reportFailure(__FILE__, __LINE__, utfTo<std::string>(e.toString())); }
+    }
+
+    void detach() //throw SysError
+    {
+        if (attached_)
+            runDiskpart(selectDisk_ + "detach vdisk\n"); //throw SysError
+        attached_ = false;
+    }
+
+    const Zstring& getDrive() const { return drive_; }
+    const std::wstring& getSettingsKey() const { return settingsKey_; } //of the recycle bin
+
+private:
+    void runDiskpart(const std::string& commands) const //throw SysError
+    {
+        const Zstring scriptPath = appendPath(folderPath_, "diskpart.txt");
+        writeFile(scriptPath, commands);
+        const auto [exitCode, output] = consoleExecute("diskpart /s " + escapeCommandArg(scriptPath), 120'000); //throw SysError, SysErrorTimeOut
+        if (exitCode != 0)
+            throw SysError(L"diskpart: exit code " + numberTo<std::wstring>(exitCode) + L'\n' + utfTo<std::wstring>(output));
+    }
+
+    const Zstring folderPath_;
+    const std::string selectDisk_;
+    Zstring drive_;
+    std::wstring settingsKey_;
+    bool attached_ = false;
+};
+
+
+//the item must still be there, and the error must not be RecycleBinUnavailable, for which FreeFileSync deletes permanently
+void checkNotRecycled(const Zstring& itemPath, const impl::RecycleTestOptions& testOptions)
+{
+    try
+    {
+        (void)impl::moveToRecycleBinTest(itemPath, testOptions); //throw FileError, RecycleBinUnavailable, ErrorDeletedPermanently
+        reportFailure(__FILE__, __LINE__, "not refused: " + toPrintable(itemPath));
+    }
+    catch (const RecycleBinUnavailable&   e) { reportFailure(__FILE__, __LINE__, utfTo<std::string>(e.toString())); }
+    catch (const ErrorDeletedPermanently& e) { reportFailure(__FILE__, __LINE__, utfTo<std::string>(e.toString())); }
+    catch (const FileError& e) { std::cout << "   " << utfTo<std::string>(replaceCpy(e.toString(), L"\n\n", L" ")) << std::endl; }
+    CHECK(pathExists(itemPath));
+}
+}
+
+
+//not a test of its own: moves one item to the recycle bin, for recycleInNewProcess()
+TEST_CASE(windowsRecyclerChild)
+{
+    std::wstring itemPath(32768, L'\0');
+    itemPath.resize(::GetEnvironmentVariableW(L"ZEN_TEST_RECYCLE_ITEM", itemPath.data(), static_cast<DWORD>(itemPath.size())));
+    if (itemPath.empty())
+        return;
+    try
+    {
+        moveToRecycleBin(utfTo<Zstring>(itemPath)); //throw FileError, RecycleBinUnavailable
+        std::cout << "RESULT recycled" << std::endl;
+    }
+    catch (const RecycleBinUnavailable&) { std::cout << "RESULT unavailable" << std::endl; }
+    catch (const FileError& e) { std::cout << "RESULT " << utfTo<std::string>(replaceCpy(e.toString(), L'\n', L' ')) << std::endl; }
+}
+
+
+namespace
+{
+//the shell reads policies only once per process
+std::string recycleInNewProcess(const Zstring& itemPath, const Zstring& tempFolderPath) //throw FileError, SysError
+{
+    ::SetEnvironmentVariableW(L"ZEN_TEST_RECYCLE_ITEM", utfTo<std::wstring>(itemPath).c_str());
+    ZEN_ON_SCOPE_EXIT(::SetEnvironmentVariableW(L"ZEN_TEST_RECYCLE_ITEM", nullptr));
+    const auto [exitCode, output] = runCmd(escapeCommandArg(getProcessPath()) + " --root " + escapeCommandArg(tempFolderPath) + " windowsRecyclerChild"); //throw FileError, SysError
+    return utfTo<std::string>(trimCpy(beforeFirst(afterFirst(output, "RESULT ", IfNotFoundReturn::none), '\n', IfNotFoundReturn::all)));
+}
+}
+
+
+//Recycle bin and directory watcher on volumes of their own (virtual hard disks), and redirected user folders. For a throwaway machine, i.e.
+//GitHub's Windows runner, and only where the environment asks for it: needs admin rights, attaches disks, and changes the user's
+//policies, the settings of the recycle bin and the places of Music and Pictures. All is restored, unless the test is killed
+SANDBOX_TEST_CASE(windowsVolume)
+{
+    if (const char* allowed = std::getenv("ZEN_TEST_VHD"); !allowed || std::string(allowed) != "1")
+    {
+        std::cout << "   SKIPPED: attaches a virtual hard disk (ZEN_TEST_VHD=1 is not set)" << std::endl;
+        return;
+    }
+    const uint64_t megaByte = 1024 * 1024;
+    {
+        TestVolume volume(testDir, 100, "ntfs"); //throw SysError
+        const Zstring drive = volume.getDrive();
+        const std::wstring& settingsKey = volume.getSettingsKey();
+        const Zstring filePath   = drive + "file";
+        const Zstring folderPath = drive + "folder";
+
+        auto writeItem = [&](bool inFolder, uint64_t fileSize)
+        {
+            if (inFolder)
+                createDirectory(folderPath);
+            writeFile(inFolder ? appendPath(folderPath, "sub file") : filePath, std::string(static_cast<size_t>(fileSize), 'x'));
+            return inFolder ? folderPath : filePath;
+        };
+        auto removeItem = [&](const Zstring& itemPath) { std::error_code ec; fs::remove_all(toPath(itemPath), ec); };
+
+        //items larger than the recycle bin's limit: with and without the check of the size, which is the same for the shell to the byte
+        auto checkLimit = [&](uint64_t sizeLimit)
+        {
+            for (const bool inFolder : {false, true})
+            {
+                const Zstring tooLarge = writeItem(inFolder, sizeLimit + 1);
+                checkNotRecycled(tooLarge, {});
+                checkNotRecycled(tooLarge, {.checkSize = false});
+                removeItem(tooLarge);
+            }
+        };
+        //first use of the recycle bin on this volume: no settings yet => calculated like the shell will do
+        CHECK(!getRecyclerSetting(settingsKey, L"MaxCapacity"));
+        checkLimit(9 * megaByte);
+        for (const bool inFolder : {false, true})
+            CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(writeItem(inFolder, 9 * megaByte))));
+        CHECK(getRecyclerSetting(settingsKey, L"MaxCapacity") == static_cast<DWORD>(9)); //10% of the volume
+
+        setRecyclerSetting(settingsKey, L"MaxCapacity", 2); //changed by the user
+        checkLimit(2 * megaByte);
+        CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(writeItem(false, 2 * megaByte))));
+
+        //the policy "Maximum allowed Recycle Bin size" [percent] is ignored by the shell => must not make us refuse, either
+        {
+            const RegistryGuard policy(policyKey, {L"RecycleBinSize"});
+            policy.set(L"RecycleBinSize", 1); //1 MB
+            CHECK_EQUAL(recycleInNewProcess(writeItem(false, 2 * megaByte), testDir), std::string("recycled")); //(goes away with the volume)
+
+            ::RegDeleteKeyW(HKEY_CURRENT_USER, settingsKey.c_str()); //...also for new settings?
+            CHECK_EQUAL(recycleInNewProcess(writeItem(false, 2 * megaByte), testDir), std::string("recycled"));
+            CHECK(getRecyclerSetting(settingsKey, L"MaxCapacity") == static_cast<DWORD>(9));
+        }
+
+        //no recycle bin: the shell tells, whatever the size of the item
+        auto checkUnavailable = [&](const char* what)
+        {
+            for (const uint64_t fileSize : {0, 1, 20 * 1024 * 1024})
+            {
+                const Zstring itemPath = writeItem(false, fileSize);
+                CHECK_THROWS(RecycleBinUnavailable, moveToRecycleBin(itemPath));
+                CHECK(pathExists(itemPath));
+                removeItem(itemPath);
+            }
+            std::cout << "   " << what << ": RecycleBinUnavailable" << std::endl;
+        };
+        {
+            const RegistryGuard policy(policyKey, {L"NoRecycleFiles"});
+            policy.set(L"NoRecycleFiles", 1);
+            for (const uint64_t fileSize : {0, 1, 20 * 1024 * 1024})
+            {
+                const Zstring itemPath = writeItem(false, fileSize);
+                CHECK_EQUAL(recycleInNewProcess(itemPath, testDir), std::string("unavailable"));
+                CHECK(pathExists(itemPath));
+                removeItem(itemPath);
+            }
+        }
+        setRecyclerSetting(settingsKey, L"NukeOnDelete", 1);
+        checkUnavailable("recycle bin turned off");
+        setRecyclerSetting(settingsKey, L"NukeOnDelete", 0);
+        setRecyclerSetting(settingsKey, L"MaxCapacity", 0);
+        checkUnavailable("size limit 0");
+        setRecyclerSetting(settingsKey, L"MaxCapacity", 9);
+
+        //data is lost after all, or may be: must be reported with the exception, and in the extra log, which gets into the sync log as error even
+        //if FreeFileSync tries again or the sync is cancelled
+        (void)fetchExtraLog();
+        auto checkLossLogged = [&](const char* message)
+        {
+            const ErrorLog log = fetchExtraLog();
+            CHECK_EQUAL(log.size(), static_cast<size_t>(1));
+            CHECK(!log.empty() && log[0].type == MSG_TYPE_ERROR && contains(log[0].message, message));
+        };
+        //- the shell deletes permanently (here because it is allowed to)
+        const impl::RecycleTestOptions destroy{.checkSize = false, .allowDestruction = true};
+        (void)writeItem(false, 20 * megaByte);
+        CHECK_THROWS(ErrorDeletedPermanently, impl::moveToRecycleBinTest(filePath, destroy));
+        CHECK(!pathExists(filePath));
+        checkLossLogged("it was deleted permanently");
+        CHECK_THROWS_NOT(FileError, ErrorDeletedPermanently, moveToRecycleBin(filePath)); //just missing, no new loss
+        CHECK(fetchExtraLog().empty());
+
+        //- ...and another program makes a new item with this name at once
+        (void)writeItem(false, 20 * megaByte);
+        CHECK_THROWS(ErrorDeletedPermanently, impl::moveToRecycleBinTest(filePath, {.checkSize = false, .allowDestruction = true, .onAfterShell = [&]
+        {
+            CHECK(!pathExists(filePath));
+            writeFile(filePath, "new");
+        }}));
+        checkLossLogged("it was deleted permanently");
+        CHECK_EQUAL(readFile(filePath), std::string("new"));
+        CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(filePath)));
+
+        //- it can't be found out if the item still exists: its deletion is pending, until the last handle is closed
+        (void)writeItem(false, 20 * megaByte);
+        {
+            HANDLE hFile = INVALID_HANDLE_VALUE;
+            ZEN_ON_SCOPE_EXIT(if (hFile != INVALID_HANDLE_VALUE) ::CloseHandle(hFile));
+            CHECK_THROWS_NOT(FileError, ErrorDeletedPermanently, impl::moveToRecycleBinTest(filePath, {.checkSize = false, .onAfterShell = [&]
+            {
+                hFile = ::CreateFileW(toWinApiPath(filePath).c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+                FILE_DISPOSITION_INFO deleteFile = {.DeleteFile = TRUE}; //unlike DeleteFile(): the name stays until then
+                CHECK(hFile != INVALID_HANDLE_VALUE && ::SetFileInformationByHandle(hFile, FileDispositionInfo, &deleteFile, sizeof(deleteFile)));
+            }}));
+        }
+        checkLossLogged("It is not known");
+
+        //- the shell was told to cancel, but the item is gone
+        (void)writeItem(false, 20 * megaByte);
+        CHECK_THROWS(ErrorDeletedPermanently, impl::moveToRecycleBinTest(filePath, {.onAfterShell = [&] { fs::remove(toPath(filePath)); }}));
+        checkLossLogged("it was deleted permanently");
+
+        //- parts of a folder are gone
+        CHECK_THROWS_NOT(FileError, ErrorDeletedPermanently, impl::moveToRecycleBinTest(writeItem(true, 20 * megaByte), {.checkSize = false, .pretendPartsDeleted = true}));
+        checkLossLogged("Parts of the folder");
+        removeItem(folderPath);
+
+        //no loss: nothing extra
+        CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(writeItem(false, 1))));
+        checkNotRecycled(writeItem(false, 20 * megaByte), {});
+        removeItem(filePath);
+        CHECK(fetchExtraLog().empty());
+
+        //the volume goes away while a folder on it is watched
+        const Zstring watchedPath = drive + "watched";
+        createDirectory(watchedPath);
+        DirWatcher watcher(watchedPath); //throw FileError
+        writeFile(appendPath(watchedPath, "file.txt"), "x");
+        CHECK(changeArrives(watcher, DirWatcher::ChangeType::create, appendPath(watchedPath, "file.txt")));
+        CHECK_NO_THROW(volume.detach());
+        CHECK(changeArrives(watcher, DirWatcher::ChangeType::baseFolderUnavailable, watchedPath));
+    }
+
+    //10% of the first 40 GB, 5% of the rest (the file is sparse, and the image grows as needed: a few MB on disk)
+    {
+        TestVolume volume(testDir, 60 * 1024, "ntfs"); //throw SysError
+        const uint64_t sizeLimit = 5119 * megaByte;
+        const Zstring filePath = volume.getDrive() + "sparse";
+        CHECK(!getRecyclerSetting(volume.getSettingsKey(), L"MaxCapacity"));
+        writeSparseFile(filePath, sizeLimit + 1);
+        checkNotRecycled(filePath, {});
+        checkNotRecycled(filePath, {.checkSize = false});
+        writeSparseFile(filePath, sizeLimit);
+        CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(filePath)));
+        CHECK(getRecyclerSetting(volume.getSettingsKey(), L"MaxCapacity") == static_cast<DWORD>(5119));
+
+        //the drive is removed before the result can be checked: "not found" doesn't mean that the item was deleted
+        writeSparseFile(filePath, sizeLimit + 1);
+        (void)fetchExtraLog();
+        CHECK_THROWS_NOT(FileError, ErrorDeletedPermanently, impl::moveToRecycleBinTest(filePath, {.checkSize = false, .onAfterShell = [&] { volume.detach(); }}));
+        CHECK(!pathExists(filePath));
+        const ErrorLog log = fetchExtraLog();
+        CHECK(log.size() == 1 && contains(log[0].message, "It is not known"));
+    }
+
+    //too small for a recycle bin
+    {
+        TestVolume volume(testDir, 8, "fat"); //throw SysError
+        const Zstring filePath = volume.getDrive() + "file";
+        writeFile(filePath, "x");
+        CHECK_THROWS(RecycleBinUnavailable, moveToRecycleBin(filePath));
+        CHECK(pathExists(filePath));
+
+        //...and removed: nothing was deleted, the reason for that counts
+        (void)fetchExtraLog();
+        CHECK_THROWS(RecycleBinUnavailable, impl::moveToRecycleBinTest(filePath, {.onAfterShell = [&] { volume.detach(); }}));
+        CHECK(!pathExists(filePath));
+        CHECK(fetchExtraLog().empty());
+    }
+
+    //a user folder redirected to a network share: has a recycle bin, with settings of its own
+    {
+        const Zstring sharePath = "\\\\localhost\\" + Zstring(1, testDir[0]) + '$' + Zstring(testDir.begin() + 2, testDir.end());
+        const Zstring redirectedPath = appendPath(sharePath, "redirected");
+        createDirectory(redirectedPath);
+
+        const RedirectedFolder outer(L"{33E28130-4E1E-4676-835A-98395C3BC3BB}" /*Pictures*/, redirectedPath);
+
+        const Zstring filePath = appendPath(redirectedPath, "file");
+        writeFile(filePath, std::string(3 * megaByte, 'x'));
+        Zstring trashPath;
+        CHECK_NO_THROW(trashPath = impl::moveToRecycleBinGetTrashPath(filePath)); //limit not known yet
+        CHECK(contains(trashPath, "\\redirected\\$RECYCLE.BIN\\"));
+
+        outer.getSettings().set(L"MaxCapacity", 1);
+        writeFile(filePath, std::string(megaByte + 1, 'x'));
+        checkNotRecycled(filePath, {});
+        checkNotRecycled(filePath, {.checkSize = false});
+        writeFile(filePath, std::string(megaByte, 'x'));
+        CHECK_NO_THROW(trashPath = impl::moveToRecycleBinGetTrashPath(filePath));
+        CHECK(!pathExists(filePath));
+
+        //one redirected folder inside of another: the inner one's settings, in both directions
+        {
+            const Zstring innerPath = appendPath(redirectedPath, "inner");
+            createDirectory(innerPath);
+            const RedirectedFolder inner(L"{4BD8D571-6D19-48D3-BE97-422220080E43}" /*Music*/, innerPath); //comes last in the registry: don't take the first match
+            const Zstring innerFilePath = appendPath(innerPath, "file");
+            for (const auto& [limitOuter, limitInner] : {std::pair<DWORD, DWORD>{1, 5}, std::pair<DWORD, DWORD>{5, 1}})
+            {
+                outer.getSettings().set(L"MaxCapacity", limitOuter);
+                inner.getSettings().set(L"MaxCapacity", limitInner);
+                for (const bool checkSize : {true, false})
+                {
+                    writeFile(innerFilePath, std::string(3 * megaByte, 'x'));
+                    if (limitInner == 1)
+                        checkNotRecycled(innerFilePath, {.checkSize = checkSize});
+                    else
+                    {
+                        CHECK_NO_THROW(trashPath = impl::moveToRecycleBinTest(innerFilePath, {.checkSize = checkSize}));
+                        CHECK(contains(trashPath, "\\inner\\$RECYCLE.BIN\\"));
+                    }
+                }
+            }
+        }
+
+        //beside of the redirected folder: no recycle bin
+        const Zstring outsidePath = appendPath(sharePath, "outside");
+        writeFile(outsidePath, "x");
+        CHECK_THROWS(RecycleBinUnavailable, moveToRecycleBin(outsidePath));
+        CHECK(pathExists(outsidePath));
+        fs::remove_all(toPath(redirectedPath)); //including its recycle bin
+    }
+}
+
+
+TEST_CASE(windowsPrivilege)
+{
+    //what shutdownSystem() and suspendSystem() need first. Never call those two in a test!
+    CHECK_NO_THROW(impl::PrivilegeGuard(L"SeShutdownPrivilege"));
+    CHECK_THROWS(SysError, impl::PrivilegeGuard(L"SeNoSuchPrivilege")); //ERROR_NO_SUCH_PRIVILEGE
+    if (!wineLacks("privileges that the user doesn't have"))
+        CHECK_THROWS(SysError, impl::PrivilegeGuard(L"SeTcbPrivilege")); //"Act as part of the operating system": services only => ERROR_NOT_ALL_ASSIGNED
 }
 
 

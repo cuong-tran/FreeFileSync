@@ -32,7 +32,11 @@ void zen::libcurlInit()
 
     try
     {
+#if defined ZEN_WIN //let libcurl do its own WSAStartup(), paired with the WSACleanup() in curl_global_cleanup() (Winsock counts them)
+        ASSERT_SYSERROR(::curl_global_init(CURL_GLOBAL_WIN32) == CURLE_OK);
+#else
         ASSERT_SYSERROR(::curl_global_init(CURL_GLOBAL_NOTHING /*CURL_GLOBAL_DEFAULT = CURL_GLOBAL_SSL|CURL_GLOBAL_WINSOCK*/) == CURLE_OK);
+#endif
     }
     catch (const SysError& e) { logExtraError(_("Error during process initialization.") + L"\n\n" + e.toString()); }
 }
