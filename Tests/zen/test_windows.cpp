@@ -611,6 +611,67 @@ SANDBOX_TEST_CASE(windowsRecycler)
     CHECK(!pathExists(junction));
     CHECK_EQUAL(readFile(appendPath(targetPath, "keep.txt")), std::string("keep"));
 
+    //symbolic links: the link only
+    for (const bool folderLink : {false, true})
+    {
+        const Zstring linkPath = appendPath(testDir, prefix + (folderLink ? "folder link" : "file link"));
+        if (folderLink)
+            fs::create_directory_symlink(toPath(targetPath), toPath(linkPath));
+        else
+            fs::create_symlink(toPath(appendPath(targetPath, "keep.txt")), toPath(linkPath));
+
+        Zstring trashPath;
+        CHECK_NO_THROW(trashPath = impl::moveToRecycleBinGetTrashPath(linkPath));
+        CHECK(!pathExists(linkPath));
+        CHECK(!trashPath.empty() && fs::is_symlink(fs::symlink_status(toPath(trashPath)))); //the link itself is in the recycle bin
+        if (!trashPath.empty())
+        {
+            fs::remove(toPath(trashPath)); //std::filesystem: doesn't follow links
+            removeTrashInfo(trashPath);
+        }
+        CHECK_EQUAL(readFile(appendPath(targetPath, "keep.txt")), std::string("keep"));
+    }
+
+    //a folder with an item in use: nothing is recycled or deleted, not even the other items
+    {
+        const Zstring folderPath = appendPath(testDir, prefix + "folder in use");
+        createDirectory(folderPath);
+        for (const char* name : {"a", "in use", "z"})
+            writeFile(appendPath(folderPath, name), name);
+        {
+            std::ifstream holdOpen(toPath(appendPath(folderPath, "in use")), std::ios::binary);
+            CHECK(holdOpen.is_open());
+            CHECK_THROWS_NOT(FileError, RecycleBinUnavailable, moveToRecycleBin(folderPath));
+        }
+        for (const char* name : {"a", "in use", "z"})
+            CHECK_EQUAL(readFile(appendPath(folderPath, name)), std::string(name));
+        CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(folderPath)));
+    }
+
+    //a folder with a short path, but long ones below: recycled with everything in it, or not at all
+    for (const bool checkSize : {true, false})
+    {
+        const Zstring folderPath = appendPath(testDir, prefix + "deep folder");
+        const Zstring relPath = appendPath(appendPath(Zstring(120, 'a'), Zstring(120, 'b')), "file.txt");
+        createDirectoryIfMissingRecursion(*getParentFolderPath(appendPath(folderPath, relPath)));
+        writeFile(appendPath(folderPath, relPath), "deep");
+        try
+        {
+            const Zstring trashPath = checkSize ? impl::moveToRecycleBinGetTrashPath(folderPath) : impl::moveToRecycleBinNoSizeCheck(folderPath); //throw FileError, RecycleBinUnavailable
+            CHECK(!pathExists(folderPath));
+            CHECK_EQUAL(readFile(appendPath(trashPath, relPath)), std::string("deep"));
+            deleteFromTrash(trashPath); //throw FileError
+            std::cout << "   folder with paths of 260+ characters: recycled" << std::endl;
+        }
+        catch (const RecycleBinUnavailable& e) { reportFailure(__FILE__, __LINE__, utfTo<std::string>(e.toString())); }
+        catch (const FileError& e)
+        {
+            std::cout << "   folder with paths of 260+ characters: " << utfTo<std::string>(replaceCpy(e.toString(), L"\n\n", L" ")) << std::endl;
+            CHECK_EQUAL(readFile(appendPath(folderPath, relPath)), std::string("deep"));
+            removeDirectoryPlainRecursion(folderPath);
+        }
+    }
+
     //Explorer takes the folder of a saved web page along
     const Zstring pagePath = appendPath(testDir, prefix + "page.html");
     const Zstring pageFilesPath = appendPath(testDir, prefix + "page_files");
