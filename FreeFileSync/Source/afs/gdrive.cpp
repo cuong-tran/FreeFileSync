@@ -467,9 +467,13 @@ GdriveAccessInfo gdriveAuthorizeAccess(const std::string& gdriveLoginHint, const
     //spin up a web server to wait for the HTTP GET after Google authentication
     const addrinfo hints
     {
+#if defined ZEN_WIN //loopback only: no question of the Windows firewall, no access from the network. The redirect URL below is a loopback address anyway
+        .ai_flags = 0, //no AI_PASSIVE: getaddrinfo() returns 127.0.0.1 and ::1. No AI_ADDRCONFIG: loopback addresses don't count as configured
+#else
         .ai_flags =
         AI_ADDRCONFIG | //no such issue on Linux: https://bugs.chromium.org/p/chromium/issues/detail?id=5234
         AI_PASSIVE, //the returned socket addresses will be suitable for bind(2)ing a socket that will accept(2) connections.
+#endif
         .ai_family   = AF_UNSPEC, //don't care if AF_INET or AF_INET6
         .ai_socktype = SOCK_STREAM, //we *do* care about this one!
     };
