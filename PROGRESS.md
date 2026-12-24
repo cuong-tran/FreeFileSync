@@ -25,7 +25,7 @@ Running log for the multi-platform port. The plan is in [`docs/PORTING_PLAN.md`]
 | Review | [#14](https://github.com/cuong-tran/FreeFileSync/pull/14) `mac-test-fixes` (fixed by another session of the owner's) | review loop finished at `c06fbaf` (after a second pass for fixes from testing on a real Mac): 5 rounds, 14 findings (13 fixed, 1 withdrawn), all checks green, no conflicts. GitHub refused the approval (same account as the author); a comment on the PR stands in for it. Not merged by this session | | |
 | M4 Windows | 1. Toolchain and dependency cross builds | done, merged into `dev` from [#16](https://github.com/cuong-tran/FreeFileSync/pull/16) (`eea4aac`) after all checks passed | `7b09b27..cf21eba` plus CI fixes `e9b1289`, `6671a39`, `8e7b699`, `da501a6`, `86643a6`, `61cfd6f`, `21fdca3`; review fixes `3220dc5^..7b9ca8f` | two reviews (Opus, high), 11 findings: all fixed |
 | M4 Windows | 2. `zen` core with UTF-16 boundary and long paths | done, merged into `dev` from [#18](https://github.com/cuong-tran/FreeFileSync/pull/18) (`db8e9bb`); all checks green except the Linux "Sentry build" job, red on every branch since the runner image changed (see Open issues) | `2012488..0d463a7`, review fixes `0d463a7..97faf89` | four reviews (Opus, high), 18 findings: 12 fixed, 6 recorded for step 5 |
-| M4 Windows | 3. `zen` features: watcher, recycle bin, shutdown, sockets | in progress (Windows engineer) | | |
+| M4 Windows | 3. `zen` features: watcher, recycle bin, shutdown, sockets | in review: [#21](https://github.com/cuong-tran/FreeFileSync/pull/21) (draft into `dev`, branch `claude/m4-windows-zen-features`); windows-2025 zen tests 47 cases, 2315 checks, 0 failures, watcher 20 of 20; first-review fixes in progress | | first review (Opus, high): 7 findings, 2 important (both in `zen/recycler_win.cpp`) |
 | M3 macOS | Leftovers: RealTimeSync dependency files, rebuild-everything fix in the Makefile, icon prerequisite, CONTRIBUTING.md | done, merged as [#19](https://github.com/cuong-tran/FreeFileSync/pull/19) (squash, `7f7f832`) with the owner's OK; all checks green except the Linux "Sentry build" job (red on every branch) | `bdfb1bc..98052f0` | two reviews (Opus, high), 3 nits fixed, 2 kept |
 | CI | Linux "Sentry build": options-dialog scenarios blocked by upstream's 14.14 update dialog | done, merged into `dev` as [#20](https://github.com/cuong-tran/FreeFileSync/pull/20) (squash) after all checks passed | `86f0ac7`, `90ade20`, `8ea1a84` | two reviews (Opus, high): 3 nits fixed |
 | M3 macOS | Remaining findings of the first real-Mac test (F4 assert, F9, F10, F11, F13, F16, F18) | done, merged as [#17](https://github.com/cuong-tran/FreeFileSync/pull/17) (squash, `3e3821e`) after all checks passed, with the owner's OK | `9d3dab8..6fd877b` | two reviews (Opus, high), 9 findings: 7 fixed, 2 kept |
@@ -183,6 +183,9 @@ Marked `KNOWN_ISSUE` in `Tests/zen`, not fixed (upstream code):
 - Upstream 14.14 (2026-12-15) is not imported yet: the monthly workflow last ran on 2026-12-02. Import it with the `ffs-upstream-update` skill or wait for the run of 2027-01-01; merging `upstream` into `main` is the owner's call.
 - Windows, from the reviews of step 2: names with unpaired UTF-16 surrogates cannot be used (listed with U+FFFD, operations throw); `escapeCommandArg()` refuses names with `"` or its best-fit look-alikes; Wine's cmd.exe expands `%` differently, so those cases of the escaping test count only on `windows-2025`. Not covered by the escaping: batch files that use `"%~1"`, `set` or `cmd /c … %*`, unquoted `%~1`, delayed expansion inside the batch file.
 - `FreeFileSync/Source/Makefile` (fork's rule from #7) recompiled every object on every run with clang, because each object depended on its `.d` file, written just after it; fixed in #19 (merged 2026-12-24).
+- Windows recycle bin: refusing to delete items that do not fit the bin relies on blocking the shell's confirmation dialog, proven only on Windows Server 2025 (the only real Windows in CI). Untested: Windows 10 and 11, FAT/exFAT/ReFS and removable volumes, third-party network shares. To check by a person on such machines before a Windows release. Paths of 260 or more characters cannot be recycled (error, the item stays).
+- Windows directory watcher: while a folder is watched (RealTimeSync), its parent folders cannot be renamed, and "safely remove" for its drive is probably refused (untested).
+- Untested on Windows: a real shutdown or sleep (only the privilege handling is tested), `SetSuspendState` on Modern Standby devices.
 
 ## Review findings
 
@@ -419,3 +422,17 @@ Result of the step at `0d463a7`: every core `zen/` file compiles for Windows (pr
 | 16 | Third review: `CALL` target tested only with `&`; length limit tested only for the `.exe`; comment omits ZIP as a source of `"` | nit | fixed in `8553695`, `97faf89`; no `call` case injects on windows-2025 |
 | 17 | Fourth review: local names can be refused too (U+2033 `″`, U+FF02 `＂`, on code page 874 also U+201E), and `replaceMacro` escapes all eight macros even when the template uses one | nit, UI code | for M4 step 5 (in the plan) |
 | 18 | Fourth review: `CP_ACP` is this process's code page; an `activeCodePage` UTF-8 manifest would silently turn the best-fit check off | nit, latent | for M4 step 5 (in the plan) |
+
+### M4 step 3 ([#21](https://github.com/cuong-tran/FreeFileSync/pull/21), Opus reviewer, high effort)
+
+Result of the step so far: `zen/dir_watcher_win.cpp` (`ReadDirectoryChangesW`), `zen/recycler_win.cpp` (`IFileOperation`, one STA thread per call), shutdown and sleep, Winsock in `zen/socket.h`, international host names in the Windows libcurl build; no not-ported test is left on Windows. Found by the engineer's own tests on windows-2025 and fixed before the PR: Windows deletes a file larger than the recycle bin permanently although it announced it as recyclable (now refused with an error, the file stays), and reports an oversized folder in a way that looked like "recycle bin unavailable" (now an error too).
+
+| # | Finding | Severity | Outcome |
+|---|---|---|---|
+| 1 | The check for "deleted permanently" cannot fire after a cancelled or blocked operation: the item's existence is never checked, so on a Windows version that treats the blocked dialog as consent an oversized file would be destroyed while the user is told it was not deleted | important | open |
+| 2 | The progress sink is destroyed before the `IFileOperation` that references it | important, latent | open |
+| 3 | Shares with unstable file IDs fail every deletion with a misleading error instead of "recycle bin unavailable" | nit | open |
+| 4 | `std::thread` can throw `std::system_error` past the documented error types | nit | open |
+| 5 | Watcher comment wrong about parents: a watched folder's parents cannot be renamed | nit | open |
+| 6 | Recycle bin tests lack symlinks, long children of a short folder, a child in use | nit | open |
+| 7 | Tests don't check that a free drive letter was found | nit | open |
