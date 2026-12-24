@@ -658,13 +658,14 @@ class MergeSides
 {
 public:
     static void execute(const FolderContainer& lhs, const FolderContainer& rhs,
+                        bool caseTwinsClash,
                         const std::unordered_map<Zstring, Zstringc>& errorsByRelPathL,
                         const std::unordered_map<Zstring, Zstringc>& errorsByRelPathR,
                         ContainerObject& output,
                         std::vector<FilePair*>& undefinedFilesOut,
                         std::vector<SymlinkPair*>& undefinedSymlinksOut)
     {
-        MergeSides inst(errorsByRelPathL, errorsByRelPathR, undefinedFilesOut, undefinedSymlinksOut);
+        MergeSides inst(caseTwinsClash, errorsByRelPathL, errorsByRelPathR, undefinedFilesOut, undefinedSymlinksOut);
 
         const Zstringc* errorMsg = nullptr;
         if (auto it = inst.errorsByRelPathL_.find(Zstring()); //empty path if read-error for whole base directory
@@ -678,10 +679,12 @@ public:
     }
 
 private:
-    MergeSides(const std::unordered_map<Zstring, Zstringc>& errorsByRelPathL,
+    MergeSides(bool caseTwinsClash,
+               const std::unordered_map<Zstring, Zstringc>& errorsByRelPathL,
                const std::unordered_map<Zstring, Zstringc>& errorsByRelPathR,
                std::vector<FilePair*>& undefinedFilesOut,
                std::vector<SymlinkPair*>& undefinedSymlinksOut) :
+        caseTwinsClash_(caseTwinsClash),
         errorsByRelPathL_(errorsByRelPathL),
         errorsByRelPathR_(errorsByRelPathR),
         undefinedFiles_(undefinedFilesOut),
@@ -697,6 +700,7 @@ private:
 
     const Zstringc* checkFailedRead(FileSystemObject& fsObj, const Zstringc* errorMsg);
 
+    const bool caseTwinsClash_; //see namesClashIfOnlyCaseDiffers()
     const std::unordered_map<Zstring, Zstringc>& errorsByRelPathL_; //base-relative paths or empty if read-error for whole base directory
     const std::unordered_map<Zstring, Zstringc>& errorsByRelPathR_; //
     std::vector<FilePair*>& undefinedFiles_;
@@ -736,8 +740,23 @@ const Zstringc* MergeSides::checkFailedRead(FileSystemObject& fsObj, const Zstri
 }
 
 
+/*  Change of this fork, not in upstream's FreeFileSync:
+    "Docs" and "docs" are two items on a case-sensitive server, but one item for the native file systems of Windows and macOS. Without a conflict
+    the content of both ends up in one local folder, and the next two-way sync deletes the other one on the server; "A.txt" and "a.txt" overwrite
+    each other in the versioning folder. => names that differ in nothing but case are ambiguous, unless there is an exact match on the other side
+    Always false on Linux: upstream's behavior                                                                                                  */
+constexpr bool namesClashIfOnlyCaseDiffers([[maybe_unused]] bool haveNativeSide)
+{
+#if defined ZEN_WIN || defined ZEN_MAC
+    return haveNativeSide;
+#else
+    return false;
+#endif
+}
+
+
 template <class MapType, class Function>
-void forEachSorted(const MapType& fileMap, Function fun)
+void forEachSorted(const MapType& fileMap, bool caseTwinsClash, Function fun)
 {
     using FileRef = const typename MapType::value_type*;
 
@@ -750,37 +769,45 @@ void forEachSorted(const MapType& fileMap, Function fun)
     //sort for natural default sequence on UI file grid:
     std::sort(fileList.begin(), fileList.end(), [](const FileRef& lhs, const FileRef& rhs) { return compareNoCase(lhs->first /*item name*/, rhs->first) < 0; });
 
-    for (const auto& item : fileList)
-        fun(item->first, item->second);
+    for (auto it = fileList.begin(); it != fileList.end(); ++it)
+        if (caseTwinsClash && //names that differ only in case are next to each other
+            ((it     != fileList.begin() && equalNoCase((*it)->first, (*(it - 1))->first)) ||
+             (it + 1 != fileList.end  () && equalNoCase((*it)->first, (*(it + 1))->first))))
+        {
+            const Zstringc& conflictMsg = getConflictAmbiguousItemName((*it)->first);
+            fun((*it)->first, (*it)->second, &conflictMsg);
+        }
+        else
+            fun((*it)->first, (*it)->second, nullptr);
 }
 
 
 template <SelectSide side>
 void MergeSides::fillOneSide(const FolderContainer& folderCont, const Zstringc* errorMsg, ContainerObject& output)
 {
-    forEachSorted(folderCont.files, [&](const Zstring& fileName, const FileAttributes& attrib)
+    forEachSorted(folderCont.files, caseTwinsClash_, [&](const Zstring& fileName, const FileAttributes& attrib, const Zstringc* conflictMsg)
     {
         FilePair& newItem = output.addFile<side>(fileName, attrib);
-        checkFailedRead<side>(newItem, errorMsg);
+        checkFailedRead<side>(newItem, conflictMsg ? conflictMsg : errorMsg);
     });
 
-    forEachSorted(folderCont.symlinks, [&](const Zstring& linkName, const LinkAttributes& attrib)
+    forEachSorted(folderCont.symlinks, caseTwinsClash_, [&](const Zstring& linkName, const LinkAttributes& attrib, const Zstringc* conflictMsg)
     {
         SymlinkPair& newItem = output.addSymlink<side>(linkName, attrib);
-        checkFailedRead<side>(newItem, errorMsg);
+        checkFailedRead<side>(newItem, conflictMsg ? conflictMsg : errorMsg);
     });
 
-    forEachSorted(folderCont.folders, [&](const Zstring& folderName, const std::pair<FolderAttributes, FolderContainer>& attrib)
+    forEachSorted(folderCont.folders, caseTwinsClash_, [&](const Zstring& folderName, const std::pair<FolderAttributes, FolderContainer>& attrib, const Zstringc* conflictMsg)
     {
         FolderPair& newFolder = output.addFolder<side>(folderName, attrib.first);
-        const Zstringc* errorMsgNew = checkFailedRead<side>(newFolder, errorMsg);
+        const Zstringc* errorMsgNew = checkFailedRead<side>(newFolder, conflictMsg ? conflictMsg : errorMsg);
         fillOneSide<side>(attrib.second, errorMsgNew, newFolder); //recurse
     });
 }
 
 
 template <class MapType, class ProcessLeftOnly, class ProcessRightOnly, class ProcessBoth> inline
-void matchFolders(const MapType& mapLeft, const MapType& mapRight, ProcessLeftOnly lo, ProcessRightOnly ro, ProcessBoth bo)
+void matchFolders(const MapType& mapLeft, const MapType& mapRight, bool caseTwinsClash, ProcessLeftOnly lo, ProcessRightOnly ro, ProcessBoth bo)
 {
     struct FileRef
     {
@@ -835,7 +862,11 @@ void matchFolders(const MapType& mapLeft, const MapType& mapRight, ProcessLeftOn
             {
                 //find equal range: respect case, ignore Unicode normal forms
                 auto itEndCase = std::find_if(itCase + 1, itEndEq, [&](const FileRef& fr) { return getUnicodeNormalForm(fr.ref->first) != getUnicodeNormalForm(itCase->ref->first); });
-                if (!tryMatchRange(itCase, itEndCase))
+
+                const bool isCaseTwin = caseTwinsClash && itEndCase - itCase == 1 && //no exact match on the other side
+                                        std::count_if(it, itEndEq, [&](const FileRef& fr) { return equalNoCase(fr.ref->first, itCase->ref->first); /*unlike canonicalName: respect space*/ }) > 1;
+
+                if (isCaseTwin || !tryMatchRange(itCase, itEndCase))
                 {
                     const Zstringc& conflictMsg = getConflictAmbiguousItemName(itCase->ref->first);
 
@@ -857,7 +888,7 @@ void MergeSides::mergeFolders(const FolderContainer& lhs, const FolderContainer&
 {
     using FileData = FolderContainer::FileList::value_type;
 
-    matchFolders(lhs.files, rhs.files, [&](const FileData& fileLeft, const Zstringc* conflictMsg)
+    matchFolders(lhs.files, rhs.files, caseTwinsClash_, [&](const FileData& fileLeft, const Zstringc* conflictMsg)
     {
         FilePair& newItem = output.addFile<SelectSide::left>(fileLeft.first, fileLeft.second);
         checkFailedRead(newItem, conflictMsg ? conflictMsg : errorMsg);
@@ -882,7 +913,7 @@ void MergeSides::mergeFolders(const FolderContainer& lhs, const FolderContainer&
     //-----------------------------------------------------------------------------------------------
     using SymlinkData = FolderContainer::SymlinkList::value_type;
 
-    matchFolders(lhs.symlinks, rhs.symlinks, [&](const SymlinkData& symlinkLeft, const Zstringc* conflictMsg)
+    matchFolders(lhs.symlinks, rhs.symlinks, caseTwinsClash_, [&](const SymlinkData& symlinkLeft, const Zstringc* conflictMsg)
     {
         SymlinkPair& newItem = output.addSymlink<SelectSide::left>(symlinkLeft.first, symlinkLeft.second);
         checkFailedRead(newItem, conflictMsg ? conflictMsg : errorMsg);
@@ -905,7 +936,7 @@ void MergeSides::mergeFolders(const FolderContainer& lhs, const FolderContainer&
     //-----------------------------------------------------------------------------------------------
     using FolderData = FolderContainer::FolderList::value_type;
 
-    matchFolders(lhs.folders, rhs.folders, [&](const FolderData& dirLeft, const Zstringc* conflictMsg)
+    matchFolders(lhs.folders, rhs.folders, caseTwinsClash_, [&](const FolderData& dirLeft, const Zstringc* conflictMsg)
     {
         FolderPair& newFolder = output.addFolder<SelectSide::left>(dirLeft.first, dirLeft.second.first);
         const Zstringc* errorMsgNew = checkFailedRead(newFolder, conflictMsg ? conflictMsg : errorMsg);
@@ -1042,7 +1073,9 @@ SharedRef<BaseFolderPair> ComparisonBuffer::performComparison(const ResolvedFold
                                                                      fileTimeTolerance_,
                                                                      fpCfg.ignoreTimeShiftMinutes);
     //PERF_START;
-    MergeSides::execute(*folderContL, *folderContR, failedReadsL, failedReadsR,
+    MergeSides::execute(*folderContL, *folderContR,
+                        namesClashIfOnlyCaseDiffers(!getNativeItemPath(fp.folderPathLeft ).empty() ||
+                                                    !getNativeItemPath(fp.folderPathRight).empty()), failedReadsL, failedReadsR,
                         output.ref(), undefinedFiles, undefinedSymlinks);
     //PERF_STOP;
 
