@@ -124,6 +124,9 @@ TEST_CASE(syncVerifyCopiedFiles)
 
     CHECK_NO_ERRORS(runSync({.left = left, .right = right, .verifyCopiedFiles = true}));
     CHECK_TREES_EQUAL(readTree(right), readTree(left));
+#ifdef ZEN_WIN //the attribute is cleared for a moment, to flush the file
+    CHECK((fs::status(toPath(itemPath(right, "read-only.txt"))).permissions() & fs::perms::owner_write) == fs::perms::none);
+#endif
 }
 
 

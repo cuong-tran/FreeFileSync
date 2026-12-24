@@ -653,21 +653,25 @@ void checkPathRaceCondition(const BaseFolderPair& baseFolderP, const BaseFolderP
 void flushFileBuffers(const Zstring& nativeFilePath) //throw FileError
 {
 #if defined ZEN_WIN
-    const HANDLE hFile = ::CreateFileW(toWinApiPath(nativeFilePath).c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+    //a read-only file (the attribute was copied from the source) can't be opened for writing: clear the attribute for a moment
+    const std::wstring filePathW = toWinApiPath(nativeFilePath);
+    const DWORD attr = ::GetFileAttributesW(filePathW.c_str());
+    const bool isReadOnly = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY);
+    if (isReadOnly && !::SetFileAttributesW(filePathW.c_str(), attr & ~FILE_ATTRIBUTE_READONLY))
+        THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(nativeFilePath)), "SetFileAttributes");
+    ZEN_ON_SCOPE_FAIL(if (isReadOnly) ::SetFileAttributesW(filePathW.c_str(), attr));
+
+    const HANDLE hFile = ::CreateFileW(filePathW.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE)
-    {
-        const DWORD ec = ::GetLastError();
-        if (ec == ERROR_ACCESS_DENIED) //a read-only file (the attribute was copied from the source) can't be flushed => verify what the OS returns
-            if (const DWORD attr = ::GetFileAttributesW(toWinApiPath(nativeFilePath).c_str());
-                attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY))
-                return;
-        throw FileError(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(nativeFilePath)), formatSystemError("CreateFile", ec));
-    }
+        THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(nativeFilePath)), "CreateFile");
     ZEN_ON_SCOPE_EXIT(::CloseHandle(hFile));
 
     if (!::FlushFileBuffers(hFile))
         THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot read file %x."), L"%x", fmtPath(nativeFilePath)), "FlushFileBuffers");
+
+    if (isReadOnly && !::SetFileAttributesW(filePathW.c_str(), attr))
+        THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot write file attributes of %x."), L"%x", fmtPath(nativeFilePath)), "SetFileAttributes");
 #else
     const int fdFile = ::open(nativeFilePath.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
     if (fdFile == -1)
