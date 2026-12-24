@@ -12,7 +12,8 @@
 
 namespace zen
 {
-Zstring escapeCommandArg(const Zstring& arg);
+Zstring escapeCommandArg(const Zstring& arg); //throw SysError (Windows only: quotation marks can't be passed on safely; Linux/macOS: noexcept)
+//put the result into the command line as is: never inside other quotes
 
 
 DEFINE_NEW_SYS_ERROR(SysErrorTimeOut)

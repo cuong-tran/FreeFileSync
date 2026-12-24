@@ -283,22 +283,32 @@ TEST_CASE(windowsUnpairedSurrogate)
 
 TEST_CASE(windowsEscapeCommandArg)
 {
-    /*  escapeCommandArg() through cmd.exe to a program that prints the arguments it gets (zen_test --print-args, see main.cpp): each
-        must arrive byte for byte. The program is a copy in a folder whose name needs quoting and escaping as well.  */
+    /*  escapeCommandArg() through cmd.exe to a program that prints the arguments it gets (zen_test --print-args, see main.cpp), called
+        directly and by a .cmd file that passes %* on, for which cmd.exe parses the arguments a second time: each accepted argument
+        must arrive byte for byte, each refused one must throw before anything runs. The programs are in a folder whose name needs
+        quoting and escaping as well. A command that gets out of an argument would print INJECTED.  */
     //Wine's cmd.exe (its own implementation) doesn't find a program whose name has a % taken out of the quotes ("...\"^%\"..."); Windows' does
     const Zstring exeDir = appendPath(testDir, wineLacks("a program name with \"^%\" for cmd.exe (Wine's cmd.exe)") ?
                                       "dir with blanks & (parens) !x!" : "dir with blanks & (parens) 50% !x!");
     createDirectory(exeDir);
-    const Zstring exePath = appendPath(exeDir, "zen test.exe");
-    CHECK_NO_THROW(copyNewFile(getProcessPath(), exePath, nullptr));
+    CHECK_NO_THROW(copyNewFile(getProcessPath(), appendPath(exeDir, "zen test.exe"), nullptr));
+    writeFile(appendPath(exeDir, "pass on.cmd"),      "@\"%~dp0zen test.exe\" --print-args %*\r\n");
+    writeFile(appendPath(exeDir, "call pass on.cmd"), "@call \"%~dp0pass on.cmd\" %*\r\n");
 
-    auto printArgs = [&](const std::vector<Zstring>& args) -> std::vector<Zstring> //throw SysError
+    const Zstring runExe       = escapeCommandArg(appendPath(exeDir, "zen test.exe")) + " --print-args"; //throw SysError
+    const Zstring runBatch     = escapeCommandArg(appendPath(exeDir, "pass on.cmd"));                    //
+    const Zstring runBatchCall = escapeCommandArg(appendPath(exeDir, "call pass on.cmd"));               //
+
+    auto getOutput = [](Zstring cmdLine, const std::vector<Zstring>& args) -> std::pair<int, Zstring> //throw SysError
     {
-        Zstring cmdLine = escapeCommandArg(exePath) + " --print-args";
         for (const Zstring& arg : args)
-            cmdLine += ' ' + escapeCommandArg(arg);
+            cmdLine += ' ' + escapeCommandArg(arg); //throw SysError
+        return consoleExecute(cmdLine, 60'000); //throw SysError, SysErrorTimeOut
+    };
 
-        const auto [exitCode, output] = consoleExecute(cmdLine, 60'000); //throw SysError, SysErrorTimeOut
+    auto printArgs = [&](const Zstring& cmdLine, const std::vector<Zstring>& args) -> std::vector<Zstring> //throw SysError
+    {
+        const auto [exitCode, output] = getOutput(cmdLine, args); //throw SysError
         if (exitCode != 0)
             throw SysError(L"exit code " + numberTo<std::wstring>(exitCode) + L": " + utfTo<std::wstring>(output));
 
@@ -327,39 +337,84 @@ TEST_CASE(windowsEscapeCommandArg)
         return received;
     };
 
-    std::vector<Zstring> hostileArgs
+    std::vector<std::vector<Zstring>> accepted //command lines with one or more arguments
     {
-        "plain", "with blank", "  ", "\t", "\"", "a\"b", "\"\"", "x\"&echo INJECTED&\".txt", "\"&echo INJECTED&\"",
-        "&", "|", "^", "^^", "<>", "( )", "!", "!PATH!", "%PATH%", "%ZEN_TEST_VAR%", "%", "%%", "50% off", "a%b%c", "^%PATH^%",
-        "\"%PATH%\"", ";,=", "a\\", "a\\\\", "\\\"", "a\\\"b", "C:\\dir with blank\\", "\\\\server\\share\\",
-        "d\xC3\xA9j\xC3\xA0 vu", "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", "\xF0\x9F\x98\x80", "",
+        {"plain"}, {"with blank"}, {"  "}, {"\t"}, {""}, {";,="}, {"'"}, {"a'b c'd"}, {"@echo"}, {":a"}, {"/?"},
+        {"&"}, {"|"}, {"^"}, {"^^"}, {"a^b"}, {"<>"}, {"( )"}, {"!"}, {"!PATH!"}, {"a&echo INJECTED&.txt"}, {"&echo INJECTED&"}, {"^&echo INJECTED&"}, {"|echo INJECTED"},
+        {"a\\"}, {"a\\\\"}, {"C:\\dir with blank\\"}, {"\\\\server\\share\\"}, {"C:\\a&echo INJECTED&\\"},
+        {"d\xC3\xA9j\xC3\xA0 vu"}, {"\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"}, {"\xF0\x9F\x98\x80"}, {"a\xC2\xA0" "b"},
+        {"\xEF\xBC\x82&echo INJECTED&\xEF\xBC\x82"}, //FULLWIDTH QUOTATION MARK: not a quote for cmd.exe
+        {"a\x0B" "b"}, {"a\x0C" "b"}, {"a\x1A&echo INJECTED&"}, {"a\x7F" "b"}, //control characters: only in remote names
+        //percent expansion: %NAME%, search and replace, substrings, batch file parameters
+        {"%"}, {"%%"}, {"50% off"}, {"a%b%c"}, {"%PATH%"}, {"%ZEN_TEST_VAR%"}, {"%%OS%%"}, {"^%PATH^%"}, {"%=ExitCode%"}, {"%1"}, {"%*"}, {"%~1"}, {"%~dp0"},
+        {"%OS:a=b%"}, {"%OS:~0,1%"}, {"%cd:~,%"}, {"%CMDCMDLINE%"}, {"%CMDCMDLINE:~0,1%&echo INJECTED&"}, {"%CMDCMDLINE:x=%&echo INJECTED&"},
+        {"x&echo INJECTED %CMDCMDLINE:x=%"}, {"100%&echo INJECTED&"}, {"a%b:&echo INJECTED&"}, {"%:&echo INJECTED&"}, {"a%\\"}, {"\\%"}, {"a\\%b\\"},
+        //a % and a : of different arguments
+        {"C:\\50% off", "C:\\x&echo INJECTED&"}, {"C:\\50% off", "C:\\100% x&echo INJECTED&"}, {"%OS", "OS%"},
     };
-    //Wine's cmd.exe keeps the caret of ^% and expands %VAR% where Windows' cmd.exe doesn't: those arguments only on Windows
-    if (wineLacks("arguments with % through cmd.exe (Wine's cmd.exe keeps ^ before % and expands %VAR% after an escaped quote)"))
-        std::erase_if(hostileArgs, [](const Zstring& arg) { return contains(arg, '%'); });
-    for (const Zstring& arg : hostileArgs)
-        try
-        {
-            const std::vector<Zstring> received = printArgs({arg}); //throw SysError
-            CHECK_EQUAL(received.size(), static_cast<size_t>(1));
-            if (received.size() == 1)
-                CHECK_EQUAL(received[0], arg);
-            else
-                for (const Zstring& r : received)
-                    reportFailure(__FILE__, __LINE__, "argument " + toPrintable(arg) + " arrived as " + toPrintable(r));
-        }
-        catch (const SysError& e) { reportFailure(__FILE__, __LINE__, "argument " + toPrintable(arg) + ": " + utfTo<std::string>(e.toString())); }
+    //Wine's cmd.exe keeps the caret of ^%, and expands what a .cmd file gets for %* once more: those arguments only on Windows
+    if (wineLacks("arguments with % through cmd.exe (Wine's cmd.exe keeps ^ before % and expands %* again)"))
+        std::erase_if(accepted, [](const std::vector<Zstring>& args) { return std::any_of(args.begin(), args.end(), [](const Zstring& arg) { return contains(arg, '%'); }); });
 
     //all of them at once, in one command line
-    try
+    std::vector<Zstring> allArgs;
+    for (const std::vector<Zstring>& args : accepted)
+        append(allArgs, args);
+    accepted.push_back(allArgs);
+
+    for (const std::vector<Zstring>& args : accepted)
     {
-        const std::vector<Zstring> received = printArgs(hostileArgs); //throw SysError
-        CHECK(received == hostileArgs);
+        std::string argsText;
+        for (const Zstring& arg : args)
+            argsText += (argsText.empty() ? "" : ", ") + toPrintable(arg);
+
+        for (const Zstring& cmdLine : {runExe, runBatch})
+            try
+            {
+                const std::vector<Zstring> received = printArgs(cmdLine, args); //throw SysError
+                CHECK(received == args);
+                if (received != args)
+                    for (const Zstring& arg : received)
+                        reportFailure(__FILE__, __LINE__, (cmdLine == runExe ? ".exe: " : ".cmd: ") + argsText + " arrived as " + toPrintable(arg));
+            }
+            catch (const SysError& e) { reportFailure(__FILE__, __LINE__, argsText + ": " + utfTo<std::string>(e.toString())); }
+
+        //"call" expands % and doubles ^ once more, nothing can prevent that: arguments may arrive changed, but nothing may run
+        try
+        {
+            const auto [exitCode, output] = getOutput(runBatchCall, args); //throw SysError
+            CHECK(!startsWith(output, "INJECTED") && !contains(output, "\nINJECTED"));
+        }
+        catch (const SysError& e) { reportFailure(__FILE__, __LINE__, argsText + ": " + utfTo<std::string>(e.toString())); }
     }
-    catch (const SysError& e) { reportFailure(__FILE__, __LINE__, utfTo<std::string>(e.toString())); }
+
+    //quotation marks are refused, whatever is around them. The first group ran the command before that was so:
+    const std::vector<Zstring> refused
+    {
+        "x\"&echo INJECTED&\".txt",               //through a .cmd file: \" ends cmd.exe's quoted state when it parses the argument again
+        "\"x&echo INJECTED %CMDCMDLINE:x=%",      //%CMDCMDLINE% is the command line itself: replacing x by ^ in it frees the &
+        "\"x&echo INJECTED& %CMDCMDLINE:x=%",     //
+        "\"%OS:a=b%", "\"%OS%", "\"%OS:~0,1%",    //arrived expanded
+        "\"", "\"\"", "a\"b", "\"a b\"", "\\\"", "a\\\"b", "\"&echo INJECTED&\"", "\"%PATH%\"", "a\"",
+    };
+    for (const Zstring& arg : refused)
+        try
+        {
+            (void)getOutput(runExe, {arg}); //throw SysError
+            reportFailure(__FILE__, __LINE__, "not refused: " + toPrintable(arg));
+        }
+        catch (const SysError& e) { CHECK(contains(e.toString(), L"quotation mark")); } //by escapeCommandArg(): there is no command line to run yet
 
     //line breaks can't pass cmd.exe: consoleExecute() refuses instead of running a cut command
-    CHECK_THROWS(SysError, (void)consoleExecute(escapeCommandArg(exePath) + " --print-args " + escapeCommandArg("a\nb"), 60'000));
+    CHECK_THROWS(SysError, (void)getOutput(runExe, {"a\nb"}));
+    CHECK_THROWS(SysError, (void)getOutput(runExe, {"a\r&echo INJECTED&"}));
     CHECK_THROWS(SysError, (void)consoleExecute("echo a\r\necho b", 60'000));
+
+    //longer than cmd.exe's limit (8191 characters): an error, not a cut command
+    if (!wineLacks("cmd.exe's limit for the length of a command line (Wine's cmd.exe has none)"))
+    {
+        const auto [exitCode, output] = getOutput(runExe, {Zstring(9000, 'a')}); //throw SysError
+        CHECK(exitCode != 0 && !contains(output, "ARG"));
+    }
 }
 #endif

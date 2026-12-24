@@ -124,7 +124,11 @@ TEST_CASE(processExec)
         CHECK_EQUAL(exitCode, 0);
         CHECK_EQUAL(output, arg);
 #else
-        CHECK(!escapeCommandArg(arg).empty()); //cmd.exe quoting differs; checked once the Windows implementation exists
+        //Windows: refuses quotation marks; the round trip through cmd.exe is in test_windows.cpp (windowsEscapeCommandArg)
+        if (contains(arg, '"'))
+            CHECK_THROWS(SysError, (void)escapeCommandArg(arg));
+        else
+            CHECK(!escapeCommandArg(arg).empty());
 #endif
     }
 }

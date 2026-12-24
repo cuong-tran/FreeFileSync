@@ -24,70 +24,56 @@ std::unique_lock<std::mutex> zen::lockFdInheritance()
 }
 
 
-Zstring zen::escapeCommandArg(const Zstring& arg)
+Zstring zen::escapeCommandArg(const Zstring& arg) //throw SysError
 {
-    /*  An argument passes two parsers: consoleExecute() hands the command line to cmd.exe (/d /v:off /s /c), which starts the program,
-        and the program's C runtime (or CommandLineToArgvW()) splits what it gets into arguments. It must arrive byte for byte:
-        - argv layer: the argument in quotes, quotes inside as \", backslashes before a quote and before the closing quote doubled;
-          quoted pieces next to each other make one argument
+    /*  One argument, to be put as is (outside of any quotes) into a command line for consoleExecute(). It has to arrive byte for byte
+        after two or three parsers: cmd.exe (/d /v:off /s /c), cmd.exe again if the command is a .cmd/.bat file that passes %* on (many
+        tools are: "code" is code.cmd), and the program's C runtime:
+        - C runtime (CommandLineToArgvW()): quoted pieces next to each other make one argument; backslashes before a quote are doubled
           https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments
-        - cmd.exe layer: cmd.exe toggles its quoted state at every quote (it knows no \") and expands %VAR% everywhere, also inside
-          quotes. Inside its quoted state & | < > ( ) ^ and blanks are literal, and ! is too (delayed expansion is off: /v:off).
-          https://learn.microsoft.com/en-us/archive/blogs/twistylittlepassagesallalike/everyone-quotes-command-line-arguments-the-wrong-way
-        So:
-        1. no ": in quotes, so cmd.exe is in its quoted state; each % is taken out of the quotes as "^%" (cmd.exe drops the caret, and
-           %"...^% would name a variable with a quote and a caret, which doesn't exist: nothing expands). This is the form a program
-           path needs: cmd.exe finds a program in a folder with blanks only by a quoted name.
-        2. with " (never part of a Windows path, but of names on SFTP, FTP and Google Drive): quoted for argv, then ^ before every
-           character cmd.exe gives a meaning, the argument's own quotes included. cmd.exe then never enters its quoted state for this
-           argument and removes every caret; ^%PATH^% names the variable "PATH^", which doesn't exist.
-        Line breaks and NUL can't pass cmd.exe at all (it ends the command there): consoleExecute() rejects them with SysError.
-        Callers must not put quotes around the result (FreeFileSync removes them from its macros: main_dlg.cpp).  */
-    if (!arg.empty() && std::none_of(arg.begin(), arg.end(), [](const char c) { return contains(" \t\"%&|<>^()!;,=", c); }))
+        - cmd.exe toggles its quoted state at every quote. Inside & | < > ( ) ^ and blanks are literal, and so is ! (/v:off). It expands
+          %NAME%, %NAME:a=b% and %NAME:~0,1% first, before it looks at quotes and carets: neither protects a %.
+
+        => the argument in quotes, and each % taken out of them as "^%": cmd.exe drops the caret, and the variable name it looks for
+           always starts with the quote that follows the %, so no variable is ever found (a command line, unlike a batch file, keeps the
+           text then). Quotes stay balanced for every parser; what a batch file gets for %* is not expanded again.
+
+        An argument with a quotation mark is refused: cmd.exe knows no \", so the quote ends its quoted state and the rest of the name is
+        a command. Carets instead of the quoted state don't help: %CMDCMDLINE:x=% changes them, and a .cmd file parses the argument
+        once more after they are gone ("BatBadBut"). Windows names can't contain a quotation mark, only names on SFTP, FTP or Google Drive.
+
+        Not covered:
+        - quotes around the result: they end its quoted state, and & in the name becomes a command. FreeFileSync removes quotes that enclose
+          exactly one macro ("%item_path%"), but not others, e.g. "--file=%item_path%" (main_dlg.cpp; to be refused with M4 step 5)
+        - batch files that parse their arguments again on their own: "call other.cmd %*" expands % and doubles ^ once more, so such names
+          arrive changed or the call does nothing (cmd.exe doesn't run a CALL with a & outside of quotes); %~1 without quotes, or
+          delayed expansion, are unsafe for any name with & or !
+        - line breaks and NUL, which end a command for cmd.exe: refused by consoleExecute()                                         */
+    if (contains(arg, '"'))
+        throw SysError(L"The name contains a quotation mark (\") and cannot be passed to a Windows command safely: " + utfTo<std::wstring>(arg));
+
+    //nothing to protect: only characters known to have no meaning for cmd.exe (quotes never hurt)
+    if (!arg.empty() && std::all_of(arg.begin(), arg.end(), [](const char c) { return isAsciiAlpha(c) || isDigit(c) || contains("\\:._-", c); }))
         return arg;
 
-    auto appendBackslashes = [](Zstring& str, size_t count) { for (size_t i = 0; i < count; ++i) str += '\\'; };
+    Zstring output = Zstr("\"");
+    size_t backslashes = 0;
+    auto doubleBackslashes = [&] { for (size_t i = 0; i < backslashes; ++i) output += '\\'; }; //before a closing quote
 
-    if (!contains(arg, '"')) //case 1
-    {
-        Zstring output = Zstr("\"");
-        size_t backslashes = 0;
-        for (const char c : arg)
+    for (const char c : arg)
+        if (c == '%')
         {
-            if (c == '%')
-            {
-                appendBackslashes(output, backslashes); //backslashes before a closing quote are doubled
-                output += Zstr("\"^%\"");
-                backslashes = 0;
-                continue;
-            }
+            doubleBackslashes();
+            output += Zstr("\"^%\"");
+            backslashes = 0;
+        }
+        else
+        {
             backslashes = c == '\\' ? backslashes + 1 : 0;
             output += c;
         }
-        appendBackslashes(output, backslashes);
-        output += '"';
-        return output;
-    }
-
-    Zstring quoted = Zstr("\""); //case 2
-    size_t backslashes = 0;
-    for (const char c : arg)
-    {
-        if (c == '"')
-            appendBackslashes(quoted, backslashes + 1); //double the backslashes before a quote, and escape the quote
-        backslashes = c == '\\' ? backslashes + 1 : 0;
-        quoted += c;
-    }
-    appendBackslashes(quoted, backslashes); //backslashes before the closing quote are doubled
-    quoted += '"';
-
-    Zstring output;
-    for (const char c : quoted)
-    {
-        if (contains("()%!^\"<>&|", c))
-            output += '^';
-        output += c;
-    }
+    doubleBackslashes();
+    output += '"';
     return output;
 }
 
