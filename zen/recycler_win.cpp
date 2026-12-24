@@ -243,6 +243,8 @@ Zstring recycleItem(const Zstring& itemPath) //throw FileError, RecycleBinUnavai
         ComPtr<IShellItem> shellItem;
         getShellItem(itemPath, shellItem); //throw SysError
 
+        RecycleSink sink; //must live longer than "fileOp", which refers to it
+
         ComPtr<IFileOperation> fileOp;
         if (const HRESULT hr = ::CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(fileOp.getAddr()));
             FAILED(hr))
@@ -256,7 +258,6 @@ Zstring recycleItem(const Zstring& itemPath) //throw FileError, RecycleBinUnavai
             FAILED(hr))
             throw SysError(formatShellError("IFileOperation::SetOperationFlags", hr));
 
-        RecycleSink sink;
         if (const HRESULT hr = fileOp->DeleteItem(shellItem.get(), &sink);
             FAILED(hr))
             throw SysError(formatShellError("IFileOperation::DeleteItem", hr));
