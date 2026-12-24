@@ -150,11 +150,54 @@ TEST_CASE(windowsReadOnly)
     CHECK_NO_THROW(setFileContent(target, "saved", nullptr)); //through a temporary file and a replacing rename
     CHECK_EQUAL(readFile(target), std::string("saved"));
 
-    //a failed replace keeps the target's read-only attribute: the source doesn't exist
+    //a missing source: fails at once, the target is not touched
     CHECK_NO_THROW(setAttribs(target, "+r"));
     CHECK_THROWS(FileError, moveAndRenameItem(appendPath(testDir, "missing"), target, true));
     CHECK(hasAttrib(target, 'R'));
+
+    //a target that can't be replaced even without its read-only attribute, because it is open without delete sharing (std::ifstream):
+    //moveAndRenameItem() removes the attribute, retries, fails again and puts it back
+    writeFile(source, "newer");
+    {
+        std::ifstream holdOpen(toPath(target), std::ios::binary);
+        CHECK(holdOpen.is_open());
+        CHECK_THROWS_NOT(FileError, ErrorTargetExisting, moveAndRenameItem(source, target, true));
+        CHECK(hasAttrib(target, 'R'));
+    }
+    CHECK_EQUAL(readFile(target), std::string("saved"));
+    CHECK_EQUAL(readFile(source), std::string("newer"));
+    CHECK_NO_THROW(moveAndRenameItem(source, target, true)); //closed: now it works
+    CHECK_EQUAL(readFile(target), std::string("newer"));
     CHECK_NO_THROW(removeFilePlain(target));
+}
+
+
+TEST_CASE(windowsFileTime)
+{
+    //FILETIME: 100 ns since 1601-01-01; times outside of its range are clamped, and 0 ("leave unchanged" for SetFileTime()) is never used
+    auto getTicks = [](time_t t) { const FileTimeNative ft = timetToNativeFileTime(t); return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime; };
+    const time_t time1601 = -11'644'473'600;
+
+    CHECK_EQUAL(getTicks(0), static_cast<uint64_t>(116'444'736'000'000'000));
+    CHECK_EQUAL(getTicks(time1601 + 1), static_cast<uint64_t>(10'000'000));
+    CHECK_EQUAL(getTicks(time1601),     static_cast<uint64_t>(10'000'000)); //exactly 1601: would be 0
+    CHECK_EQUAL(getTicks(time1601 - 1), static_cast<uint64_t>(10'000'000));
+    CHECK_EQUAL(getTicks(std::numeric_limits<time_t>::min()), static_cast<uint64_t>(10'000'000));
+    const uint64_t maxTicks = getTicks(std::numeric_limits<time_t>::max());
+    CHECK(maxTicks <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+    CHECK(maxTicks > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - 10'000'000); //the last full second
+    CHECK_EQUAL(getTicks(910'692'730'085), maxTicks);
+
+    for (const time_t t : {time1601 + 1, static_cast<time_t>(-1), static_cast<time_t>(0), static_cast<time_t>(1709213862), static_cast<time_t>(910'692'730'085)})
+        CHECK_EQUAL(nativeFileTimeToTimeT(timetToNativeFileTime(t)), t);
+    CHECK_EQUAL(nativeFileTimeToTimeT({.dwLowDateTime = 9'999'999, .dwHighDateTime = 0}), time1601); //rounded down
+
+    //on disk: a time before 1601 is written as the first valid second, not ignored
+    const Zstring filePath = appendPath(testDir, "file");
+    writeFile(filePath, "x");
+    CHECK_NO_THROW(setFileTime(filePath, time1601 - 1000, ProcSymlink::follow));
+    if (!wineLacks("file times before 1901 (Wine: limited by the host file system, ext4)"))
+        traverseFolder(testDir, [&](const FileInfo& fi) { CHECK_EQUAL(fi.modTime, time1601 + 1); }, nullptr, nullptr);
 }
 
 
