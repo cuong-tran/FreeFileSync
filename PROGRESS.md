@@ -32,7 +32,7 @@ Running log for the multi-platform port. The plan is in [`docs/PORTING_PLAN.md`]
 
 ## Paused
 
-Not paused. The two-day pause of 2026-11-30 ended on 2026-12-24, when the owner said to continue (plan approved that day: close M4 step 2 with a second review, then steps 3 to 5, then the M4 pull request; the macOS engineer does small leftovers on `claude/mac-leftovers`, then idles; engineers stay separate sessions on the owner's MacBook). Upstream is still 14.13 (the monthly import of 2026-12-02 found nothing).
+Paused on 2026-12-24 at 17:40 (UTC+7) at the owner's request because the account's 5-hour usage limit was nearly reached; it resets at 19:50 (12:50 UTC). The Windows engineer was told to push its work in progress on `claude/m4-windows-step3` (M4 step 3) and write a "Status at pause, 2026-12-24" section into `m4-step2-windows-report.md` or its step 3 note; the test and release engineer to push `linux-sentry-test` ([#20](https://github.com/cuong-tran/FreeFileSync/pull/20), Linux Sentry test fix) and report. A one-shot reminder in the coordinator session (19:58) resumes the work: "go" to the Windows engineer, then review and merge #20 into `dev`. If that session is gone by then, the owner says "continue" and the coordinator does the same by hand. The macOS engineer is idle with no task.
 
 ## Team
 
