@@ -9,11 +9,63 @@
 #include "file_error.h"
 #include "build_info.h"
     #include <zen/process_exec.h>
+#if defined ZEN_WIN
+    #include "win.h"
+    #include <powrprof.h> //SetSuspendState
+#endif
 
 
 using namespace zen;
 
 
+#if defined ZEN_WIN
+zen::impl::PrivilegeGuard::PrivilegeGuard(const wchar_t* privilegeName) //throw SysError
+{
+    HANDLE token = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
+        THROW_LAST_SYS_ERROR("OpenProcessToken");
+    ZEN_ON_SCOPE_FAIL(::CloseHandle(token));
+
+    TOKEN_PRIVILEGES enable = {};
+    enable.PrivilegeCount = 1;
+    enable.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (!::LookupPrivilegeValueW(nullptr, privilegeName, &enable.Privileges[0].Luid))
+        THROW_LAST_SYS_ERROR("LookupPrivilegeValue");
+
+    TOKEN_PRIVILEGES previous = {};
+    DWORD previousSize = sizeof(previous);
+    if (!::AdjustTokenPrivileges(token, FALSE /*DisableAllPrivileges*/, &enable, sizeof(previous), &previous, &previousSize))
+        THROW_LAST_SYS_ERROR("AdjustTokenPrivileges");
+    //"succeeds" also if the user doesn't have the privilege:
+    if (const DWORD ec = ::GetLastError();
+        ec != ERROR_SUCCESS) //ERROR_NOT_ALL_ASSIGNED
+        throw SysError(formatSystemError("AdjustTokenPrivileges", ec));
+
+    token_ = token;
+    if (previous.PrivilegeCount == 1) //0: was enabled already
+    {
+        luidLow_            = previous.Privileges[0].Luid.LowPart;
+        luidHigh_           = previous.Privileges[0].Luid.HighPart;
+        previousAttributes_ = previous.Privileges[0].Attributes;
+        restore_ = true;
+    }
+}
+
+
+zen::impl::PrivilegeGuard::~PrivilegeGuard()
+{
+    if (restore_)
+    {
+        TOKEN_PRIVILEGES previous = {};
+        previous.PrivilegeCount = 1;
+        previous.Privileges[0].Luid.LowPart  = luidLow_;
+        previous.Privileges[0].Luid.HighPart = luidHigh_;
+        previous.Privileges[0].Attributes    = previousAttributes_;
+        ::AdjustTokenPrivileges(token_, FALSE, &previous, 0, nullptr, nullptr);
+    }
+    ::CloseHandle(token_);
+}
+#endif
 
 
 void zen::shutdownSystem() //throw FileError
@@ -21,8 +73,20 @@ void zen::shutdownSystem() //throw FileError
     assert(runningOnMainThread());
     if (runningOnMainThread())
         onSystemShutdownRunTasks();
-#if defined ZEN_WIN //ExitWindowsEx() with the shutdown privilege, M4 step 3
-    throw FileError(_("Unable to shut down the system."), L"Not implemented yet on Windows (M4 step 3 of docs/PORTING_PLAN.md).");
+#if defined ZEN_WIN
+    try
+    {
+        //interactive users have the privilege, but it is disabled in a process until asked for
+        const impl::PrivilegeGuard shutdownPrivilege(L"SeShutdownPrivilege" /*SE_SHUTDOWN_NAME*/); //throw SysError
+
+        //EWX_POWEROFF: shut down and turn off the power; EWX_FORCEIFHUNG: only programs that don't respond are ended by force, others
+        //may still ask to save (EWX_FORCE would lose their data)
+        if (!::ExitWindowsEx(EWX_POWEROFF | EWX_FORCEIFHUNG,
+                             SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED))
+            THROW_LAST_SYS_ERROR("ExitWindowsEx");
+        //returns at once: the shutdown goes on in the background
+    }
+    catch (const SysError& e) { throw FileError(_("Unable to shut down the system."), e.toString()); }
 #else
     try
     {
@@ -45,8 +109,18 @@ void zen::shutdownSystem() //throw FileError
 
 void zen::suspendSystem() //throw FileError
 {
-#if defined ZEN_WIN //standby: SetSuspendState(), M4 step 3
-    throw FileError(_("Unable to shut down the system."), L"Not implemented yet on Windows (M4 step 3 of docs/PORTING_PLAN.md).");
+#if defined ZEN_WIN
+    try
+    {
+        const impl::PrivilegeGuard shutdownPrivilege(L"SeShutdownPrivilege" /*SE_SHUTDOWN_NAME*/); //throw SysError
+
+        if (!::SetSuspendState(FALSE,  //BOOLEAN bHibernate
+                               FALSE,  //BOOLEAN bForce: "no effect"
+                               FALSE)) //BOOLEAN bWakeupEventsDisabled: scheduled tasks may still wake the system
+            THROW_LAST_SYS_ERROR("SetSuspendState");
+        //returns after the system woke up again
+    }
+    catch (const SysError& e) { throw FileError(_("Unable to shut down the system."), e.toString()); }
 #else
     try
     {
