@@ -27,7 +27,8 @@ using namespace zen;
       looked up anymore, and keeps the name that was reported
     - the watched folder itself: removal ends the read with an error. Renaming it (or a parent) is NOT notified: the folder handle follows
       the folder to its new name => check once per second that the path is still the folder being watched
-    - the folder handle allows everything (removal, renaming), but Windows doesn't let the user "safely remove" the drive it is on       */
+    - the folder handle doesn't prevent the watched folder from being removed or renamed (FILE_SHARE_DELETE), but, like any open handle, it
+      does prevent its *parent* folders from being renamed or removed ("access denied"), and probably "safely removing" its drive        */
 
 namespace
 {
