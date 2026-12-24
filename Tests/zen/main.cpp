@@ -10,6 +10,7 @@
 
 #include <cstdlib>
 #include <random>
+#include <thread>
 #include "test.h"
 #ifdef ZEN_WIN
     #include <corecrt_startup.h> //_configure_narrow_argv()
@@ -145,8 +146,22 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
 
     std::error_code ec;
     fs::remove(basePath, ec);
+#ifdef ZEN_WIN
+    //Windows: a deleted item keeps its place in the folder while another process (virus scanner, disk management) still has it open
+    for (int i = 0; ec && i < 50; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        fs::remove(basePath, ec);
+    }
+#endif
     if (ec)
-        reportFailure("main", 0, "cannot remove base folder (not empty?): " + ec.message());
+    {
+        std::string items;
+        std::error_code ecIt;
+        for (auto it = fs::directory_iterator(basePath, ecIt); !ecIt && it != fs::directory_iterator(); it.increment(ecIt))
+            items += ' ' + zen::utfTo<std::string>(toZ(it->path().filename()));
+        reportFailure("main", 0, "cannot remove base folder: " + ec.message() + "; still there:" + items);
+    }
 
     //tests standing in for features not ported to this platform yet (NOT_PORTED_YET_TEST_CASE): fail unless explicitly allowed
     const char* allowNotPorted = std::getenv("ZEN_TEST_ALLOW_NOT_PORTED");

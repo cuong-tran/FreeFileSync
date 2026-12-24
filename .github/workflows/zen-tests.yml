@@ -159,8 +159,7 @@ jobs:
         run: .github/build/mac-runner.sh cleanup
 
   #Windows: zen_test.exe and zen_test_fallback.exe cross-built with llvm-mingw (static, UCRT), run under Ubuntu's Wine; the same
-  #programs run natively on windows-2025 in the next job. Features of M4 step 3 (directory watcher, recycle bin) are counted
-  #NOT_PORTED_YET_TEST_CASEs on Windows, allowed here with ZEN_TEST_ALLOW_NOT_PORTED=1 until that step
+  #programs run natively on windows-2025 in the next job
   zen-tests-wine:
     name: zen tests (Windows x64, Wine)
     runs-on: ubuntu-24.04
@@ -172,7 +171,6 @@ jobs:
       FFS_TARGET: win-x86_64
       ZEN_TEST_BIN: ${{ github.workspace }}/zen-test-bin
       ZEN_TEST_ALL_ERRORS: 1
-      ZEN_TEST_ALLOW_NOT_PORTED: 1
       WINEPREFIX: ${{ github.workspace }}/.wine
       WINEARCH: win64
       WINEDEBUG: -all
@@ -213,7 +211,7 @@ jobs:
     env:
       ZEN_TEST_PREBUILT: 1
       ZEN_TEST_BIN: ${{ github.workspace }}/zen-test-bin
-      ZEN_TEST_ALLOW_NOT_PORTED: 1
+      ZEN_TEST_VHD: 1 #test windowsVolume: attach a virtual hard disk
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v8
@@ -222,3 +220,13 @@ jobs:
           path: zen-test-bin
       - name: Run zen tests
         run: bash Tests/zen/run.sh
+      #like on macOS: the watcher tests must be reliable, not just pass once
+      - name: Directory watcher tests 20 times
+        run: |
+          mkdir -p "$RUNNER_TEMP/zen-test-root"
+          for i in $(seq 1 20); do
+            zen-test-bin/zen_test.exe --root "$RUNNER_TEMP/zen-test-root" dirWatcher windowsDirWatcher > "$RUNNER_TEMP/dw.log" 2>&1 ||
+              { cat "$RUNNER_TEMP/dw.log"; echo "::error::directory watcher tests failed in run $i of 20"; exit 1; }
+          done
+          tail -n 1 "$RUNNER_TEMP/dw.log"
+          echo "directory watcher tests: 20 of 20 runs passed"
