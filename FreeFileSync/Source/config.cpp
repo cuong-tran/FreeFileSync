@@ -42,6 +42,12 @@ const ExternalApp fff::extCommandFileManager
 
 const ExternalApp fff::extCommandOpenDefault
 {L"Open with default application", "open %local_path%"};
+#elif defined ZEN_WIN //consoleExecute() runs cmd.exe, "start" returns at once and without Explorer's exit code (1 on success)
+const ExternalApp fff::extCommandFileManager
+{L"Show in file manager", "start \"\" explorer /select,%local_path%"};
+
+const ExternalApp fff::extCommandOpenDefault
+{L"Open with default application", "start \"\" %local_path%"};
 #else
     #error "not implemented for this platform"
 #endif

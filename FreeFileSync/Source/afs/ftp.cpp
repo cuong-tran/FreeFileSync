@@ -123,8 +123,8 @@ Zstring ansiToUtfEncoding(const std::string_view str) //throw SysError
 
     return {utfStr, bytesWritten};
 
-#elif defined ZEN_MAC //no glib: every Latin-1 byte is the code point of the same value
-    std::wstring codePoints; //UTF-32 (wchar_t is 32 bit on macOS)
+#elif defined ZEN_MAC || defined ZEN_WIN //no glib: every Latin-1 byte is the code point of the same value
+    std::wstring codePoints; //UTF-32 on macOS, UTF-16 on Windows: the same for these
     for (const char c : str)
         codePoints += static_cast<wchar_t>(static_cast<unsigned char>(c));
     return utfTo<Zstring>(codePoints);
@@ -160,12 +160,12 @@ std::string utfToAnsiEncoding(const Zstring& str) //throw SysError
 
     return {ansiStr, bytesWritten};
 
-#elif defined ZEN_MAC //no glib: fails like g_convert() for 1. broken UTF-8 2. not-ANSI-encodable Unicode
+#elif defined ZEN_MAC || defined ZEN_WIN //no glib: fails like g_convert() for 1. broken UTF-8 2. not-ANSI-encodable Unicode
     if (!isValidUtf(strNorm))
         throw SysError(formatSystemError("utfToAnsiEncoding(" + utfTo<std::string>(strNorm) + ", UTF-8 -> LATIN1)", L"", L"Invalid UTF-8 input."));
 
     std::string ansiStr;
-    for (const wchar_t codePoint : utfTo<std::wstring>(strNorm)) //UTF-32 (wchar_t is 32 bit on macOS)
+    for (const wchar_t codePoint : utfTo<std::wstring>(strNorm)) //UTF-32 on macOS, UTF-16 on Windows: surrogates are > 0xff, too
     {
         if (static_cast<uint32_t>(codePoint) > 0xff)
             throw SysError(formatSystemError("utfToAnsiEncoding(" + utfTo<std::string>(strNorm) + ", UTF-8 -> LATIN1)", L"",
@@ -1812,8 +1812,7 @@ private:
         }
 
         for (const FtpItem& item : items)
-        {
-            const AfsPath itemPath(appendPath(dirPath.value, item.itemName));
+        {            const AfsPath itemPath(appendPath(dirPath.value, item.itemName));
 
             switch (item.type)
             {

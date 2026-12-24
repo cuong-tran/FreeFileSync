@@ -231,8 +231,17 @@ struct GlobalConfig
         "*/.DocumentRevisions-V100/" "\n"
         "*/.TemporaryItems/" "\n"
 #endif
+#if defined ZEN_WIN //FreeFileSync's own default for Windows
+        "\\System Volume Information\\" "\n"
+        "\\$Recycle.Bin\\" "\n"
+        "\\RECYCLER\\" "\n"
+        "\\RECYCLED\\" "\n"
+        "*\\desktop.ini" "\n"
+        "*\\thumbs.db";
+#else
         "*/.Trash-*/" "\n"
         "*/.recycle/";
+#endif
         return def;
     }();
 

@@ -25,11 +25,16 @@
     #include <sys/mount.h> //statfs
     #include <unistd.h> //pread
     #include <cstring> //memcmp: isAppleDoubleFile()
+#elif defined ZEN_WIN
+    #include <zen/win.h>
+    #include <zen/file_traverser.h>
 #endif
 
+#if !defined ZEN_WIN
     #include <sys/stat.h>
     #include <dirent.h>
     #include <fcntl.h> //fallocate, fcntl
+#endif
 
 #if defined ZEN_MAC && !defined st_mtim
     #define st_mtim st_mtimespec //macOS names the nanosecond time stamps of struct stat st_*timespec (as in zen/file_access.cpp)
@@ -56,6 +61,7 @@ AFS::FingerPrint getFileFingerprint(FileIndex fileIndex)
 {
     static_assert(sizeof(fileIndex) == sizeof(AFS::FingerPrint));
     return fileIndex; //== 0 if not supported
+    //Windows: BY_HANDLE_FILE_INFORMATION's file index == FILE_ID_BOTH_DIR_INFO::FileId (NTFS: file reference number, kept on rename)
     /*  File details
         ------------
             st_mtim      (Linux)
@@ -94,6 +100,15 @@ struct NativeFileInfo
 };
 NativeFileInfo getNativeFileInfo(FileBase& file) //throw FileError
 {
+#if defined ZEN_WIN
+    const BY_HANDLE_FILE_INFORMATION& fileInfo = file.getStatBuffered(); //throw FileError
+    return
+    {
+        fileInfo.ftLastWriteTime,
+        (static_cast<uint64_t>(fileInfo.nFileSizeHigh) << 32) | fileInfo.nFileSizeLow,
+        getFileFingerprint((static_cast<uint64_t>(fileInfo.nFileIndexHigh) << 32) | fileInfo.nFileIndexLow)
+    };
+#else
     const struct stat& fileInfo = file.getStatBuffered(); //throw FileError
     return
     {
@@ -101,9 +116,11 @@ NativeFileInfo getNativeFileInfo(FileBase& file) //throw FileError
         makeUnsigned(fileInfo.st_size),
         getFileFingerprint(fileInfo.st_ino)
     };
+#endif
 }
 
 
+#if !defined ZEN_WIN
 struct FsItem
 {
     Zstring itemName;
@@ -250,6 +267,7 @@ std::vector<FsItem> getDirContentFlat(const Zstring& dirPath) //throw FileError
                 => Update 2020-04-24: converting to NFC doesn't help: both NFD/NFC forms fail(ENOENT) lstat in FFS, AS WELL AS IN FINDER (silently skipped!) => macOS bug!         */
     }
 }
+#endif
 
 
 struct FsItemDetails
@@ -259,8 +277,139 @@ struct FsItemDetails
     uint64_t fileSize; //unit: bytes!
     AFS::FingerPrint filePrint;
 };
+#if defined ZEN_WIN
+FsItemDetails getItemDetailsImpl(const Zstring& itemPath, bool followSymlink) //throw SysError
+{
+    const HANDLE hItem = ::CreateFileW(toWinApiPath(itemPath).c_str(), //LPCWSTR lpFileName
+                                       FILE_READ_ATTRIBUTES,           //DWORD dwDesiredAccess
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, //DWORD dwShareMode
+                                       nullptr,                        //LPSECURITY_ATTRIBUTES lpSecurityAttributes
+                                       OPEN_EXISTING,                  //DWORD dwCreationDisposition
+                                       FILE_FLAG_BACKUP_SEMANTICS /*needed for folders*/ | (followSymlink ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), //DWORD dwFlagsAndAttributes
+                                       nullptr);                       //HANDLE hTemplateFile
+    if (hItem == INVALID_HANDLE_VALUE)
+        THROW_LAST_SYS_ERROR("CreateFile");
+    ZEN_ON_SCOPE_EXIT(::CloseHandle(hItem));
+
+    BY_HANDLE_FILE_INFORMATION itemInfo = {};
+    if (!::GetFileInformationByHandle(hItem, &itemInfo))
+        THROW_LAST_SYS_ERROR("GetFileInformationByHandle");
+
+    const ItemType type = [&]
+    {
+        if (!followSymlink && (itemInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        {
+            FILE_ATTRIBUTE_TAG_INFO tagInfo = {};
+            if (!::GetFileInformationByHandleEx(hItem, FileAttributeTagInfo, &tagInfo, sizeof(tagInfo)))
+                THROW_LAST_SYS_ERROR("GetFileInformationByHandleEx(FileAttributeTagInfo)");
+            //others (cloud files, deduplication...) are the files and folders they look like: see zen/file_traverser_win.cpp
+            if (tagInfo.ReparseTag == IO_REPARSE_TAG_SYMLINK || tagInfo.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
+                return ItemType::symlink;
+        }
+        return itemInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? ItemType::folder : ItemType::file;
+    }();
+
+    return {type,
+            nativeFileTimeToTimeT(itemInfo.ftLastWriteTime),
+            (static_cast<uint64_t>(itemInfo.nFileSizeHigh) << 32) | itemInfo.nFileSizeLow,
+            type == ItemType::folder ? 0 : getFileFingerprint((static_cast<uint64_t>(itemInfo.nFileIndexHigh) << 32) | itemInfo.nFileIndexLow)};
+}
+
+
+struct FsItem
+{
+    Zstring itemName;
+    std::optional<FsItemDetails> details; //no value: call getItemDetails()
+};
+
+/*  one call per buffer instead of one per item: names, sizes, times and file IDs come together
+    - FileIdBothDirectoryInfo: not supported by all network drives => FindFirstFileEx() (zen/file_traverser.h) has the same data, but no file IDs
+    - NTFS updates size and time in the folder only when a file is closed, and of a file with several hard links only for the name
+      that was used for the change: accepted, as by Explorer (and by FreeFileSync on Windows)                                           */
+std::vector<FsItem> getDirContentFlat(const Zstring& dirPath) //throw FileError
+{
+    const HANDLE hDir = ::CreateFileW(toWinApiPath(dirPath).c_str(), //LPCWSTR lpFileName
+                                      FILE_LIST_DIRECTORY,           //DWORD dwDesiredAccess
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, //DWORD dwShareMode
+                                      nullptr,                       //LPSECURITY_ATTRIBUTES lpSecurityAttributes
+                                      OPEN_EXISTING,                 //DWORD dwCreationDisposition
+                                      FILE_FLAG_BACKUP_SEMANTICS,    //DWORD dwFlagsAndAttributes; follows symlinks
+                                      nullptr);                      //HANDLE hTemplateFile
+    if (hDir == INVALID_HANDLE_VALUE)
+        THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot open directory %x."), L"%x", fmtPath(dirPath)), "CreateFile");
+    ZEN_ON_SCOPE_EXIT(::CloseHandle(hDir));
+
+    std::vector<FsItem> output;
+    std::vector<uint64_t> buf(64 * 1024 / sizeof(uint64_t)); //64 KB: limit of some network drives; FILE_ID_BOTH_DIR_INFO must be 8-byte-aligned
+
+    for (bool firstCall = true;; firstCall = false)
+    {
+        if (!::GetFileInformationByHandleEx(hDir, firstCall ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo,
+                                            buf.data(), static_cast<DWORD>(buf.size() * sizeof(uint64_t))))
+        {
+            const DWORD ec = ::GetLastError();
+            if (ec == ERROR_NO_MORE_FILES)
+                return output;
+            if (firstCall)
+            {
+                if (ec == ERROR_FILE_NOT_FOUND) //empty volume root
+                    return output;
+
+                if (ec == ERROR_INVALID_PARAMETER || ec == ERROR_NOT_SUPPORTED || ec == ERROR_INVALID_FUNCTION || ec == ERROR_CALL_NOT_IMPLEMENTED || ec == ERROR_INVALID_LEVEL)
+                {
+                    traverseFolder(dirPath, //throw FileError
+                    [&](const FileInfo&    fi) { output.push_back({fi.itemName, FsItemDetails{ItemType::file,    fi.modTime, fi.fileSize, 0 /*filePrint*/}}); },
+                    [&](const FolderInfo&  fi) { output.push_back({fi.itemName, FsItemDetails{ItemType::folder,  0, 0, 0}}); },
+                    [&](const SymlinkInfo& si) { output.push_back({si.itemName, FsItemDetails{ItemType::symlink, si.modTime, 0, 0}}); });
+                    return output;
+                }
+            }
+            throw FileError(replaceCpy(_("Cannot read directory %x."), L"%x", fmtPath(dirPath)), formatSystemError("GetFileInformationByHandleEx(FileIdBothDirectoryInfo)", ec));
+        }
+
+        const std::byte* const bufStart = reinterpret_cast<const std::byte*>(buf.data());
+        for (size_t pos = 0;;)
+        {
+            const auto& itemInfo = *static_cast<const FILE_ID_BOTH_DIR_INFO*>(static_cast<const void*>(bufStart + pos));
+            const std::wstring_view itemNameRaw(itemInfo.FileName, itemInfo.FileNameLength / sizeof(wchar_t)); //not null-terminated
+
+            if (itemNameRaw != L"." && itemNameRaw != L"..")
+            {
+                FsItem item{utfTo<Zstring>(itemNameRaw), std::nullopt};
+                if (item.itemName.empty()) //show error instead of endless recursion!!!
+                    throw FileError(replaceCpy(_("Cannot read directory %x."), L"%x", fmtPath(dirPath)), formatSystemError("GetFileInformationByHandleEx", L"", L"Folder contains an item without name."));
+
+                if (!(itemInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) //else: may be a symlink or junction
+                {
+                    const bool isFolder = itemInfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+                    const FILETIME modTime = {.dwLowDateTime = itemInfo.LastWriteTime.LowPart, .dwHighDateTime = static_cast<DWORD>(itemInfo.LastWriteTime.HighPart)};
+                    const uint64_t fileId = makeUnsigned(itemInfo.FileId.QuadPart);
+                    item.details = FsItemDetails{isFolder ? ItemType::folder : ItemType::file,
+                                                 nativeFileTimeToTimeT(modTime),
+                                                 makeUnsigned(itemInfo.EndOfFile.QuadPart),
+                                                 isFolder || fileId == static_cast<uint64_t>(-1) /*ReFS: doesn't fit into 64 bit*/ ? 0 : getFileFingerprint(fileId)};
+                }
+                output.push_back(std::move(item));
+            }
+
+            if (itemInfo.NextEntryOffset == 0)
+                break;
+            pos += itemInfo.NextEntryOffset;
+        }
+    }
+}
+#endif
+
+
 FsItemDetails getItemDetails(const Zstring& itemPath) //throw FileError
 {
+#if defined ZEN_WIN
+    try
+    {
+        return getItemDetailsImpl(itemPath, false /*followSymlink*/); //throw SysError
+    }
+    catch (const SysError& e) { throw FileError(replaceCpy(_("Cannot read file attributes of %x."), L"%x", fmtPath(itemPath)), e.toString()); }
+#else
     struct stat itemInfo = {};
     if (::lstat(itemPath.c_str(), &itemInfo) != 0) //lstat() does not resolve symlinks
         THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot read file attributes of %x."), L"%x", fmtPath(itemPath)), "lstat");
@@ -271,6 +420,7 @@ FsItemDetails getItemDetails(const Zstring& itemPath) //throw FileError
             itemInfo.st_mtime,
             makeUnsigned(itemInfo.st_size),
             getFileFingerprint(itemInfo.st_ino)};
+#endif
 }
 
 
@@ -278,6 +428,9 @@ FsItemDetails getSymlinkTargetDetails(const Zstring& linkPath) //throw FileError
 {
     try
     {
+#if defined ZEN_WIN
+        return getItemDetailsImpl(linkPath, true /*followSymlink*/); //throw SysError
+#else
         struct stat itemInfo = {};
         if (::stat(linkPath.c_str(), &itemInfo) != 0)
             THROW_LAST_SYS_ERROR("stat");
@@ -289,6 +442,7 @@ FsItemDetails getSymlinkTargetDetails(const Zstring& linkPath) //throw FileError
                 itemInfo.st_mtime,
                 makeUnsigned(itemInfo.st_size),
                 filePrint};
+#endif
     }
     catch (const SysError& e)
     {
@@ -323,11 +477,20 @@ private:
 
     void traverseWithException(const Zstring& dirPath, AFS::TraverserCallback& cb) //throw FileError, X
     {
+#if defined ZEN_WIN
+        for (const auto& [itemName, bufferedDetails] : getDirContentFlat(dirPath)) //throw FileError
+#else
         for (const auto& [itemName] : getDirContentFlat(dirPath)) //throw FileError
+#endif
         {
             const Zstring itemPath = appendPath(dirPath, itemName);
 
             FsItemDetails itemDetails = {};
+#if defined ZEN_WIN
+            if (bufferedDetails)
+                itemDetails = *bufferedDetails;
+            else
+#endif
             if (!tryReportingItemError([&] //throw X
         {
             itemDetails = getItemDetails(itemPath); //throw FileError
@@ -494,6 +657,19 @@ public:
     Zstring getNativePath(const AfsPath& itemPath) const { return isNullFileSystem() ? Zstring{} : appendPath(rootPath_, itemPath.value); }
 
 private:
+    //for items to be created
+    static Zstring getNativeTargetPath(const AbstractPath& targetPath) //throw FileError
+    {
+        const Zstring targetPathNative = static_cast<const NativeFileSystem&>(targetPath.afsDevice.ref()).getNativePath(targetPath.afsPath);
+#if defined ZEN_WIN
+        //"file:x" (a valid name on a server or in a ZIP archive) would silently create the alternate data stream "x" of "file"; other invalid characters just fail
+        if (contains(targetPath.afsPath.value, Zstr(':'))) //relative to the root folder: no drive letter
+            throw FileError(replaceCpy(_("Cannot write file %x."), L"%x", fmtPath(targetPathNative)), L"The character \":\" is not allowed in item names on Windows.");
+#endif
+        return targetPathNative;
+    }
+    Zstring getNativeTargetPath(const AfsPath& targetPath) const { return getNativeTargetPath(AbstractPath(makeSharedRef<NativeFileSystem>(rootPath_), targetPath)); } //throw FileError
+
     Zstring getInitPathPhrase(const AfsPath& itemPath) const override { return makePathPhrase(getNativePath(itemPath)); }
 
     std::vector<Zstring> getPathPhraseAliases(const AfsPath& itemPath) const override
@@ -548,7 +724,7 @@ private:
     void createFolderPlain(const AfsPath& folderPath) const override //throw FileError
     {
         initComForThread(); //throw FileError
-        createDirectory(getNativePath(folderPath)); //throw FileError, ErrorTargetExisting
+        createDirectory(getNativeTargetPath(folderPath)); //throw FileError, ErrorTargetExisting
     }
 
     void removeFilePlain(const AfsPath& filePath) const override //throw FileError
@@ -604,6 +780,10 @@ private:
 
         if (linkContentL.targetPath != linkContentR.targetPath)
             return false;
+#if defined ZEN_WIN
+        if (linkContentL.isJunction != linkContentR.isJunction)
+            return false;
+#endif
 
         return true;
     }
@@ -623,7 +803,7 @@ private:
                                                       std::optional<time_t> modTime) const override
     {
         initComForThread(); //throw FileError
-        return std::make_unique<OutputStreamNative>(getNativePath(filePath), streamSize, modTime); //throw FileError, ErrorTargetExisting
+        return std::make_unique<OutputStreamNative>(getNativeTargetPath(filePath), streamSize, modTime); //throw FileError, ErrorTargetExisting
     }
 
     //----------------------------------------------------------------------------------------------------------------
@@ -645,7 +825,7 @@ private:
     FileCopyResult copyFileForSameAfsType(const AfsPath& sourcePath, const StreamAttributes& sourceAttr, //throw FileError, ErrorFileLocked, X
                                           const AbstractPath& targetPath, bool copyFilePermissions, const IoCallback& notifyUnbufferedIO /*throw X*/) const override
     {
-        const Zstring nativePathTarget = static_cast<const NativeFileSystem&>(targetPath.afsDevice.ref()).getNativePath(targetPath.afsPath);
+        const Zstring nativePathTarget = getNativeTargetPath(targetPath); //throw FileError
 
         initComForThread(); //throw FileError
 
@@ -675,7 +855,7 @@ private:
         initComForThread(); //throw FileError
 
         const Zstring& sourcePathNative = getNativePath(sourcePath);
-        const Zstring& targetPathNative = static_cast<const NativeFileSystem&>(targetPath.afsDevice.ref()).getNativePath(targetPath.afsPath);
+        const Zstring& targetPathNative = getNativeTargetPath(targetPath); //throw FileError
 
         zen::createDirectory(targetPathNative); //throw FileError, ErrorTargetExisting
 
@@ -692,7 +872,7 @@ private:
     //already existing: fail
     void copySymlinkForSameAfsType(const AfsPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions) const override //throw FileError
     {
-        const Zstring targetPathNative = static_cast<const NativeFileSystem&>(targetPath.afsDevice.ref()).getNativePath(targetPath.afsPath);
+        const Zstring targetPathNative = getNativeTargetPath(targetPath); //throw FileError
 
         initComForThread(); //throw FileError
         zen::copySymlink(getNativePath(sourcePath), targetPathNative); //throw FileError
@@ -714,7 +894,7 @@ private:
             throw ErrorMoveUnsupported(generateMoveErrorMsg(pathFrom, pathTo), _("Operation not supported between different devices."));
 
         initComForThread(); //throw FileError
-        const Zstring nativePathTarget = static_cast<const NativeFileSystem&>(pathTo.afsDevice.ref()).getNativePath(pathTo.afsPath);
+        const Zstring nativePathTarget = getNativeTargetPath(pathTo); //throw FileError
 
         zen::moveAndRenameItem(getNativePath(pathFrom), nativePathTarget, false /*replaceExisting*/); //throw FileError, ErrorTargetExisting, ErrorMoveUnsupported
         //may fail with ERROR_ALREADY_EXISTS despite previously existing file already deleted
