@@ -17,6 +17,7 @@
 #include <zen/sys_info.h>
 #include <zen/win.h>
 #include <objbase.h> //CoInitializeEx, CoGetApartmentType
+#include <shlobj.h>  //SHGetKnownFolderPath
 #include "test.h"
 #include "watcher_helper.h"
 
@@ -747,8 +748,144 @@ SANDBOX_TEST_CASE(windowsRecycler)
 }
 
 
-//A volume of its own (virtual hard disk; needs admin rights and changes the list of drives for a moment): only where the environment
-//asks for it, i.e. on GitHub's Windows runner
+namespace
+{
+//"MaxCapacity" and "NukeOnDelete" of the recycle bin (HKEY_CURRENT_USER)
+std::optional<DWORD> getRecyclerSetting(const std::wstring& key, const wchar_t* name)
+{
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    if (::RegGetValueW(HKEY_CURRENT_USER, key.c_str(), name, RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS)
+        return std::nullopt;
+    return value;
+}
+
+void setRecyclerSetting(const std::wstring& key, const wchar_t* name, DWORD value)
+{
+    CHECK_EQUAL(::RegSetKeyValueW(HKEY_CURRENT_USER, key.c_str(), name, REG_DWORD, &value, sizeof(value)), static_cast<LSTATUS>(ERROR_SUCCESS));
+}
+
+const wchar_t bitBucketKey[] = LR"(Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\)";
+const wchar_t policyKey   [] = LR"(Software\Microsoft\Windows\CurrentVersion\Policies\Explorer)";
+
+
+//file with the given size that needs no space on disk; the recycle bin counts the full size
+void writeSparseFile(const Zstring& filePath, uint64_t fileSize) //throw SysError
+{
+    writeFile(filePath, "");
+    CHECK_EQUAL(runCmd("fsutil sparse setflag " + escapeCommandArg(filePath)).first, 0);
+    CHECK_EQUAL(runCmd("fsutil file seteof " + escapeCommandArg(filePath) + ' ' + numberTo<Zstring>(fileSize)).first, 0);
+}
+
+
+//virtual hard disk with one volume
+class TestVolume
+{
+public:
+    TestVolume(const Zstring& folderPath, int megaBytes, const std::string& fileSystem) : //throw SysError
+        folderPath_(folderPath), selectDisk_("select vdisk file=\"" + utfTo<std::string>(appendPath(folderPath, "volume " + numberTo<Zstring>(megaBytes) + ".vhdx")) + "\"\n")
+    {
+        const std::optional<char> letter = getFreeDriveLetter();
+        if (!letter)
+            throw SysError(L"no free drive letter");
+        drive_ = Zstring(1, *letter) + ":\\";
+
+        const std::string imagePath = utfTo<std::string>(appendPath(folderPath, "volume " + numberTo<Zstring>(megaBytes) + ".vhdx"));
+        runDiskpart("create vdisk file=\"" + imagePath + "\" maximum=" + std::to_string(megaBytes) + " type=expandable\n" + selectDisk_ + "attach vdisk\n"
+                    "create partition primary\nformat fs=" + fileSystem + " quick label=ZENTEST\nassign letter=" + *letter + '\n'); //throw SysError
+        attached_ = true;
+
+        std::wstring volumeName(100, L'\0');
+        CHECK(::GetVolumeNameForVolumeMountPointW(utfTo<std::wstring>(drive_).c_str(), volumeName.data(), static_cast<DWORD>(volumeName.size())));
+        const std::wstring volumeGuid = afterFirst<std::wstring>(beforeFirst<std::wstring>(volumeName, L'}', IfNotFoundReturn::none), L'{', IfNotFoundReturn::none);
+        CHECK(!volumeGuid.empty());
+        settingsKey_ = bitBucketKey + (LR"(Volume\{)" + volumeGuid + L'}');
+        std::cout << "   volume of " << megaBytes << " MB attached as " << utfTo<std::string>(drive_) << std::endl;
+    }
+
+    ~TestVolume()
+    {
+        ::RegDeleteKeyW(HKEY_CURRENT_USER, settingsKey_.c_str());
+        try { detach(); /*throw SysError*/ }
+        catch (const SysError& e) { reportFailure(__FILE__, __LINE__, utfTo<std::string>(e.toString())); }
+    }
+
+    void detach() //throw SysError
+    {
+        if (attached_)
+            runDiskpart(selectDisk_ + "detach vdisk\n"); //throw SysError
+        attached_ = false;
+    }
+
+    const Zstring& getDrive() const { return drive_; }
+    const std::wstring& getSettingsKey() const { return settingsKey_; } //of the recycle bin
+
+private:
+    void runDiskpart(const std::string& commands) const //throw SysError
+    {
+        const Zstring scriptPath = appendPath(folderPath_, "diskpart.txt");
+        writeFile(scriptPath, commands);
+        const auto [exitCode, output] = consoleExecute("diskpart /s " + escapeCommandArg(scriptPath), 120'000); //throw SysError, SysErrorTimeOut
+        if (exitCode != 0)
+            throw SysError(L"diskpart: exit code " + numberTo<std::wstring>(exitCode) + L'\n' + utfTo<std::wstring>(output));
+    }
+
+    const Zstring folderPath_;
+    const std::string selectDisk_;
+    Zstring drive_;
+    std::wstring settingsKey_;
+    bool attached_ = false;
+};
+
+
+//the item must still be there, and the error must not be RecycleBinUnavailable, for which FreeFileSync deletes permanently
+void checkNotRecycled(const Zstring& itemPath, const impl::RecycleTestOptions& testOptions)
+{
+    try
+    {
+        (void)impl::moveToRecycleBinTest(itemPath, testOptions); //throw FileError, RecycleBinUnavailable, ErrorDeletedPermanently
+        reportFailure(__FILE__, __LINE__, "not refused: " + toPrintable(itemPath));
+    }
+    catch (const RecycleBinUnavailable&   e) { reportFailure(__FILE__, __LINE__, utfTo<std::string>(e.toString())); }
+    catch (const ErrorDeletedPermanently& e) { reportFailure(__FILE__, __LINE__, utfTo<std::string>(e.toString())); }
+    catch (const FileError& e) { std::cout << "   " << utfTo<std::string>(replaceCpy(e.toString(), L"\n\n", L" ")) << std::endl; }
+    CHECK(pathExists(itemPath));
+}
+}
+
+
+//not a test of its own: moves one item to the recycle bin, for recycleInNewProcess()
+TEST_CASE(windowsRecyclerChild)
+{
+    std::wstring itemPath(32768, L'\0');
+    itemPath.resize(::GetEnvironmentVariableW(L"ZEN_TEST_RECYCLE_ITEM", itemPath.data(), static_cast<DWORD>(itemPath.size())));
+    if (itemPath.empty())
+        return;
+    try
+    {
+        moveToRecycleBin(utfTo<Zstring>(itemPath)); //throw FileError, RecycleBinUnavailable
+        std::cout << "RESULT recycled" << std::endl;
+    }
+    catch (const RecycleBinUnavailable&) { std::cout << "RESULT unavailable" << std::endl; }
+    catch (const FileError& e) { std::cout << "RESULT " << utfTo<std::string>(replaceCpy(e.toString(), L'\n', L' ')) << std::endl; }
+}
+
+
+namespace
+{
+//the shell reads policies only once per process
+std::string recycleInNewProcess(const Zstring& itemPath, const Zstring& tempFolderPath) //throw FileError, SysError
+{
+    ::SetEnvironmentVariableW(L"ZEN_TEST_RECYCLE_ITEM", utfTo<std::wstring>(itemPath).c_str());
+    ZEN_ON_SCOPE_EXIT(::SetEnvironmentVariableW(L"ZEN_TEST_RECYCLE_ITEM", nullptr));
+    const auto [exitCode, output] = runCmd(escapeCommandArg(getProcessPath()) + " --root " + escapeCommandArg(tempFolderPath) + " windowsRecyclerChild"); //throw FileError, SysError
+    return utfTo<std::string>(trimCpy(beforeFirst(afterFirst(output, "RESULT ", IfNotFoundReturn::none), '\n', IfNotFoundReturn::all)));
+}
+}
+
+
+//Recycle bin and directory watcher on volumes of their own (virtual hard disks), and a redirected user folder. Needs admin rights, and
+//changes the user's settings for a moment: only where the environment asks for it, i.e. on GitHub's Windows runner
 SANDBOX_TEST_CASE(windowsVolume)
 {
     if (const char* allowed = std::getenv("ZEN_TEST_VHD"); !allowed || std::string(allowed) != "1")
@@ -756,117 +893,177 @@ SANDBOX_TEST_CASE(windowsVolume)
         std::cout << "   SKIPPED: attaches a virtual hard disk (ZEN_TEST_VHD=1 is not set)" << std::endl;
         return;
     }
-
-    const std::optional<char> freeLetter = getFreeDriveLetter();
-    if (!freeLetter)
-        return;
-    const char letter = *freeLetter;
-    const Zstring drive = Zstring(1, letter) + ":\\";
-    const Zstring imagePath = appendPath(testDir, "volume.vhdx");
-
-    auto runDiskpart = [&](const std::string& commands) //throw SysError
+    const uint64_t megaByte = 1024 * 1024;
     {
-        const Zstring scriptPath = appendPath(testDir, "diskpart.txt");
-        writeFile(scriptPath, commands);
-        const auto [exitCode, output] = consoleExecute("diskpart /s " + escapeCommandArg(scriptPath), 120'000); //throw SysError, SysErrorTimeOut
-        if (exitCode != 0)
-            throw SysError(L"diskpart: exit code " + numberTo<std::wstring>(exitCode) + L'\n' + utfTo<std::wstring>(output));
-    };
-    const std::string select = "select vdisk file=\"" + utfTo<std::string>(imagePath) + "\"\n";
-    runDiskpart("create vdisk file=\"" + utfTo<std::string>(imagePath) + "\" maximum=100 type=expandable\n" + select + "attach vdisk\n"
-                "create partition primary\nformat fs=ntfs quick label=ZENTEST\nassign letter=" + letter + '\n'); //throw SysError
-    bool attached = true;
-    ZEN_ON_SCOPE_EXIT(if (attached) try { runDiskpart(select + "detach vdisk\n"); } catch (const SysError& e) { std::cerr << utfTo<std::string>(e.toString()) << std::endl; });
+        TestVolume volume(testDir, 100, "ntfs"); //throw SysError
+        const Zstring drive = volume.getDrive();
+        const std::wstring& settingsKey = volume.getSettingsKey();
+        const Zstring filePath   = drive + "file";
+        const Zstring folderPath = drive + "folder";
 
-    std::wstring volumeName(100, L'\0');
-    CHECK(::GetVolumeNameForVolumeMountPointW(utfTo<std::wstring>(drive).c_str(), volumeName.data(), static_cast<DWORD>(volumeName.size())));
-    const std::wstring volumeGuid = afterFirst<std::wstring>(beforeFirst<std::wstring>(volumeName, L'}', IfNotFoundReturn::none), L'{', IfNotFoundReturn::none);
-    CHECK(!volumeGuid.empty());
-    const std::wstring regKey = LR"(Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{)" + volumeGuid + L'}'; //of this volume only
-    ZEN_ON_SCOPE_EXIT(::RegDeleteKeyW(HKEY_CURRENT_USER, regKey.c_str()));
-    auto getCapacity = [&]() -> std::optional<uint64_t> //[bytes]
-    {
-        DWORD megaBytes = 0;
-        DWORD size = sizeof(megaBytes);
-        if (::RegGetValueW(HKEY_CURRENT_USER, regKey.c_str(), L"MaxCapacity", RRF_RT_REG_DWORD, nullptr, &megaBytes, &size) != ERROR_SUCCESS)
-            return std::nullopt;
-        return static_cast<uint64_t>(megaBytes) * 1024 * 1024;
-    };
-
-    //an item larger than the recycle bin: the shell would delete it permanently. An error instead, with the item still there, and not
-    //RecycleBinUnavailable, for which FreeFileSync deletes permanently. With the check of the size before, and, to be sure, without it
-    auto checkRefused = [&](uint64_t fileSize, bool inFolder, bool checkSize)
-    {
-        const Zstring itemPath = drive + "too large";
-        const Zstring filePath = inFolder ? appendPath(itemPath, "file") : itemPath;
-        if (inFolder)
-            createDirectory(itemPath);
-        writeFile(filePath, std::string(static_cast<size_t>(fileSize), 'x'));
-        try
+        auto writeItem = [&](bool inFolder, uint64_t fileSize)
         {
-            (void)(checkSize ? impl::moveToRecycleBinGetTrashPath(itemPath) : impl::moveToRecycleBinTest(itemPath, {.checkSize = false})); //throw FileError, RecycleBinUnavailable
-            reportFailure(__FILE__, __LINE__, "not refused: " + std::to_string(fileSize) + " bytes");
-        }
-        catch (const RecycleBinUnavailable& e) { reportFailure(__FILE__, __LINE__, utfTo<std::string>(e.toString())); }
-        catch (const FileError& e)
-        {
-            std::cout << "   " << (inFolder ? "folder" : "file") << (checkSize ? "" : ", without the size check") << ": " << utfTo<std::string>(replaceCpy(e.toString(), L"\n\n", L" ")) << std::endl;
-        }
-        std::error_code ec;
-        CHECK_EQUAL(static_cast<uint64_t>(fs::file_size(toPath(filePath), ec)), fileSize);
-        fs::remove_all(toPath(itemPath), ec);
-    };
-    CHECK(!getCapacity()); //nothing was recycled on this volume yet: its settings don't exist => estimated
-    checkRefused(20 * 1024 * 1024, false /*inFolder*/, true  /*checkSize*/);
-    checkRefused(20 * 1024 * 1024, false /*inFolder*/, false /*checkSize*/);
-    checkRefused(20 * 1024 * 1024, true  /*inFolder*/, true  /*checkSize*/);
-    checkRefused(20 * 1024 * 1024, true  /*inFolder*/, false /*checkSize*/);
-
-    //recycle bin of the volume
-    const Zstring smallPath = drive + "small.txt";
-    writeFile(smallPath, "small");
-    Zstring trashPath;
-    CHECK_NO_THROW(trashPath = impl::moveToRecycleBinGetTrashPath(smallPath));
-    CHECK(startsWith(trashPath, drive)); //not moved to another volume
-    CHECK(!pathExists(smallPath) && pathExists(trashPath));
-
-    //the exact limit: the same for the shell as for the check of the size before
-    const std::optional<uint64_t> capacity = getCapacity();
-    CHECK(capacity && *capacity > 1024 * 1024);
-    if (capacity)
-        for (const bool inFolder : {false, true})
-        {
-            const Zstring itemPath = drive + "just fits";
-            const Zstring filePath = inFolder ? appendPath(itemPath, "file") : itemPath;
             if (inFolder)
-                createDirectory(itemPath);
-            writeFile(filePath, std::string(static_cast<size_t>(*capacity - 1), 'x'));
-            CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(itemPath)));
-            CHECK(!pathExists(itemPath));
+                createDirectory(folderPath);
+            writeFile(inFolder ? appendPath(folderPath, "sub file") : filePath, std::string(static_cast<size_t>(fileSize), 'x'));
+            return inFolder ? folderPath : filePath;
+        };
+        auto removeItem = [&](const Zstring& itemPath) { std::error_code ec; fs::remove_all(toPath(itemPath), ec); };
 
-            checkRefused(*capacity + 1, inFolder, true  /*checkSize*/);
-            checkRefused(*capacity + 1, inFolder, false /*checkSize*/);
+        //items larger than the recycle bin's limit: with and without the check of the size, which is the same for the shell to the byte
+        auto checkLimit = [&](uint64_t sizeLimit)
+        {
+            for (const bool inFolder : {false, true})
+            {
+                const Zstring tooLarge = writeItem(inFolder, sizeLimit + 1);
+                checkNotRecycled(tooLarge, {});
+                checkNotRecycled(tooLarge, {.checkSize = false});
+                removeItem(tooLarge);
+            }
+        };
+        //first use of the recycle bin on this volume: no settings yet => calculated like the shell will do
+        CHECK(!getRecyclerSetting(settingsKey, L"MaxCapacity"));
+        checkLimit(9 * megaByte);
+        for (const bool inFolder : {false, true})
+            CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(writeItem(inFolder, 9 * megaByte))));
+        CHECK(getRecyclerSetting(settingsKey, L"MaxCapacity") == static_cast<DWORD>(9)); //10% of the volume
+
+        setRecyclerSetting(settingsKey, L"MaxCapacity", 2); //changed by the user
+        checkLimit(2 * megaByte);
+        CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(writeItem(false, 2 * megaByte))));
+
+        //the policy "Maximum allowed Recycle Bin size" [percent] is ignored by the shell => must not make us refuse, either
+        {
+            setRecyclerSetting(policyKey, L"RecycleBinSize", 1); //1 MB
+            ZEN_ON_SCOPE_EXIT(::RegDeleteKeyValueW(HKEY_CURRENT_USER, policyKey, L"RecycleBinSize"));
+            CHECK_EQUAL(recycleInNewProcess(writeItem(false, 2 * megaByte), testDir), std::string("recycled")); //(goes away with the volume)
+
+            ::RegDeleteKeyW(HKEY_CURRENT_USER, settingsKey.c_str()); //...also for new settings?
+            CHECK_EQUAL(recycleInNewProcess(writeItem(false, 2 * megaByte), testDir), std::string("recycled"));
+            CHECK(getRecyclerSetting(settingsKey, L"MaxCapacity") == static_cast<DWORD>(9));
         }
 
-    //the user turned the recycle bin off for the volume ("Don't move files to the Recycle Bin")
-    {
-        const DWORD nukeOnDelete = 1;
-        CHECK_EQUAL(::RegSetKeyValueW(HKEY_CURRENT_USER, regKey.c_str(), L"NukeOnDelete", REG_DWORD, &nukeOnDelete, sizeof(nukeOnDelete)), static_cast<LSTATUS>(ERROR_SUCCESS));
-        writeFile(smallPath, "small");
-        CHECK_THROWS(RecycleBinUnavailable, impl::moveToRecycleBinGetTrashPath(smallPath));
-        CHECK_THROWS(RecycleBinUnavailable, impl::moveToRecycleBinTest(smallPath, {.checkSize = false})); //the shell says so, too
-        CHECK_EQUAL(readFile(smallPath), std::string("small"));
+        //no recycle bin: the shell tells, whatever the size of the item
+        auto checkUnavailable = [&](const char* what)
+        {
+            for (const uint64_t fileSize : {0, 1, 20 * 1024 * 1024})
+            {
+                const Zstring itemPath = writeItem(false, fileSize);
+                CHECK_THROWS(RecycleBinUnavailable, moveToRecycleBin(itemPath));
+                CHECK(pathExists(itemPath));
+                removeItem(itemPath);
+            }
+            std::cout << "   " << what << ": RecycleBinUnavailable" << std::endl;
+        };
+        {
+            setRecyclerSetting(policyKey, L"NoRecycleFiles", 1);
+            ZEN_ON_SCOPE_EXIT(::RegDeleteKeyValueW(HKEY_CURRENT_USER, policyKey, L"NoRecycleFiles"));
+            for (const uint64_t fileSize : {0, 1, 20 * 1024 * 1024})
+            {
+                const Zstring itemPath = writeItem(false, fileSize);
+                CHECK_EQUAL(recycleInNewProcess(itemPath, testDir), std::string("unavailable"));
+                CHECK(pathExists(itemPath));
+                removeItem(itemPath);
+            }
+        }
+        setRecyclerSetting(settingsKey, L"NukeOnDelete", 1);
+        checkUnavailable("recycle bin turned off");
+        setRecyclerSetting(settingsKey, L"NukeOnDelete", 0);
+        setRecyclerSetting(settingsKey, L"MaxCapacity", 0);
+        checkUnavailable("size limit 0");
+        setRecyclerSetting(settingsKey, L"MaxCapacity", 9);
+
+        //the shell deletes permanently after all (here because it is allowed to): must be reported, and again if the operation is repeated
+        const impl::RecycleTestOptions destroy{.checkSize = false, .allowDestruction = true};
+        (void)writeItem(false, 20 * megaByte);
+        CHECK_THROWS(ErrorDeletedPermanently, impl::moveToRecycleBinTest(filePath, destroy));
+        CHECK(!pathExists(filePath));
+        CHECK_THROWS(ErrorDeletedPermanently, moveToRecycleBin(filePath));
+        CHECK_THROWS(ErrorDeletedPermanently, moveToRecycleBin(filePath));
+        CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(writeItem(false, 1)))); //a new item: forget about the old one
+        CHECK_THROWS_NOT(FileError, ErrorDeletedPermanently, moveToRecycleBin(filePath)); //just missing
+
+        //...also if another program makes a new item with this name at once
+        (void)writeItem(false, 20 * megaByte);
+        CHECK_THROWS(ErrorDeletedPermanently, impl::moveToRecycleBinTest(filePath, {.checkSize = false, .allowDestruction = true, .onAfterShell = [&]
+        {
+            CHECK(!pathExists(filePath));
+            writeFile(filePath, "new");
+        }}));
+        CHECK_EQUAL(readFile(filePath), std::string("new"));
+        CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(filePath)));
+
+        //the volume goes away while a folder on it is watched
+        const Zstring watchedPath = drive + "watched";
+        createDirectory(watchedPath);
+        DirWatcher watcher(watchedPath); //throw FileError
+        writeFile(appendPath(watchedPath, "file.txt"), "x");
+        CHECK(changeArrives(watcher, DirWatcher::ChangeType::create, appendPath(watchedPath, "file.txt")));
+        CHECK_NO_THROW(volume.detach());
+        CHECK(changeArrives(watcher, DirWatcher::ChangeType::baseFolderUnavailable, watchedPath));
     }
 
-    //the volume goes away while a folder on it is watched
-    const Zstring watchedPath = drive + "watched";
-    createDirectory(watchedPath);
-    DirWatcher watcher(watchedPath); //throw FileError
-    writeFile(appendPath(watchedPath, "file.txt"), "x");
-    CHECK(changeArrives(watcher, DirWatcher::ChangeType::create, appendPath(watchedPath, "file.txt")));
-    CHECK_NO_THROW(runDiskpart(select + "detach vdisk\n"));
-    attached = false;
-    CHECK(changeArrives(watcher, DirWatcher::ChangeType::baseFolderUnavailable, watchedPath));
+    //10% of the first 40 GB, 5% of the rest (the file is sparse, and the image grows as needed: a few MB on disk)
+    {
+        TestVolume volume(testDir, 60 * 1024, "ntfs"); //throw SysError
+        const uint64_t sizeLimit = 5119 * megaByte;
+        const Zstring filePath = volume.getDrive() + "sparse";
+        CHECK(!getRecyclerSetting(volume.getSettingsKey(), L"MaxCapacity"));
+        writeSparseFile(filePath, sizeLimit + 1);
+        checkNotRecycled(filePath, {});
+        checkNotRecycled(filePath, {.checkSize = false});
+        writeSparseFile(filePath, sizeLimit);
+        CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(filePath)));
+        CHECK(getRecyclerSetting(volume.getSettingsKey(), L"MaxCapacity") == static_cast<DWORD>(5119));
+    }
+
+    //too small for a recycle bin
+    {
+        TestVolume volume(testDir, 8, "fat"); //throw SysError
+        const Zstring filePath = volume.getDrive() + "file";
+        writeFile(filePath, "x");
+        CHECK_THROWS(RecycleBinUnavailable, moveToRecycleBin(filePath));
+        CHECK(pathExists(filePath));
+    }
+
+    //a user folder redirected to a network share: has a recycle bin, with settings of its own
+    {
+        const Zstring sharePath = "\\\\localhost\\" + Zstring(1, testDir[0]) + '$' + Zstring(testDir.begin() + 2, testDir.end());
+        const Zstring redirectedPath = appendPath(sharePath, "redirected");
+        createDirectory(redirectedPath);
+
+        const std::wstring settingsKey = bitBucketKey + std::wstring(LR"(KnownFolder\{4BD8D571-6D19-48D3-BE97-422220080E43})"); //FOLDERID_Music
+        GUID folderId = {};
+        CHECK(SUCCEEDED(::CLSIDFromString(L"{4BD8D571-6D19-48D3-BE97-422220080E43}", &folderId)));
+        PWSTR pathBefore = nullptr;
+        CHECK(SUCCEEDED(::SHGetKnownFolderPath(folderId, KF_FLAG_DONT_VERIFY, nullptr, &pathBefore)));
+        ZEN_ON_SCOPE_EXIT(::CoTaskMemFree(pathBefore));
+        CHECK(SUCCEEDED(::SHSetKnownFolderPath(folderId, 0, nullptr, utfTo<std::wstring>(redirectedPath).c_str())));
+        ZEN_ON_SCOPE_EXIT(CHECK(SUCCEEDED(::SHSetKnownFolderPath(folderId, 0, nullptr, pathBefore)));
+                          ::RegDeleteKeyW(HKEY_CURRENT_USER, settingsKey.c_str()););
+
+        const Zstring filePath = appendPath(redirectedPath, "file");
+        writeFile(filePath, std::string(3 * megaByte, 'x'));
+        Zstring trashPath;
+        CHECK_NO_THROW(trashPath = impl::moveToRecycleBinGetTrashPath(filePath)); //limit not known yet
+        CHECK(contains(trashPath, "\\redirected\\$RECYCLE.BIN\\"));
+        CHECK(getRecyclerSetting(settingsKey, L"MaxCapacity").value_or(0) > 0);
+
+        setRecyclerSetting(settingsKey, L"MaxCapacity", 1);
+        writeFile(filePath, std::string(megaByte + 1, 'x'));
+        checkNotRecycled(filePath, {});
+        checkNotRecycled(filePath, {.checkSize = false});
+        writeFile(filePath, std::string(megaByte, 'x'));
+        CHECK_NO_THROW(trashPath = impl::moveToRecycleBinGetTrashPath(filePath));
+        CHECK(!pathExists(filePath));
+
+        //beside of the redirected folder: no recycle bin
+        const Zstring outsidePath = appendPath(sharePath, "outside");
+        writeFile(outsidePath, "x");
+        CHECK_THROWS(RecycleBinUnavailable, moveToRecycleBin(outsidePath));
+        CHECK(pathExists(outsidePath));
+        fs::remove_all(toPath(redirectedPath)); //including its recycle bin
+    }
 }
 
 
