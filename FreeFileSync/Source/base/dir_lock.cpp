@@ -519,7 +519,7 @@ bool tryLock(const Zstring& lockFilePath) //throw FileError
 {
 #if defined ZEN_WIN
     const HANDLE hFile = ::CreateFileW(toWinApiPath(lockFilePath).c_str(),  //LPCWSTR lpFileName
-                                       GENERIC_READ | GENERIC_WRITE,        //DWORD dwDesiredAccess
+                                       GENERIC_READ | GENERIC_WRITE | DELETE /*~FileOutputPlain() deletes an unfinished file*/, //DWORD dwDesiredAccess
                                        FILE_SHARE_READ | FILE_SHARE_DELETE, //DWORD dwShareMode
                                        nullptr,                             //LPSECURITY_ATTRIBUTES lpSecurityAttributes
                                        CREATE_NEW,                          //DWORD dwCreationDisposition
