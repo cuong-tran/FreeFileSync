@@ -24,7 +24,7 @@ enum class BuildArch
     bit32,
     bit64,
 
-#ifdef __LP64__
+#if defined __LP64__ || defined _WIN64 //Windows is LLP64: 64-bit pointers, but "long" stays 32-bit, so there is no __LP64__
     program = bit64
 #else
     program = bit32

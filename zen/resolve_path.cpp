@@ -10,7 +10,11 @@
 #include "file_access.h"
 
     #include <zen/sys_info.h>
+#if defined ZEN_WIN
+    #include "win.h" //GetFullPathNameW
+#else
     #include <unistd.h> //getcwd()
+#endif
 
 using namespace zen;
 
@@ -22,6 +26,24 @@ Zstring resolveRelativePath(const Zstring& relativePath)
     if (relativePath.empty())
         return relativePath;
 
+#if defined ZEN_WIN
+    /*  GetFullPathNameW(): relative to the current folder ("folder", "\folder", "C:folder"), "." and ".." removed, "/" turned into
+        "\"; unlike on Linux ".." can be resolved by text: Windows does the same when it opens a path. Paths that can't be
+        resolved stay as they are (a later file access reports the error).   */
+    const std::wstring pathW = utfTo<std::wstring>(relativePath);
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;)
+    {
+        const DWORD charsWritten = ::GetFullPathNameW(pathW.c_str(), static_cast<DWORD>(buf.size()), buf.data(), nullptr);
+        if (charsWritten == 0)
+            return relativePath;
+        if (charsWritten < buf.size())
+            return utfTo<Zstring>(std::wstring_view(buf.data(), charsWritten));
+        buf.resize(charsWritten); //too small: the size needed, including the terminating null
+    }
+#endif
+
+#if !defined ZEN_WIN
     Zstring pathTmp = relativePath;
     //https://linux.die.net/man/2/path_resolution
     if (!startsWith(pathTmp, FILE_NAME_SEPARATOR)) //absolute names are exactly those starting with a '/'
@@ -66,6 +88,7 @@ Zstring resolveRelativePath(const Zstring& relativePath)
     //what about "/../"? might be relative to symlinks => preserve!
 
     return pathTmp;
+#endif
 }
 
 
@@ -183,8 +206,12 @@ std::vector<Zstring> zen::getPathPhraseAliases(const Zstring& itemPath)
 
         for (const ZstringView envName :
              {
+#if defined ZEN_WIN //the folders the environment names on every Windows: C:\Users\<user> -> %USERPROFILE%
+                 "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PUBLIC", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "SystemRoot",
+#else
                  "HOME", //Linux: /home/<user>  Mac: /Users/<user>
                  //"USER",  -> any benefit?
+#endif
              })
             if (const std::optional<Zstring> envPath = getEnvironmentVar(envName))
                 substByMacro(envName, *envPath);

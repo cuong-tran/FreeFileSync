@@ -21,6 +21,9 @@ void zen::shutdownSystem() //throw FileError
     assert(runningOnMainThread());
     if (runningOnMainThread())
         onSystemShutdownRunTasks();
+#if defined ZEN_WIN //ExitWindowsEx() with the shutdown privilege, M4 step 3
+    throw FileError(_("Unable to shut down the system."), L"Not implemented yet on Windows (M4 step 3 of docs/PORTING_PLAN.md).");
+#else
     try
     {
 #if defined ZEN_MAC //Apple event to System Events: no admin rights, but the user may be asked once to allow automation of "System Events"
@@ -36,11 +39,15 @@ void zen::shutdownSystem() //throw FileError
 
     }
     catch (const SysError& e) { throw FileError(_("Unable to shut down the system."), e.toString()); }
+#endif
 }
 
 
 void zen::suspendSystem() //throw FileError
 {
+#if defined ZEN_WIN //standby: SetSuspendState(), M4 step 3
+    throw FileError(_("Unable to shut down the system."), L"Not implemented yet on Windows (M4 step 3 of docs/PORTING_PLAN.md).");
+#else
     try
     {
 #if defined ZEN_MAC //no admin rights needed
@@ -60,6 +67,7 @@ void zen::suspendSystem() //throw FileError
 
     }
     catch (const SysError& e) { throw FileError(_("Unable to shut down the system."), e.toString()); }
+#endif
 }
 
 

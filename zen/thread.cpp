@@ -11,6 +11,8 @@
     #include <sys/prctl.h>
 #elif defined ZEN_MAC
     #include <pthread.h>
+#elif defined ZEN_WIN
+    #include "win.h" //SetThreadDescription
 #endif
 
 using namespace zen;
@@ -24,6 +26,9 @@ void zen::setCurrentThreadName(const Zstring& threadName)
     ::prctl(PR_SET_NAME, threadName.c_str(), 0, 0, 0);
 #elif defined ZEN_MAC
     ::pthread_setname_np(threadName.c_str()); //current thread only; longer names (> 63 bytes) fail with ENAMETOOLONG: best effort, like prctl()
+#elif defined ZEN_WIN
+    //Windows 10 1607+: shown by debuggers and in crash dumps; best effort, like prctl() (E_NOTIMPL e.g. on older Wine)
+    (void)::SetThreadDescription(::GetCurrentThread(), utfTo<std::wstring>(threadName).c_str());
 #else
     #error "not implemented for this platform"
 #endif

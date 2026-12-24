@@ -16,6 +16,119 @@ using namespace zen;
 
 namespace
 {
+#if defined ZEN_WIN
+std::wstring formatSystemErrorCode(ErrorCode ec)
+{
+    switch (ec) //the codes file system, process and network code can expect (winerror.h)
+    {
+            ZEN_CASE_RETURN_STRING(ERROR_SUCCESS);
+            ZEN_CASE_RETURN_STRING(ERROR_INVALID_FUNCTION);
+            ZEN_CASE_RETURN_STRING(ERROR_FILE_NOT_FOUND);
+            ZEN_CASE_RETURN_STRING(ERROR_PATH_NOT_FOUND);
+            ZEN_CASE_RETURN_STRING(ERROR_TOO_MANY_OPEN_FILES);
+            ZEN_CASE_RETURN_STRING(ERROR_ACCESS_DENIED);
+            ZEN_CASE_RETURN_STRING(ERROR_INVALID_HANDLE);
+            ZEN_CASE_RETURN_STRING(ERROR_NOT_ENOUGH_MEMORY);
+            ZEN_CASE_RETURN_STRING(ERROR_INVALID_DRIVE);
+            ZEN_CASE_RETURN_STRING(ERROR_CURRENT_DIRECTORY);
+            ZEN_CASE_RETURN_STRING(ERROR_NOT_SAME_DEVICE);
+            ZEN_CASE_RETURN_STRING(ERROR_NO_MORE_FILES);
+            ZEN_CASE_RETURN_STRING(ERROR_WRITE_PROTECT);
+            ZEN_CASE_RETURN_STRING(ERROR_NOT_READY);
+            ZEN_CASE_RETURN_STRING(ERROR_CRC);
+            ZEN_CASE_RETURN_STRING(ERROR_SEEK);
+            ZEN_CASE_RETURN_STRING(ERROR_WRITE_FAULT);
+            ZEN_CASE_RETURN_STRING(ERROR_READ_FAULT);
+            ZEN_CASE_RETURN_STRING(ERROR_GEN_FAILURE);
+            ZEN_CASE_RETURN_STRING(ERROR_SHARING_VIOLATION);
+            ZEN_CASE_RETURN_STRING(ERROR_LOCK_VIOLATION);
+            ZEN_CASE_RETURN_STRING(ERROR_HANDLE_EOF);
+            ZEN_CASE_RETURN_STRING(ERROR_HANDLE_DISK_FULL);
+            ZEN_CASE_RETURN_STRING(ERROR_NOT_SUPPORTED);
+            ZEN_CASE_RETURN_STRING(ERROR_REM_NOT_LIST);
+            ZEN_CASE_RETURN_STRING(ERROR_BAD_NETPATH);
+            ZEN_CASE_RETURN_STRING(ERROR_NETWORK_BUSY);
+            ZEN_CASE_RETURN_STRING(ERROR_DEV_NOT_EXIST);
+            ZEN_CASE_RETURN_STRING(ERROR_UNEXP_NET_ERR);
+            ZEN_CASE_RETURN_STRING(ERROR_NETNAME_DELETED);
+            ZEN_CASE_RETURN_STRING(ERROR_NETWORK_ACCESS_DENIED);
+            ZEN_CASE_RETURN_STRING(ERROR_BAD_NET_NAME);
+            ZEN_CASE_RETURN_STRING(ERROR_FILE_EXISTS);
+            ZEN_CASE_RETURN_STRING(ERROR_CANNOT_MAKE);
+            ZEN_CASE_RETURN_STRING(ERROR_INVALID_PARAMETER);
+            ZEN_CASE_RETURN_STRING(ERROR_BROKEN_PIPE);
+            ZEN_CASE_RETURN_STRING(ERROR_OPEN_FAILED);
+            ZEN_CASE_RETURN_STRING(ERROR_BUFFER_OVERFLOW);
+            ZEN_CASE_RETURN_STRING(ERROR_DISK_FULL);
+            ZEN_CASE_RETURN_STRING(ERROR_CALL_NOT_IMPLEMENTED);
+            ZEN_CASE_RETURN_STRING(ERROR_SEM_TIMEOUT);
+            ZEN_CASE_RETURN_STRING(ERROR_INSUFFICIENT_BUFFER);
+            ZEN_CASE_RETURN_STRING(ERROR_INVALID_NAME);
+            ZEN_CASE_RETURN_STRING(ERROR_MOD_NOT_FOUND);
+            ZEN_CASE_RETURN_STRING(ERROR_PROC_NOT_FOUND);
+            ZEN_CASE_RETURN_STRING(ERROR_DIR_NOT_EMPTY);
+            ZEN_CASE_RETURN_STRING(ERROR_BAD_PATHNAME);
+            ZEN_CASE_RETURN_STRING(ERROR_BUSY);
+            ZEN_CASE_RETURN_STRING(ERROR_ALREADY_EXISTS);
+            ZEN_CASE_RETURN_STRING(ERROR_FILENAME_EXCED_RANGE);
+            ZEN_CASE_RETURN_STRING(ERROR_ENVVAR_NOT_FOUND);
+            ZEN_CASE_RETURN_STRING(ERROR_MORE_DATA);
+            ZEN_CASE_RETURN_STRING(ERROR_NO_MORE_ITEMS);
+            ZEN_CASE_RETURN_STRING(ERROR_DIRECTORY);
+            ZEN_CASE_RETURN_STRING(ERROR_NOT_OWNER);
+            ZEN_CASE_RETURN_STRING(ERROR_PARTIAL_COPY);
+            ZEN_CASE_RETURN_STRING(ERROR_OPERATION_ABORTED);
+            ZEN_CASE_RETURN_STRING(ERROR_IO_PENDING);
+            ZEN_CASE_RETURN_STRING(ERROR_NOACCESS);
+            ZEN_CASE_RETURN_STRING(ERROR_CANTOPEN);
+            ZEN_CASE_RETURN_STRING(ERROR_CANTREAD);
+            ZEN_CASE_RETURN_STRING(ERROR_CANTWRITE);
+            ZEN_CASE_RETURN_STRING(ERROR_INVALID_FLAGS);
+            ZEN_CASE_RETURN_STRING(ERROR_UNRECOGNIZED_VOLUME);
+            ZEN_CASE_RETURN_STRING(ERROR_FILE_INVALID);
+            ZEN_CASE_RETURN_STRING(ERROR_NO_TOKEN);
+            ZEN_CASE_RETURN_STRING(ERROR_NOT_A_REPARSE_POINT);
+            ZEN_CASE_RETURN_STRING(ERROR_REPARSE_TAG_INVALID);
+            ZEN_CASE_RETURN_STRING(ERROR_INVALID_REPARSE_DATA);
+            ZEN_CASE_RETURN_STRING(ERROR_CANT_RESOLVE_FILENAME);
+            ZEN_CASE_RETURN_STRING(ERROR_PRIVILEGE_NOT_HELD);
+            ZEN_CASE_RETURN_STRING(ERROR_LOGON_FAILURE);
+            ZEN_CASE_RETURN_STRING(ERROR_NO_UNICODE_TRANSLATION);
+            ZEN_CASE_RETURN_STRING(ERROR_TIMEOUT);
+            ZEN_CASE_RETURN_STRING(ERROR_INVALID_DATA);
+            ZEN_CASE_RETURN_STRING(ERROR_ELEVATION_REQUIRED);
+            ZEN_CASE_RETURN_STRING(ERROR_DISK_QUOTA_EXCEEDED);
+            ZEN_CASE_RETURN_STRING(ERROR_NOT_FOUND);
+            ZEN_CASE_RETURN_STRING(ERROR_CANCELLED);
+            ZEN_CASE_RETURN_STRING(ERROR_CONNECTION_REFUSED);
+            ZEN_CASE_RETURN_STRING(ERROR_CONNECTION_ABORTED);
+            ZEN_CASE_RETURN_STRING(ERROR_NETWORK_UNREACHABLE);
+            ZEN_CASE_RETURN_STRING(ERROR_HOST_UNREACHABLE);
+            ZEN_CASE_RETURN_STRING(ERROR_RETRY);
+            ZEN_CASE_RETURN_STRING(ERROR_USER_MAPPED_FILE);
+            ZEN_CASE_RETURN_STRING(ERROR_FILE_READ_ONLY);
+            ZEN_CASE_RETURN_STRING(ERROR_FILE_CORRUPT);
+            ZEN_CASE_RETURN_STRING(ERROR_DISK_CORRUPT);
+            ZEN_CASE_RETURN_STRING(ERROR_DEVICE_NOT_CONNECTED);
+            ZEN_CASE_RETURN_STRING(ERROR_NOT_A_CLOUD_FILE);
+            ZEN_CASE_RETURN_STRING(ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING);
+            ZEN_CASE_RETURN_STRING(ERROR_STOPPED_ON_SYMLINK);
+            ZEN_CASE_RETURN_STRING(ERROR_SYMLINK_NOT_SUPPORTED);
+            ZEN_CASE_RETURN_STRING(ERROR_CANT_ACCESS_FILE);
+            ZEN_CASE_RETURN_STRING(ERROR_INVALID_USER_BUFFER);
+            ZEN_CASE_RETURN_STRING(ERROR_WORKING_SET_QUOTA);
+            ZEN_CASE_RETURN_STRING(ERROR_NO_SYSTEM_RESOURCES);
+            ZEN_CASE_RETURN_STRING(ERROR_INVALID_SECURITY_DESCR);
+            ZEN_CASE_RETURN_STRING(ERROR_NO_SECURITY_ON_OBJECT);
+            ZEN_CASE_RETURN_STRING(ERROR_BAD_DEVICE);
+            ZEN_CASE_RETURN_STRING(ERROR_BAD_UNIT);
+            ZEN_CASE_RETURN_STRING(ERROR_NO_MEDIA_IN_DRIVE);
+            ZEN_CASE_RETURN_STRING(ERROR_NOT_ALL_ASSIGNED);
+        default:
+            return replaceCpy(_("Error code %x"), L"%x", numberTo<std::wstring>(ec));
+    }
+}
+#else
 std::wstring formatSystemErrorCode(ErrorCode ec)
 {
     switch (ec) //pretty much all codes currently used on CentOS 7 and macOS 10.15
@@ -178,6 +291,7 @@ std::wstring formatSystemErrorCode(ErrorCode ec)
             return replaceCpy(_("Error code %x"), L"%x", numberTo<std::wstring>(ec));
     }
 }
+#endif
 }
 
 
@@ -277,6 +391,17 @@ std::wstring zen::formatGlibError(const std::string& functionName, GError* error
 std::wstring zen::getSystemErrorDescription(ErrorCode ec) //return empty string on error
 {
     const ErrorCode ecCurrent = getLastError(); //not necessarily == ec
+#if defined ZEN_WIN
+    ZEN_ON_SCOPE_EXIT(::SetLastError(ecCurrent));
+
+    //FORMAT_MESSAGE_IGNORE_INSERTS: messages with %1 placeholders must not read arguments that are not there
+    LPWSTR buf = nullptr;
+    if (::FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS | FORMAT_MESSAGE_MAX_WIDTH_MASK,
+                         nullptr, ec, 0 /*dwLanguageId: the user's language, falling back to English*/, reinterpret_cast<LPWSTR>(&buf), 0, nullptr) == 0 || !buf)
+        return std::wstring();
+    ZEN_ON_SCOPE_EXIT(::LocalFree(buf));
+    std::wstring errorMsg = buf;
+#else
     ZEN_ON_SCOPE_EXIT(errno = ecCurrent);
 
 #if defined ZEN_LINUX
@@ -285,8 +410,9 @@ std::wstring zen::getSystemErrorDescription(ErrorCode ec) //return empty string 
     char buf[1024] = {}; //POSIX strerror_r(): thread-safe; on error (e.g. unknown code) the buffer still holds "Unknown error: <ec>"
     (void)::strerror_r(ec, buf, sizeof(buf));
     std::wstring errorMsg = utfTo<std::wstring>(buf);
-#else
+#elif !defined ZEN_WIN
     #error "not implemented for this platform"
+#endif
 #endif
 
     trim(errorMsg); //Windows messages seem to end with a space...
@@ -315,3 +441,29 @@ std::wstring zen::formatSystemError(const std::string& functionName, const std::
 
     return trimCpy(output);
 }
+
+
+#if defined ZEN_WIN
+std::wstring zen::formatHResult(const std::string& functionName, HRESULT hr)
+{
+    std::wstring errorCode = L"0x" + printNumber<std::wstring>(L"%08x", static_cast<unsigned int>(hr));
+    std::wstring errorMsg;
+    if (HRESULT_FACILITY(hr) == FACILITY_WIN32) //e.g. 0x80070005 = E_ACCESSDENIED = HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)
+    {
+        const DWORD ec = HRESULT_CODE(hr);
+        errorCode += L" (" + formatSystemErrorCode(ec) + L')';
+        errorMsg = getSystemErrorDescription(ec);
+    }
+    else
+    {
+        LPWSTR buf = nullptr; //the system knows COM's common HRESULTs (E_FAIL, E_NOINTERFACE, ...)
+        if (::FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS | FORMAT_MESSAGE_MAX_WIDTH_MASK,
+                             nullptr, static_cast<DWORD>(hr), 0, reinterpret_cast<LPWSTR>(&buf), 0, nullptr) != 0 && buf)
+        {
+            errorMsg = buf;
+            ::LocalFree(buf);
+        }
+    }
+    return formatSystemError(functionName, errorCode, errorMsg);
+}
+#endif

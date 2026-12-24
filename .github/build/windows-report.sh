@@ -28,8 +28,12 @@ export PATH="$LLVM_MINGW_DIR/bin:$PATH"
 CXX="${CXX:-$HOST-clang++}"
 command -v "$CXX" >/dev/null || { echo "error: $CXX not found (run .github/build/fetch-llvm-mingw.sh first)" >&2; exit 2; }
 
+# the Windows target macros (Windows 10 API, Unicode, no min/max macros): one definition for all Windows compiles, in platform.mk
+read -r -a WIN_TARGET_FLAGS <<<"$(sed -nE 's/^winTargetFlags := (.*)$/\1/p' "$ROOT/FreeFileSync/Source/platform.mk")"
+[ ${#WIN_TARGET_FLAGS[@]} -gt 0 ] || { echo "error: no winTargetFlags in FreeFileSync/Source/platform.mk" >&2; exit 2; }
+
 # same language and warning flags as the makefiles' clang block
-BASE_FLAGS=(-fsyntax-only -I"$ROOT" -I"$ROOT/zenXml" -include zen/i18n.h -DWXINTL_NO_GETTEXT_MACRO -DNDEBUG
+BASE_FLAGS=("${WIN_TARGET_FLAGS[@]}" -fsyntax-only -I"$ROOT" -I"$ROOT/zenXml" -include zen/i18n.h -DWXINTL_NO_GETTEXT_MACRO -DNDEBUG
     -Wall -Wfatal-errors -Wshadow -Wmissing-include-dirs -Wswitch-enum -Wcast-align -Wnon-virtual-dtor -Wimplicit-fallthrough -Wundef -Wpedantic -Wredundant-decls
     -Wno-unused-function -Wno-deprecated-enum-enum-conversion -Wtautological-overlap-compare -Wno-potentially-evaluated-expression
     -Wno-unused-const-variable -Wno-unused-lambda-capture)
@@ -256,7 +260,7 @@ check_exe() {
     echo "cflags: $cflags $wxFlags"
     echo "libs: $libs $wxLibs"
     # shellcheck disable=SC2086 # the flags are word lists
-    "$CXX" "$std" -O2 -Wall -static $cflags $wxFlags "$ROOT/.github/build/windows-check.cpp" -o "$out" $wxLibs $libs || return 1
+    "$CXX" "${WIN_TARGET_FLAGS[@]}" "$std" -O2 -Wall -static $cflags $wxFlags "$ROOT/.github/build/windows-check.cpp" -o "$out" $wxLibs $libs || return 1
     "$HOST-strip" "$out"
     ls -l "$out"
     # all DLLs it imports must be part of Windows (static C++ library, no libc++.dll or libwinpthread-1.dll); objdump's output

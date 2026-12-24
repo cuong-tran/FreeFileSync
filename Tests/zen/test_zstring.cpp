@@ -54,7 +54,11 @@ TEST_CASE(zstringCase)
     CHECK_EQUAL(getUpperCase(eAcuteNfc), EAcuteNfc);
     CHECK_EQUAL(getUpperCase(eAcuteNfd), EAcuteNfc); //"output is Unicode-normalized"
     CHECK_EQUAL(getUpperCase("\xC3\xA4\xC3\xB6\xC3\xBC"), Zstring("\xC3\x84\xC3\x96\xC3\x9C")); //äöü => ÄÖÜ
+#ifdef ZEN_WIN //Windows' invariant upper-case table (LCMapStringEx, and NTFS's for file names) keeps final sigma: σ and ς are different names there
+    CHECK_EQUAL(getUpperCase("\xCF\x83\xCF\x82"), Zstring("\xCE\xA3\xCF\x82")); //σς => Σς
+#else
     CHECK_EQUAL(getUpperCase("\xCF\x83\xCF\x82"), Zstring("\xCE\xA3\xCE\xA3")); //σς => ΣΣ
+#endif
     CHECK_EQUAL(getUpperCase("\xD0\xB4\xD0\xB0"), Zstring("\xD0\x94\xD0\x90")); //Cyrillic да => ДА
     CHECK_EQUAL(getUpperCase(nonBmp), nonBmp);
     CHECK_EQUAL(getUpperCase(Zstring()), Zstring());
@@ -72,7 +76,11 @@ TEST_CASE(zstringCase)
     CHECK(equalNoCase("caf" + eAcuteNfc, "CAF" + EAcuteNfc));
     CHECK(equalNoCase("caf" + eAcuteNfd, "CAF" + EAcuteNfc)); //normalization is ignored, too
     CHECK(!equalNoCase("cafe", "caf" + eAcuteNfc));
+#ifdef ZEN_WIN //see above: no upper case for final sigma on Windows
+    CHECK(!equalNoCase("\xCF\x83", "\xCF\x82"));
+#else
     CHECK(equalNoCase("\xCF\x83", "\xCF\x82")); //σ, ς: same upper case
+#endif
     CHECK(equalNoCase(Zstring(), Zstring()));
 
     CHECK(compareNoCase("abc", "ABC") == std::weak_ordering::equivalent);

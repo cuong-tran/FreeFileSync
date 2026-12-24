@@ -89,8 +89,11 @@ TEST_CASE(fileTraverser)
         createDirectory(appendPath(testDir, nativeRelPath(relPath))); //throw FileError
         expected[normalizeName(relPath)] = {Kind::folder};
     };
+    const bool symlinks = !wineLacks("symbolic links (Wine: CreateSymbolicLinkW() is a stub)");
     auto addSymlink = [&](const Zstring& relPath, const Zstring& target, bool isDir) //throw FileError
     {
+        if (!symlinks)
+            return;
         const Zstring linkPath = appendPath(testDir, nativeRelPath(relPath));
         if (isDir)
             fs::create_directory_symlink(toPath(target), toPath(linkPath));

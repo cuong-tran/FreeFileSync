@@ -14,7 +14,11 @@
 
 #include "build_info.h"
     #include <iostream>
+#if defined ZEN_WIN
+    #include "win.h" //GetNumberFormatEx, GetLocaleInfoEx
+#else
     #include <langinfo.h>
+#endif
 #if defined ZEN_MAC
     #include <CoreFoundation/CoreFoundation.h> //CFCalendarGetFirstWeekday
 #endif
@@ -170,12 +174,77 @@ std::wstring zen::formatProgressPercent(double fraction, int decPlaces)
 
 
 
+#if defined ZEN_WIN
+namespace
+{
+//the user's number format (Settings > Time & language > Region), without decimal places: the UCRT's printf has no "'" flag
+class IntegerFormat
+{
+public:
+    IntegerFormat()
+    {
+        auto getLocaleInfo = [](LCTYPE type) -> std::wstring
+        {
+            wchar_t buf[32] = {};
+            const int len = ::GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, type, buf, static_cast<int>(std::size(buf)));
+            return len > 0 ? std::wstring(buf, len - 1) : std::wstring();
+        };
+        decimalSep_  = getLocaleInfo(LOCALE_SDECIMAL);
+        thousandSep_ = getLocaleInfo(LOCALE_STHOUSAND);
+
+        //LOCALE_SGROUPING "3;0" (repeat groups of 3) => 3, "3;2;0" (Indian) => 32, "3" (one group only) => 30
+        std::wstring grouping = getLocaleInfo(LOCALE_SGROUPING);
+        std::vector<std::wstring_view> parts = splitCpy<std::wstring_view>(grouping, L';', SplitOnEmpty::skip);
+        if (!parts.empty() && parts.back() == L"0")
+            parts.pop_back();
+        else
+            parts.push_back(L"0");
+        std::wstring groupingDigits;
+        for (const std::wstring_view part : parts)
+            groupingDigits += part;
+
+        fmt_.NumDigits     = 0;
+        fmt_.LeadingZero   = 0;
+        fmt_.Grouping      = stringTo<UINT>(groupingDigits);
+        fmt_.lpDecimalSep  = decimalSep_.data();
+        fmt_.lpThousandSep = thousandSep_.data();
+        fmt_.NegativeOrder = stringTo<UINT>(getLocaleInfo(LOCALE_INEGNUMBER));
+        valid_ = !decimalSep_.empty();
+    }
+
+    const NUMBERFMTW* get() const { return valid_ ? &fmt_ : nullptr; }
+
+private:
+    std::wstring decimalSep_;
+    std::wstring thousandSep_;
+    NUMBERFMTW fmt_ = {};
+    bool valid_ = false;
+};
+}
+
+
+std::wstring zen::formatNumber(int64_t n)
+{
+    const std::wstring number = numberTo<std::wstring>(n);
+
+    static const IntegerFormat integerFormat; //read once: like the C locale settings on Linux, changed settings apply after a restart
+    if (const NUMBERFMTW* fmt = integerFormat.get())
+    {
+        wchar_t buf[128] = {};
+        if (const int len = ::GetNumberFormatEx(LOCALE_NAME_USER_DEFAULT, 0, number.c_str(), fmt, buf, static_cast<int>(std::size(buf)));
+            len > 0)
+            return std::wstring(buf, len - 1); //len includes the terminating null
+    }
+    return number;
+}
+#else
 std::wstring zen::formatNumber(int64_t n)
 {
     //::setlocale (LC_ALL, ""); -> see localization.cpp::wxWidgetsLocale
     static_assert(sizeof(long long int) == sizeof(n));
     return printNumber<std::wstring>(L"%'lld", n); //considers grouping (')
 }
+#endif
 
 
 std::wstring zen::formatUtcToLocalTime(time_t utcTime)
@@ -214,7 +283,14 @@ WeekDay impl::getFirstDayOfWeekImpl() //throw SysError
         ---------------------------------------
         LC_TIME=en_DK.utf8    => Monday
         LC_TIME=en_US.utf8    => Sunday       */
-#if defined ZEN_MAC //the user's region setting in System Settings, not LC_TIME
+#if defined ZEN_WIN //the user's region setting: LOCALE_IFIRSTDAYOFWEEK is "0" (Monday) to "6" (Sunday)
+    wchar_t firstDay[4] = {};
+    if (::GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK, firstDay, static_cast<int>(std::size(firstDay))) <= 0)
+        THROW_LAST_SYS_ERROR("GetLocaleInfoEx(LOCALE_IFIRSTDAYOFWEEK)");
+    ASSERT_SYSERROR(L'0' <= firstDay[0] && firstDay[0] <= L'6');
+
+    const int weekDayStartSunday = (firstDay[0] - L'0' + 1) % 7 + 1; //[1-Sunday, 7-Saturday]
+#elif defined ZEN_MAC //the user's region setting in System Settings, not LC_TIME
     CFCalendarRef calendar = ::CFCalendarCopyCurrent();
     ASSERT_SYSERROR(calendar);
     ZEN_ON_SCOPE_EXIT(::CFRelease(calendar));

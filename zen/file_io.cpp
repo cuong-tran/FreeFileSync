@@ -6,13 +6,16 @@
 
 #include "file_io.h"
 #include "build_info.h"
+#if !defined ZEN_WIN //Windows: zen/file_io_win.cpp
     #include <sys/stat.h>
     #include <fcntl.h>  //open
     #include <unistd.h> //close, read, write
+#endif
 
 using namespace zen;
 
 
+#if !defined ZEN_WIN //the Windows implementation of FileBase, FileInputPlain and FileOutputPlain: zen/file_io_win.cpp
 size_t FileBase::getBlockSize() //throw FileError
 {
     if (blockSizeBuf_ == 0)
@@ -308,6 +311,8 @@ size_t FileOutputPlain::tryWrite(const void* buffer, size_t bytesToWrite) //thro
     }
     catch (const SysError& e) { throw FileError(replaceCpy(_("Cannot write file %x."), L"%x", fmtPath(getFilePath())), e.toString()); }
 }
+
+#endif
 
 //----------------------------------------------------------------------------------------------------
 

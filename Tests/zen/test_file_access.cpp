@@ -114,6 +114,9 @@ TEST_CASE(fileAccessRemoveRecursive)
     CHECK(pathExists(appendPath(outsidePath, "keep.txt")));
     CHECK_THROWS(FileError, removeDirectoryPlainRecursion(treePath)); //"ERROR if not existing"
 
+    if (wineLacks("symbolic links (Wine: CreateSymbolicLinkW() is a stub)"))
+        return;
+
     //called on a symlink to a folder: removes the link only
     const Zstring linkPath = appendPath(testDir, "linkToOutside");
     fs::create_directory_symlink(toPath(outsidePath), toPath(linkPath));
@@ -172,7 +175,8 @@ TEST_CASE(fileAccessMove)
     std::vector<Zstring> names;
     for (const fs::directory_entry& entry : fs::directory_iterator(toPath(dir2)))
         names.push_back(toZ(entry.path().filename()));
-    CHECK(names.size() == 1 && names[0] == "D.txt");
+    if (!wineLacks("case-only rename (Wine: MoveFileEx() keeps the old case on a case-sensitive host file system)"))
+        CHECK(names.size() == 1 && names[0] == "D.txt");
 
     //folder with content
     writeFile(appendPath(dir1, "inner.txt"), "inner");
@@ -265,19 +269,24 @@ TEST_CASE(fileAccessTimeAndSize)
 
     //symlink: asLink changes the link, follow the target
     const Zstring linkPath = appendPath(testDir, "link");
-    fs::create_symlink("file.txt", toPath(linkPath));
-    CHECK_NO_THROW(setFileTime(linkPath, testTime - 100, ProcSymlink::asLink));
-    CHECK_EQUAL(getSymlinkModTime(linkPath), std::optional<time_t>(testTime - 100));
-    CHECK_EQUAL(getModTime(filePath), testTime + 1);
-    CHECK_NO_THROW(setFileTime(linkPath, testTime + 200, ProcSymlink::follow));
-    CHECK_EQUAL(getModTime(filePath), testTime + 200);
-    CHECK_EQUAL(getSymlinkModTime(linkPath), std::optional<time_t>(testTime - 100));
+    const bool symlinks = !wineLacks("symbolic links (Wine: CreateSymbolicLinkW() is a stub)");
+    if (symlinks)
+    {
+        fs::create_symlink("file.txt", toPath(linkPath));
+        CHECK_NO_THROW(setFileTime(linkPath, testTime - 100, ProcSymlink::asLink));
+        CHECK_EQUAL(getSymlinkModTime(linkPath), std::optional<time_t>(testTime - 100));
+        CHECK_EQUAL(getModTime(filePath), testTime + 1);
+        CHECK_NO_THROW(setFileTime(linkPath, testTime + 200, ProcSymlink::follow));
+        CHECK_EQUAL(getModTime(filePath), testTime + 200);
+        CHECK_EQUAL(getSymlinkModTime(linkPath), std::optional<time_t>(testTime - 100));
+    }
 
     CHECK_THROWS(FileError, setFileTime(appendPath(testDir, "missing"), testTime, ProcSymlink::follow));
 
     //size
     CHECK_EQUAL(getFileSize(filePath), static_cast<uint64_t>(12345));
-    CHECK_EQUAL(getFileSize(linkPath), static_cast<uint64_t>(12345)); //"symlink handling: follow"
+    if (symlinks)
+        CHECK_EQUAL(getFileSize(linkPath), static_cast<uint64_t>(12345)); //"symlink handling: follow"
     writeFile(filePath, "");
     CHECK_EQUAL(getFileSize(filePath), static_cast<uint64_t>(0));
     CHECK_THROWS(FileError, (void)getFileSize(appendPath(testDir, "missing")));
@@ -294,32 +303,44 @@ TEST_CASE(fileAccessItemType)
     const Zstring missing  = appendPath(testDir, "missing");
     writeFile(filePath, "x");
     createDirectory(dirPath);
-    fs::create_symlink("file", toPath(fileLink));
-    fs::create_directory_symlink("dir", toPath(dirLink));
-    fs::create_symlink("missing", toPath(broken));
+    const bool symlinks = !wineLacks("symbolic links (Wine: CreateSymbolicLinkW() is a stub)");
+    if (symlinks)
+    {
+        fs::create_symlink("file", toPath(fileLink));
+        fs::create_directory_symlink("dir", toPath(dirLink));
+        fs::create_symlink("missing", toPath(broken));
+    }
 
     CHECK_EQUAL(getItemType(filePath), ItemType::file);
     CHECK_EQUAL(getItemType(dirPath),  ItemType::folder);
-    CHECK_EQUAL(getItemType(fileLink), ItemType::symlink);
-    CHECK_EQUAL(getItemType(dirLink),  ItemType::symlink);
-    CHECK_EQUAL(getItemType(broken),   ItemType::symlink);
+    if (symlinks)
+    {
+        CHECK_EQUAL(getItemType(fileLink), ItemType::symlink);
+        CHECK_EQUAL(getItemType(dirLink),  ItemType::symlink);
+        CHECK_EQUAL(getItemType(broken),   ItemType::symlink);
+    }
     CHECK_THROWS(FileError, (void)getItemType(missing)); //"does not distinguish between error/not existing"
 
     CHECK_EQUAL(getItemTypeIfExists(filePath), std::optional<ItemType>(ItemType::file));
     CHECK_EQUAL(getItemTypeIfExists(dirPath),  std::optional<ItemType>(ItemType::folder));
-    CHECK_EQUAL(getItemTypeIfExists(broken),   std::optional<ItemType>(ItemType::symlink));
+    if (symlinks)
+        CHECK_EQUAL(getItemTypeIfExists(broken),   std::optional<ItemType>(ItemType::symlink));
     CHECK_EQUAL(getItemTypeIfExists(missing),  std::optional<ItemType>());
     CHECK_EQUAL(getItemTypeIfExists(appendPath(missing, nativeRelPath("sub/sub"))), std::optional<ItemType>()); //missing parents
     CHECK_THROWS(FileError, (void)getItemTypeIfExists(appendPath(filePath, "sub"))); //parent is a file: "The name is already used by another item"
 
     CHECK(itemExists(filePath));
-    CHECK(itemExists(dirLink));
+    if (symlinks)
+        CHECK(itemExists(dirLink));
     CHECK(!itemExists(missing));
 }
 
 
 TEST_CASE(fileAccessSymlink)
 {
+    if (wineLacks("symbolic links (Wine: CreateSymbolicLinkW() is a stub)"))
+        return;
+
     const Zstring targetPath = appendPath(testDir, "target.txt");
     const Zstring linkPath   = appendPath(testDir, "link");
     writeFile(targetPath, "target");
@@ -375,7 +396,7 @@ TEST_CASE(fileAccessPermissions)
         return;
 
     using fs::perms;
-    auto getPerms = [](const Zstring& itemPath) { return fs::status(toPath(itemPath)).permissions() & perms::mask; };
+    [[maybe_unused]] auto getPerms = [](const Zstring& itemPath) { return fs::status(toPath(itemPath)).permissions() & perms::mask; }; //not on Windows
 
     const Zstring source = appendPath(testDir, "source");
     const Zstring target = appendPath(testDir, "target");

@@ -2,8 +2,9 @@ name: zen tests
 
 #builds the zen platform layer (zen/*.cpp) with the unit tests in Tests/zen and runs them
 #matrix: g++ and clang + libc++ on Ubuntu; Xcode's clang on macOS for arm64 and x86_64 (cross-compiled on the arm64 runner, run under
-#Rosetta 2); Windows gets its own entries once zen builds there (see docs/PORTING_PLAN.md). The macOS entries run on the owner's
-#self-hosted Mac, except for pull requests from forks (see runs-on and CONTRIBUTING.md, "Self-hosted macOS runner")
+#Rosetta 2); Windows x64: zen_test.exe cross-built on Ubuntu with llvm-mingw (FFS_TARGET=win-x86_64), run under Wine there and
+#natively on windows-2025 (the same .exe). The macOS entries run on the owner's self-hosted Mac, except for pull requests from
+#forks (see runs-on and CONTRIBUTING.md, "Self-hosted macOS runner")
 on:
   push:
     branches: [dev, main] #other branches: through their pull request (or run by hand), so a PR push doesn't test the same commit twice
@@ -11,21 +12,29 @@ on:
       - 'zen/**'
       - 'Tests/zen/**'
       - '.github/workflows/zen-tests.yml'
-      - '.github/build/common.sh' #FFS_MACOS_DEPLOYMENT_TARGET
+      - '.github/build/common.sh' #FFS_MACOS_DEPLOYMENT_TARGET, FFS_LLVM_MINGW_VERSION
       - '.github/build/mac-runner.sh' #macOS runner setup and cleanup
       - '.github/build/select-xcode.sh'
+      - '.github/build/fetch-llvm-mingw.sh' #Windows toolchain
+      - 'FreeFileSync/Source/platform.mk' #winTargetFlags
   pull_request:
     paths:
       - 'zen/**'
       - 'Tests/zen/**'
       - '.github/workflows/zen-tests.yml'
-      - '.github/build/common.sh' #FFS_MACOS_DEPLOYMENT_TARGET
+      - '.github/build/common.sh' #FFS_MACOS_DEPLOYMENT_TARGET, FFS_LLVM_MINGW_VERSION
       - '.github/build/mac-runner.sh' #macOS runner setup and cleanup
       - '.github/build/select-xcode.sh'
+      - '.github/build/fetch-llvm-mingw.sh' #Windows toolchain
+      - 'FreeFileSync/Source/platform.mk' #winTargetFlags
   workflow_dispatch:
     inputs:
       hosted:
         description: "Run the macOS jobs on GitHub's macos-15 instead of the self-hosted Mac (like the repository variable MACOS_RUNNER=hosted, for this run)"
+        type: boolean
+        default: false
+      windows_only:
+        description: "Run the Windows entries only (Wine and windows-2025), not the Linux and macOS ones"
         type: boolean
         default: false
 
@@ -39,6 +48,7 @@ permissions:
 jobs:
   zen-tests:
     name: zen tests (${{ matrix.name }})
+    if: ${{ !inputs.windows_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -147,3 +157,68 @@ jobs:
       - name: Clean up the self-hosted Mac
         if: always() && matrix.platform == 'macos' && runner.environment == 'self-hosted'
         run: .github/build/mac-runner.sh cleanup
+
+  #Windows: zen_test.exe and zen_test_fallback.exe cross-built with llvm-mingw (static, UCRT), run under Ubuntu's Wine; the same
+  #programs run natively on windows-2025 in the next job. Features of M4 step 3 (directory watcher, recycle bin) are counted
+  #NOT_PORTED_YET_TEST_CASEs on Windows, allowed here with ZEN_TEST_ALLOW_NOT_PORTED=1 until that step
+  zen-tests-wine:
+    name: zen tests (Windows x64, Wine)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      FFS_TARGET: win-x86_64
+      ZEN_TEST_BIN: ${{ github.workspace }}/zen-test-bin
+      ZEN_TEST_ALL_ERRORS: 1
+      ZEN_TEST_ALLOW_NOT_PORTED: 1
+      WINEPREFIX: ${{ github.workspace }}/.wine
+      WINEARCH: win64
+      WINEDEBUG: -all
+      WINEDLLOVERRIDES: mscoree,mshtml= #no Mono or Gecko installer prompts
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Wine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine wine64
+          wine --version
+      - name: Fetch llvm-mingw
+        run: .github/build/fetch-llvm-mingw.sh
+      - name: Build zen tests
+        run: ZEN_TEST_RUNNER='' bash Tests/zen/run.sh #build only: the .exe files go into ZEN_TEST_BIN
+      - name: Upload the test programs
+        uses: actions/upload-artifact@v7
+        with:
+          name: zen-test-win-x86_64
+          path: |
+            zen-test-bin/zen_test.exe
+            zen-test-bin/zen_test_fallback.exe
+          if-no-files-found: error
+      - name: Prepare the Wine prefix
+        run: wineboot --init && wineserver --wait
+      - name: Run zen tests under Wine
+        run: ZEN_TEST_PREBUILT=1 bash Tests/zen/run.sh
+
+  zen-tests-windows:
+    name: zen tests (Windows x64, windows-2025)
+    needs: zen-tests-wine
+    if: ${{ !cancelled() }} #also when the tests failed under Wine: a difference between Wine and Windows is worth knowing
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash #Git Bash: Tests/zen/run.sh runs the prebuilt programs
+    env:
+      ZEN_TEST_PREBUILT: 1
+      ZEN_TEST_BIN: ${{ github.workspace }}/zen-test-bin
+      ZEN_TEST_ALLOW_NOT_PORTED: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: zen-test-win-x86_64
+          path: zen-test-bin
+      - name: Run zen tests
+        run: bash Tests/zen/run.sh

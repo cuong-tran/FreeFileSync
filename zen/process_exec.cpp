@@ -10,6 +10,7 @@
 #include "file_io.h"
 
 #include "build_info.h"
+#if !defined ZEN_WIN //Windows: zen/process_exec_win.cpp
     #include <unistd.h> //fork, pipe
     #include <sys/wait.h> //waitpid
     #include <fcntl.h>
@@ -311,5 +312,4 @@ void zen::openWithDefaultApp(const Zstring& itemPath) //throw FileError
     catch (SysErrorTimeOut&) {} //child process not failed yet => probably fine :>
     catch (const SysError& e) { throw FileError(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(itemPath)), e.toString()); }
 }
-
-
+#endif

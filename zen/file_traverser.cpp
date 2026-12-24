@@ -9,6 +9,7 @@
 #include "file_access.h"
 
 
+#if !defined ZEN_WIN //Windows: zen/file_traverser_win.cpp
     #include <sys/stat.h>
     #include <dirent.h>
 
@@ -77,3 +78,4 @@ void zen::traverseFolder(const Zstring& dirPath,
         }
     }
 }
+#endif

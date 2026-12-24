@@ -11,11 +11,14 @@
 // - NOT_PORTED_YET_TEST_CASE(name, feature): stands in for a test whose zen feature has no implementation on this platform yet
 //   (#if'ed per platform around the real TEST_CASE); counted and listed at the end, and the run fails because of it unless
 //   ZEN_TEST_ALLOW_NOT_PORTED=1 is set. Only for features a porting step has still to deliver, never to hide a failing test.
+// - wineLacks(feature): Windows only: true under Wine for a Windows feature Wine doesn't implement (the test skips that part;
+//   counted and listed at the end); false on real Windows, where the part must pass. Never for zen bugs.
 //
 // Test code must stay portable: use std::filesystem or zen APIs only, and branch on ZEN_LINUX/ZEN_MAC/ZEN_WIN (zen/build_info.h)
 // where the expected behavior legitimately differs, with a comment.
 #pragma once
 
+#include <algorithm> //std::replace
 #include <chrono>
 #include <cstdlib> //getenv
 #include <filesystem>
@@ -27,6 +30,7 @@
 #include <zen/build_info.h>
 #include <zen/file_error.h>
 #include <zen/file_path.h>
+#include <zen/sys_version.h> //Wine detection: getOsVersion()
 
 
 namespace zentest
@@ -55,6 +59,7 @@ inline int checkCount      = 0;
 inline int failureCount    = 0;
 inline int knownIssueCount = 0;
 inline std::vector<std::string> notPortedTests; //"<test>: <feature>"
+inline std::vector<std::string> wineLimitations; //Windows features a test skipped under Wine
 
 
 inline void reportFailure(const char* file, int line, const std::string& what)
@@ -102,13 +107,52 @@ std::string toPrintable(const std::optional<T>& val) { return val ? toPrintable(
 
 inline std::filesystem::path toPath(const Zstring& str) //Zstring is UTF-8 on all platforms
 {
+#ifdef ZEN_WIN
+    /*  Windows: absolute paths with the "\\?\" prefix, as zen passes them to Win32 (toWinApiPath()): without it Win32 cuts trailing
+        blanks and dots from names and stops at MAX_PATH, so the cross-check would look at another item than zen. Done here
+        instead of calling toWinApiPath(): zen_test_fallback links the test runner without zen/file_path.cpp  */
+    std::wstring pathW = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(str.c_str()), str.size())).wstring();
+    const bool drivePath = pathW.size() >= 3 && pathW[1] == L':' && (pathW[2] == L'\\' || pathW[2] == L'/');
+    const bool uncPath   = pathW.size() >= 3 && pathW[0] == L'\\' && pathW[1] == L'\\' && pathW[2] != L'?' && pathW[2] != L'.';
+    if (drivePath || uncPath)
+    {
+        std::replace(pathW.begin(), pathW.end(), L'/', L'\\');
+        if (!pathW.contains(L"\\.\\") && !pathW.contains(L"\\..\\") && !pathW.ends_with(L"\\.") && !pathW.ends_with(L"\\.."))
+            pathW = drivePath ? LR"(\\?\)" + pathW : LR"(\\?\UNC\)" + pathW.substr(2);
+    }
+    return std::filesystem::path(pathW);
+#else
     return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(str.c_str()), str.size()));
+#endif
 }
 
 inline Zstring toZ(const std::filesystem::path& path)
 {
-    const std::u8string str = path.u8string();
+    std::u8string str = path.u8string();
+#ifdef ZEN_WIN //zen's paths have no "\\?\" prefix (see toPath())
+    if (str.starts_with(u8R"(\\?\UNC\)"))
+        str = u8R"(\\)" + str.substr(8);
+    else if (str.starts_with(u8R"(\\?\)") && str.size() >= 6 && str[5] == u8':')
+        str.erase(0, 4);
+#endif
     return Zstring(reinterpret_cast<const char*>(str.data()), str.size());
+}
+
+//Windows only: a Windows feature Wine (9.0, the CI's second Windows device) doesn't implement: e.g. CreateSymbolicLinkW() is a
+//stub that reports success and creates nothing. Under Wine the caller skips that part of the test (listed at the end); on
+//Windows this returns false, so the part runs and must pass
+inline bool wineLacks([[maybe_unused]] const std::string& feature)
+{
+#ifdef ZEN_WIN
+    static const bool onWine = zen::contains(zen::getOsVersion().osName, L"(Wine "); //sys_version.cpp names Wine and its version
+    if (onWine)
+    {
+        wineLimitations.push_back(feature);
+        std::cout << "   SKIPPED under Wine: " << feature << std::endl;
+        return true;
+    }
+#endif
+    return false;
 }
 
 inline void writeFile(const Zstring& filePath, const std::string& content)

@@ -69,3 +69,8 @@ else ifeq ($(TARGET_OS),mac)
 else
     $(error TARGET_OS must be "linux" or "mac", not "$(TARGET_OS)")
 endif
+
+#Windows (M4 of docs/PORTING_PLAN.md; the makefiles' Windows block follows in step 4): the macros every Windows compile needs before
+#any system header is read: the Windows 10 API level (mingw-w64 defaults to Windows 7), the Unicode ("W") Win32 functions, no
+#min/max macros from windows.h. Defined once, here: Tests/zen/run.sh and .github/build/windows-report.sh read this line.
+winTargetFlags := -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DNTDDI_VERSION=0x0A000000 -DUNICODE -D_UNICODE -DNOMINMAX
