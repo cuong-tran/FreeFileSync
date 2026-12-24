@@ -654,33 +654,36 @@ class NativeFileSystem : public AbstractFileSystem
 public:
     explicit NativeFileSystem(const Zstring& rootPath) : rootPath_(rootPath) {}
 
+#if defined ZEN_WIN
+    /*  the path for every access: "file:x", a valid name on a server or in a ZIP archive, is the alternate data stream "x" of "file", and
+        "file::$DATA" the file itself => creating, overwriting or deleting such an item would hit another one! (other invalid characters just fail)
+        no drive letter in AfsPath: relative to the root folder                                                                             */
+    Zstring getNativePath(const AfsPath& itemPath) const //throw FileError
+    {
+        if (contains(itemPath.value, Zstr(':')))
+            throw FileError(replaceCpy(_("Cannot read file attributes of %x."), L"%x", fmtPath(getNativePathUnchecked(itemPath))),
+                            L"The character \":\" is not allowed in item names on Windows.");
+        return getNativePathUnchecked(itemPath);
+    }
+
+    Zstring getNativePathUnchecked(const AfsPath& itemPath) const { return isNullFileSystem() ? Zstring{} : appendPath(rootPath_, itemPath.value); } //for display only
+#else
     Zstring getNativePath(const AfsPath& itemPath) const { return isNullFileSystem() ? Zstring{} : appendPath(rootPath_, itemPath.value); }
+    Zstring getNativePathUnchecked(const AfsPath& itemPath) const { return getNativePath(itemPath); }
+#endif
 
 private:
-    //for items to be created
-    static Zstring getNativeTargetPath(const AbstractPath& targetPath) //throw FileError
-    {
-        const Zstring targetPathNative = static_cast<const NativeFileSystem&>(targetPath.afsDevice.ref()).getNativePath(targetPath.afsPath);
-#if defined ZEN_WIN
-        //"file:x" (a valid name on a server or in a ZIP archive) would silently create the alternate data stream "x" of "file"; other invalid characters just fail
-        if (contains(targetPath.afsPath.value, Zstr(':'))) //relative to the root folder: no drive letter
-            throw FileError(replaceCpy(_("Cannot write file %x."), L"%x", fmtPath(targetPathNative)), L"The character \":\" is not allowed in item names on Windows.");
-#endif
-        return targetPathNative;
-    }
-    Zstring getNativeTargetPath(const AfsPath& targetPath) const { return getNativeTargetPath(AbstractPath(makeSharedRef<NativeFileSystem>(rootPath_), targetPath)); } //throw FileError
-
-    Zstring getInitPathPhrase(const AfsPath& itemPath) const override { return makePathPhrase(getNativePath(itemPath)); }
+    Zstring getInitPathPhrase(const AfsPath& itemPath) const override { return makePathPhrase(getNativePathUnchecked(itemPath)); }
 
     std::vector<Zstring> getPathPhraseAliases(const AfsPath& itemPath) const override
     {
         if (isNullFileSystem())
             return {};
 
-        return ::getPathPhraseAliases(getNativePath(itemPath));
+        return ::getPathPhraseAliases(getNativePathUnchecked(itemPath));
     }
 
-    std::wstring getDisplayPath(const AfsPath& itemPath) const override { return utfTo<std::wstring>(getNativePath(itemPath)); }
+    std::wstring getDisplayPath(const AfsPath& itemPath) const override { return utfTo<std::wstring>(getNativePathUnchecked(itemPath)); }
 
     bool isNullFileSystem() const override { return rootPath_.empty(); }
 
@@ -724,7 +727,7 @@ private:
     void createFolderPlain(const AfsPath& folderPath) const override //throw FileError
     {
         initComForThread(); //throw FileError
-        createDirectory(getNativeTargetPath(folderPath)); //throw FileError, ErrorTargetExisting
+        createDirectory(getNativePath(folderPath)); //throw FileError, ErrorTargetExisting
     }
 
     void removeFilePlain(const AfsPath& filePath) const override //throw FileError
@@ -803,7 +806,7 @@ private:
                                                       std::optional<time_t> modTime) const override
     {
         initComForThread(); //throw FileError
-        return std::make_unique<OutputStreamNative>(getNativeTargetPath(filePath), streamSize, modTime); //throw FileError, ErrorTargetExisting
+        return std::make_unique<OutputStreamNative>(getNativePath(filePath), streamSize, modTime); //throw FileError, ErrorTargetExisting
     }
 
     //----------------------------------------------------------------------------------------------------------------
@@ -813,7 +816,11 @@ private:
 
         std::vector<std::pair<Zstring, std::shared_ptr<TraverserCallback>>> initialWorkItems;
         for (const auto& [folderPath, cb] : workload)
+#if defined ZEN_WIN
+            tryReportingDirError([&, &folderPath2 = folderPath, &cb2 = cb] { initialWorkItems.emplace_back(getNativePath(folderPath2) /*throw FileError*/, cb2); }, *cb); //throw X
+#else
             initialWorkItems.emplace_back(getNativePath(folderPath), cb);
+#endif
 
         traverseFolderRecursiveNative(initialWorkItems, parallelOps); //throw X
     }
@@ -825,7 +832,7 @@ private:
     FileCopyResult copyFileForSameAfsType(const AfsPath& sourcePath, const StreamAttributes& sourceAttr, //throw FileError, ErrorFileLocked, X
                                           const AbstractPath& targetPath, bool copyFilePermissions, const IoCallback& notifyUnbufferedIO /*throw X*/) const override
     {
-        const Zstring nativePathTarget = getNativeTargetPath(targetPath); //throw FileError
+        const Zstring nativePathTarget = static_cast<const NativeFileSystem&>(targetPath.afsDevice.ref()).getNativePath(targetPath.afsPath);
 
         initComForThread(); //throw FileError
 
@@ -855,7 +862,7 @@ private:
         initComForThread(); //throw FileError
 
         const Zstring& sourcePathNative = getNativePath(sourcePath);
-        const Zstring& targetPathNative = getNativeTargetPath(targetPath); //throw FileError
+        const Zstring& targetPathNative = static_cast<const NativeFileSystem&>(targetPath.afsDevice.ref()).getNativePath(targetPath.afsPath);
 
         zen::createDirectory(targetPathNative); //throw FileError, ErrorTargetExisting
 
@@ -872,7 +879,7 @@ private:
     //already existing: fail
     void copySymlinkForSameAfsType(const AfsPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions) const override //throw FileError
     {
-        const Zstring targetPathNative = getNativeTargetPath(targetPath); //throw FileError
+        const Zstring targetPathNative = static_cast<const NativeFileSystem&>(targetPath.afsDevice.ref()).getNativePath(targetPath.afsPath);
 
         initComForThread(); //throw FileError
         zen::copySymlink(getNativePath(sourcePath), targetPathNative); //throw FileError
@@ -894,7 +901,7 @@ private:
             throw ErrorMoveUnsupported(generateMoveErrorMsg(pathFrom, pathTo), _("Operation not supported between different devices."));
 
         initComForThread(); //throw FileError
-        const Zstring nativePathTarget = getNativeTargetPath(pathTo); //throw FileError
+        const Zstring nativePathTarget = static_cast<const NativeFileSystem&>(pathTo.afsDevice.ref()).getNativePath(pathTo.afsPath);
 
         zen::moveAndRenameItem(getNativePath(pathFrom), nativePathTarget, false /*replaceExisting*/); //throw FileError, ErrorTargetExisting, ErrorMoveUnsupported
         //may fail with ERROR_ALREADY_EXISTS despite previously existing file already deleted
@@ -969,6 +976,9 @@ void RecycleSessionNative::moveToRecycleBin(const AbstractPath& itemPath, const 
     if (itemPathNative.empty())
         throw std::logic_error(std::string(__FILE__) + '[' + numberTo<std::string>(__LINE__) + "] Contract violation!");
 
+#if defined ZEN_WIN
+    static_cast<const NativeFileSystem&>(itemPath.afsDevice.ref()).getNativePath(itemPath.afsPath); //throw FileError: check the item name
+#endif
     zen::moveToRecycleBin(itemPathNative); //throw FileError, RecycleBinUnavailable
 }
 
@@ -1017,6 +1027,6 @@ AbstractPath fff::createItemPathNativeNoFormatting(const Zstring& nativePath) //
 Zstring fff::getNativeItemPath(const AbstractPath& itemPath)
 {
     if (const auto nativeDevice = dynamic_cast<const NativeFileSystem*>(&itemPath.afsDevice.ref()))
-        return nativeDevice->getNativePath(itemPath.afsPath);
+        return nativeDevice->getNativePathUnchecked(itemPath.afsPath);
     return {};
 }
