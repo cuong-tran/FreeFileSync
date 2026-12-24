@@ -112,17 +112,6 @@ bool isSameItem(const BY_HANDLE_FILE_INFORMATION& lhs, const BY_HANDLE_FILE_INFO
 }
 
 
-bool itemExists(const std::wstring& pathApi) //throw SysError
-{
-    if (::GetFileAttributesW(pathApi.c_str()) != INVALID_FILE_ATTRIBUTES)
-        return true;
-    if (const DWORD ec = ::GetLastError();
-        ec != ERROR_FILE_NOT_FOUND && ec != ERROR_PATH_NOT_FOUND)
-        throw SysError(formatSystemError("GetFileAttributes", ec));
-    return false;
-}
-
-
 void getShellItem(const Zstring& itemPath, ComPtr<IShellItem>& shellItem) //throw SysError
 {
     //the shell takes no "\\?\" prefix
@@ -472,8 +461,8 @@ Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& tes
     try
     {
         const std::wstring itemPathApi = toWinApiPath(itemPath);
-        if (!itemExists(itemPathApi)) //throw SysError
-            throw SysError(formatSystemError("GetFileAttributes", static_cast<ErrorCode>(ERROR_FILE_NOT_FOUND)));
+        if (::GetFileAttributesW(itemPathApi.c_str()) == INVALID_FILE_ATTRIBUTES) //e.g. missing
+            THROW_LAST_SYS_ERROR("GetFileAttributes");
 
         ComPtr<IShellItem> shellItem;
         getShellItem(itemPath, shellItem); //throw SysError
@@ -519,19 +508,21 @@ Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& tes
         {
             try
             {
-                if (!itemExists(itemPathApi)) //throw SysError
+                if (!getItemTypeIfExists(itemPath)) //throw FileError; "not found" may also mean that the whole drive is gone: checks parent folders, too
                     return false;
                 //or is it a new item with the same name, made by another program? (FAT may give it the file ID of the old one: not recognized)
                 const std::optional<BY_HANDLE_FILE_INFORMATION> itemInfoNow = getItemInfo(itemPathApi);
                 return !itemInfo || !itemInfoNow || isSameItem(*itemInfo, *itemInfoNow);
             }
-            catch (const SysError& e) //e.g. network connection lost, or a deletion that is still pending
+            catch (const FileError& e) //e.g. network connection lost, drive removed, or a deletion that is still pending
             {
-                reportLoss(FileError(errorMsg, L"It is not known if the item still exists or was deleted permanently.\n" + e.toString())); //throw FileError
+                if (sink.recycleBinMissing || sink.checkError) //the shell was told to cancel: more important is why
+                    return true;
+                reportLoss(FileError(errorMsg, L"It is not known if the item still exists or was deleted permanently.\n" + replaceCpy(e.toString(), L"\n\n", L"\n"))); //throw FileError
             }
         }();
         if (!itemStillThere)
-            reportLoss(ErrorDeletedPermanently(errorMsg, L"The item is gone, but it is not in the recycle bin: it was deleted permanently.")); //throw ErrorDeletedPermanently
+            reportLoss(ErrorDeletedPermanently(errorMsg, L"The item is gone, but it is not in the recycle bin: it was deleted permanently, or removed by another program.")); //throw ErrorDeletedPermanently
 
         if (sink.partsDeleted || testOptions.pretendPartsDeleted)
             reportLoss(FileError(errorMsg, L"Parts of the folder were deleted permanently.")); //throw FileError
