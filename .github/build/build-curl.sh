@@ -42,6 +42,8 @@ elif [ "$FFS_TARGET" = win-x86_64 ]; then
     # CURLOPT_CAINFO (libcurl/curl_wrap.cpp, for Google Drive), is searched in addition and covers that gap, so the Windows
     # package has to keep shipping it. No CA bundle path of the build machine is compiled in.
     # Schannel, WinIDN and LDAP (wldap32) stay off, so that every platform uses OpenSSL and libidn2.
+    # --enable-windows-unicode: libcurl takes host names and file paths as UTF-8, which is what zen passes; otherwise as text in
+    # the system's code page, and international host names fail with CURLE_URL_MALFORMAT.
     # PKG_CONFIG with --static: configure's link tests need the libraries' private dependencies (the static libcrypto needs
     # ws2_32, gdi32 and crypt32; libssh2 needs libcrypto and zlib), which plain "pkg-config --libs" leaves out.
     PKG_CONFIG="pkg-config --static" "$SOURCE_DIR/$NAME/configure" \
@@ -54,6 +56,7 @@ elif [ "$FFS_TARGET" = win-x86_64 ]; then
         --without-ca-fallback \
         --without-schannel \
         --without-winidn \
+        --enable-windows-unicode \
         --with-libssh2="$INSTALL_DIR" \
         --with-libidn2="$INSTALL_DIR" \
         --with-zlib="$INSTALL_DIR" \

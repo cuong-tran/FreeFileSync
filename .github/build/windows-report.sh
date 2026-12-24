@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Reports and checks for the Windows port (FFS_TARGET=win-x86_64), run by the Windows build workflow on a Linux host with the
 # llvm-mingw toolchain from fetch-llvm-mingw.sh. "toolchain" is informational and never fails; "zen-compile" is the work list
-# of the port and fails while a zen/ file doesn't compile; "check-exe" builds the toolchain check program.
+# of the port and fails while a zen/ file doesn't compile; "check-exe" builds the toolchain check program, "net-check-exe" the
+# one for zen's network code.
 #
 # Usage: windows-report.sh toolchain
 #            Compiler, C++ library and mingw-w64 versions, the Windows version and C runtime the headers target, which of
@@ -15,6 +16,9 @@
 #        windows-report.sh check-exe <deps prefix> <output.exe>
 #            Builds .github/build/windows-check.cpp, a console program that links all libraries in the prefix statically
 #            and checks at run time that they and the C++ library work (see the file); run it under Wine or on Windows.
+#        windows-report.sh net-check-exe <deps prefix> <output.exe>
+#            Builds .github/build/windows-net-check.cpp with the zen/ files it needs: checks zen's sockets, HTTP and OpenSSL code
+#            at run time.
 #
 # The toolchain is the one fetch-llvm-mingw.sh unpacks into the work area (FFS_LLVM_MINGW, FFS_BUILD_DIR as in common.sh,
 # which is read, not sourced: sourcing takes the build locks); CXX overrides the compiler.
@@ -247,22 +251,9 @@ zen_compile() {
     [ ${#failed[@]} -eq 0 ]
 }
 
-check_exe() {
-    local prefix="${1:?usage: windows-report.sh check-exe <deps prefix> <output.exe>}" out="${2:?usage: windows-report.sh check-exe <deps prefix> <output.exe>}"
-    local std cflags libs wxFlags wxLibs
-    std="$(std_flag)"
-    export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig"
-    cflags="$(pkg-config --cflags libcurl libssh2 libidn2 openssl zlib)" || return 1
-    libs="$(pkg-config --static --libs libcurl libssh2 libidn2 openssl zlib)" || return 1
-    wxFlags="$("$prefix/bin/wx-config" --cxxflags base,core)" || return 1
-    # a console program: without wx-config's GUI subsystem flags, so that its output reaches the console and pipes
-    wxLibs="$("$prefix/bin/wx-config" --libs base,core | sed -E 's/(^| )-mwindows( |$)/ /g; s/-Wl,--subsystem,windows//g')" || return 1
-    echo "cflags: $cflags $wxFlags"
-    echo "libs: $libs $wxLibs"
-    # shellcheck disable=SC2086 # the flags are word lists
-    "$CXX" "${WIN_TARGET_FLAGS[@]}" "$std" -O2 -Wall -static $cflags $wxFlags "$ROOT/.github/build/windows-check.cpp" -o "$out" $wxLibs $libs || return 1
-    "$HOST-strip" "$out"
-    ls -l "$out"
+# check_imports <exe>
+check_imports() {
+    local out="$1"
     # all DLLs it imports must be part of Windows (static C++ library, no libc++.dll or libwinpthread-1.dll); objdump's output
     # is captured first: "objdump | grep -q" could end objdump with SIGPIPE at the first match, which pipefail turns into "no match"
     local headers imports dll
@@ -282,9 +273,49 @@ check_exe() {
     fi
 }
 
+check_exe() {
+    local prefix="${1:?usage: windows-report.sh check-exe <deps prefix> <output.exe>}" out="${2:?usage: windows-report.sh check-exe <deps prefix> <output.exe>}"
+    local std cflags libs wxFlags wxLibs
+    std="$(std_flag)"
+    export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig"
+    cflags="$(pkg-config --cflags libcurl libssh2 libidn2 openssl zlib)" || return 1
+    libs="$(pkg-config --static --libs libcurl libssh2 libidn2 openssl zlib)" || return 1
+    wxFlags="$("$prefix/bin/wx-config" --cxxflags base,core)" || return 1
+    # a console program: without wx-config's GUI subsystem flags, so that its output reaches the console and pipes
+    wxLibs="$("$prefix/bin/wx-config" --libs base,core | sed -E 's/(^| )-mwindows( |$)/ /g; s/-Wl,--subsystem,windows//g')" || return 1
+    echo "cflags: $cflags $wxFlags"
+    echo "libs: $libs $wxLibs"
+    # shellcheck disable=SC2086 # the flags are word lists
+    "$CXX" "${WIN_TARGET_FLAGS[@]}" "$std" -O2 -Wall -static $cflags $wxFlags "$ROOT/.github/build/windows-check.cpp" -o "$out" $wxLibs $libs || return 1
+    "$HOST-strip" "$out"
+    ls -l "$out"
+    check_imports "$out"
+}
+
+net_check_exe() {
+    local prefix="${1:?usage: windows-report.sh net-check-exe <deps prefix> <output.exe>}" out="${2:?usage: windows-report.sh net-check-exe <deps prefix> <output.exe>}"
+    local std cflags libs name sources=()
+    std="$(std_flag)"
+    export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig"
+    cflags="$(pkg-config --cflags libcurl libssh2 libidn2 openssl zlib)" || return 1
+    libs="$(pkg-config --static --libs libcurl libssh2 libidn2 openssl zlib)" || return 1
+    for name in http open_ssl argon2 thread zstring sys_error sys_info sys_info_win sys_version file_access file_io file_io_win file_path \
+                file_traverser file_traverser_win resolve_path process_exec process_exec_win format_unit legacy_compiler; do
+        sources+=("$ROOT/zen/$name.cpp")
+    done
+    # -DNDEBUG like the makefiles' release builds: zen/stream_buffer.h doesn't compile with assert() (isLocked() is missing upstream)
+    # shellcheck disable=SC2086 # the flags are word lists
+    "$CXX" "${WIN_TARGET_FLAGS[@]}" "$std" -O1 -DNDEBUG -Wall -Wshadow -Wno-unused-function -static -I"$ROOT" -include zen/i18n.h -DWXINTL_NO_GETTEXT_MACRO $cflags \
+        "$ROOT/.github/build/windows-net-check.cpp" "$ROOT/libcurl/curl_wrap.cpp" "${sources[@]}" -o "$out" $libs -lole32 -luuid -lshell32 -lbcrypt || return 1
+    "$HOST-strip" "$out"
+    ls -l "$out"
+    check_imports "$out"
+}
+
 case "${1:-}" in
     toolchain)   toolchain_report; exit 0 ;;
     zen-compile) shift; zen_compile "$@"; exit ;;
     check-exe)   shift; check_exe "$@"; exit ;;
-    *)           echo "usage: windows-report.sh toolchain | zen-compile <deps prefix> | check-exe <deps prefix> <output.exe>" >&2; exit 2 ;;
+    net-check-exe) shift; net_check_exe "$@"; exit ;;
+    *)           echo "usage: windows-report.sh toolchain | zen-compile <deps prefix> | check-exe <deps prefix> <output.exe> | net-check-exe <deps prefix> <output.exe>" >&2; exit 2 ;;
 esac

@@ -1,14 +1,14 @@
 # Windows CI (M4 of docs/PORTING_PLAN.md): Windows x64 (UCRT) is cross-compiled on Linux with llvm-mingw (clang, lld, libc++),
 # tested under Wine on Linux and natively on GitHub's Windows runner. FreeFileSync itself does not build for Windows yet
-# (M4 step 2+); this workflow builds what it will need and shows how far zen/ is from compiling.
+# (M4 step 4+); this workflow builds what it will need, and zen/.
 #
 # - "Libraries": fetches the pinned llvm-mingw (.github/build/fetch-llvm-mingw.sh, checksummed) and builds zlib, OpenSSL,
 #   libssh2, libidn2, libcurl and wxWidgets (wxMSW) as static libraries with the .github/build scripts (FFS_TARGET=win-x86_64),
 #   cached like the Linux and macOS libraries; checks that every library holds x86-64 COFF objects only and no path of the
-#   build machine, and uploads the build log with a manifest. Then the informational toolchain report, the compile probe
-#   of zen/ for Windows (allowed to fail: its log ends with the work list of M4 step 2) and the toolchain check program
-#   (.github/build/windows-check.cpp, all libraries linked statically).
-# - "Wine": runs the check program under Ubuntu's Wine (.github/build/run-windows-check.sh), including an HTTPS request whose
+#   build machine, and uploads the build log with a manifest. Then the informational toolchain report, a compile of every
+#   zen/ source for Windows, the toolchain check program (.github/build/windows-check.cpp, all libraries linked statically) and
+#   the network check program (.github/build/windows-net-check.cpp: zen's sockets, HTTP and OpenSSL code).
+# - "Wine": runs the check programs under Ubuntu's Wine (.github/build/run-windows-check.sh), including an HTTPS request whose
 #   certificate must verify against the Windows certificate store (Wine's comes from the host's CA certificates) and one to a
 #   local TLS server with a self-signed certificate, which must be refused.
 # - "Windows": the same on windows-2025, natively.
@@ -151,11 +151,10 @@ jobs:
           archive: false
           if-no-files-found: ignore
 
-      # the compile probe of all of zen/ for Windows against the libraries: expected to fail until M4 step 2 ports zen/; its
-      # log ends with the work list (first error per file, missing headers, distinct errors)
-      - name: Compile zen (probe, allowed to fail)
+      # every zen/ source compiled for Windows against the libraries; a failure's log ends with a work list (first error per
+      # file, missing headers, distinct errors)
+      - name: Compile zen
         if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
-        continue-on-error: true
         run: |
           .github/build/windows-report.sh zen-compile "$PWD/.build/deps/win-x86_64" 2>&1 | tee zen-compile-win-x86_64.txt
           { echo '### zen/ for Windows'; echo '```'; sed -n '/^== [0-9]* compile, /,$p' zen-compile-win-x86_64.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -174,11 +173,18 @@ jobs:
         if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
         run: .github/build/windows-report.sh check-exe "$PWD/.build/deps/win-x86_64" windows-check.exe
 
-      - name: Upload the toolchain check program
+      # zen's sockets, HTTP and OpenSSL code on top of the libraries
+      - name: Build the network check program
+        if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
+        run: .github/build/windows-report.sh net-check-exe "$PWD/.build/deps/win-x86_64" windows-net-check.exe
+
+      - name: Upload the check programs
         uses: actions/upload-artifact@v7
         with:
           name: windows-check-x86_64
-          path: windows-check.exe
+          path: |
+            windows-check.exe
+            windows-net-check.exe
           if-no-files-found: error
 
   wine:
@@ -210,8 +216,8 @@ jobs:
       - name: Prepare the Wine prefix
         run: wineboot --init && wineserver --wait
 
-      - name: Run the toolchain check program
-        run: .github/build/run-windows-check.sh ./windows-check.exe wine
+      - name: Run the check programs
+        run: .github/build/run-windows-check.sh ./windows-check.exe ./windows-net-check.exe wine
 
   windows:
     name: Windows
@@ -229,5 +235,5 @@ jobs:
           name: windows-check-x86_64
 
       # the local TLS server is the openssl of Git for Windows, which comes with the runner image
-      - name: Run the toolchain check program
-        run: .github/build/run-windows-check.sh ./windows-check.exe
+      - name: Run the check programs
+        run: .github/build/run-windows-check.sh ./windows-check.exe ./windows-net-check.exe

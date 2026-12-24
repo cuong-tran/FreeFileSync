@@ -7,16 +7,17 @@
 
 #include "sys_error.h"
 
-#if defined ZEN_WIN
-    //Windows sockets (Winsock 2) come with M4 step 3 of docs/PORTING_PLAN.md; until then this header declares nothing on Windows,
-    //and its users (afs/sftp.cpp, afs/gdrive.cpp) are not built there yet
-#else
     #include <idn2.h>
+#if defined ZEN_WIN
+    #include <winsock2.h> //Winsock 2, not windows.h's old winsock.h (left out by WIN32_LEAN_AND_MEAN: win.h)
+    #include <ws2tcpip.h> //getaddrinfo
+#else
     #include <unistd.h> //close
     #include <signal.h>
     #include <sys/socket.h>
     #include <netinet/tcp.h> //TCP_NODELAY
     #include <netdb.h> //getaddrinfo
+#endif
 #if defined ZEN_MAC
     #include <fcntl.h> //FD_CLOEXEC
     #include "process_exec.h" //lockFdInheritance
@@ -24,6 +25,15 @@
 
 namespace zen
 {
+#if defined ZEN_WIN
+#define THROW_LAST_SYS_ERROR_WSA(functionName)                       \
+    do { const ErrorCode ecInternal = ::WSAGetLastError(); throw SysError(formatSystemError(functionName, ecInternal)); } while (false)
+
+
+//Winsock's EAI_* codes are WSA* error codes: "use of the gai_strerror functions to print error messages is not recommended", they are not thread-safe
+#define THROW_LAST_SYS_ERROR_GAI(rcGai) \
+    throw SysError(formatSystemError("getaddrinfo", static_cast<ErrorCode>(rcGai)))
+#else
 #define THROW_LAST_SYS_ERROR_WSA(functionName)                       \
     do { const ErrorCode ecInternal = getLastError(); throw SysError(formatSystemError(functionName, ecInternal)); } while (false)
 
@@ -68,16 +78,39 @@ std::wstring formatGaiErrorCode(int ec)
             return replaceCpy(_("Error code %x"), L"%x", numberTo<std::wstring>(ec));
     }
 }
+#endif
 
 //patch up socket portability:
+#if defined ZEN_WIN
+using SocketType = SOCKET;
+const SocketType invalidSocket = INVALID_SOCKET;
+inline void closeSocket(SocketType s) { ::closesocket(s); }
+#else
 using SocketType = int;
 const SocketType invalidSocket = -1;
 inline void closeSocket(SocketType s) { ::close(s); }
+#endif
 
 void setNonBlocking(SocketType socket, bool value); //throw SysError
 
 
 //Winsock needs to be initialized before calling any of these functions! (WSAStartup/WSACleanup)
+#if defined ZEN_WIN
+/*  Socket does it; code that calls Winsock without a zen::Socket (e.g. getaddrinfo(), a listening socket) has to call this first.
+    Once per process and without WSACleanup(): the last one would cancel the socket operations of all threads still running, and
+    Windows cleans up when the process ends. Libraries (libcurl, libssh2) count their own WSAStartup()/WSACleanup() pairs.        */
+inline
+void initWinsock() //throw SysError
+{
+    static const int rcStartup = []
+    {
+        WSADATA wsaData = {};
+        return ::WSAStartup(MAKEWORD(2, 2), &wsaData); //"returns the extended error code directly": no WSAGetLastError()
+    }();
+    if (rcStartup != 0)
+        throw SysError(formatSystemError("WSAStartup", static_cast<ErrorCode>(rcStartup)));
+}
+#endif
 
 
 
@@ -91,15 +124,25 @@ public:
         if (trimCpy(server).empty())
             throw SysError(_("Server name must not be empty."));
 
+#if defined ZEN_WIN //no SIGPIPE on Windows
+        initWinsock(); //throw SysError
+#else
     //verify that ::signal(SIGPIPE, SIG_IGN) was set globally for this process
     // => better alternative to ::send(..., MSG_NOSIGNAL) on Linux and ::setsockopt(SO_NOSIGPIPE) on macOS
    [[maybe_unused]] struct sigaction act{};
     assert(::sigaction(SIGPIPE, nullptr, &act) == 0 && act.sa_handler == SIG_IGN);
+#endif
 
         Zstring nodeName = server; //macOS supports IDN out of the box, it seems :) - unlike Linux:
         if (!isAsciiString(server))
         {
             char* punyEncoded = nullptr;
+#if defined ZEN_WIN //idn2_lookup_ul() expects the locale's encoding, which is not UTF-8 on Windows
+            const auto idn2_lookup_ul = [](const char* src, char** lookupname, int flags)
+            {
+                return ::idn2_lookup_u8(reinterpret_cast<const uint8_t*>(src), reinterpret_cast<uint8_t**>(lookupname), flags);
+            };
+#endif
             int rc = idn2_lookup_ul(server.c_str(), &punyEncoded, IDN2_NFC_INPUT | IDN2_NONTRANSITIONAL); //follow libcurl/src/lib/idn.c
             if (rc != IDN2_OK)
                 rc = idn2_lookup_ul(server.c_str(), &punyEncoded, IDN2_TRANSITIONAL); //fallback to TR46 Transitional mode for better IDNA2003 compatibility
@@ -146,6 +189,19 @@ public:
             int noSigPipe = 1;
             if (::setsockopt(testSocket, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe)) != 0)
                 THROW_LAST_SYS_ERROR_WSA("setsockopt(SO_NOSIGPIPE)");
+#elif defined ZEN_WIN
+            //a socket handle is inheritable by default; with WSA_FLAG_NO_HANDLE_INHERIT it never is => no lockFdInheritance() needed
+            SocketType testSocket = ::WSASocketW(ai.ai_family,    //int af
+                                                 ai.ai_socktype,  //int type
+                                                 ai.ai_protocol,  //int protocol
+                                                 nullptr,         //LPWSAPROTOCOL_INFOW lpProtocolInfo
+                                                 0,               //GROUP g
+                                                 WSA_FLAG_OVERLAPPED /*like socket()*/ | WSA_FLAG_NO_HANDLE_INHERIT); //DWORD dwFlags
+            if (testSocket == invalidSocket)
+                THROW_LAST_SYS_ERROR_WSA("WSASocket");
+            ZEN_ON_SCOPE_FAIL(closeSocket(testSocket));
+
+            setNonBlocking(testSocket, true); //throw SysError
 #else
             SocketType testSocket = ::socket(ai.ai_family,    //int socket_family
                                              SOCK_CLOEXEC | SOCK_NONBLOCK |
@@ -158,8 +214,13 @@ public:
 
             if (::connect(testSocket, ai.ai_addr, static_cast<int>(ai.ai_addrlen)) != 0) //0 or SOCKET_ERROR(-1)
             {
+#if defined ZEN_WIN
+                if (::WSAGetLastError() != WSAEWOULDBLOCK)
+                    THROW_LAST_SYS_ERROR_WSA("connect");
+#else
                 if (errno != EINPROGRESS)
                     THROW_LAST_SYS_ERROR_WSA("connect");
+#endif
 
                 fd_set writefds{};
                 fd_set exceptfds{}; //mostly only relevant for connect()
@@ -169,7 +230,11 @@ public:
                 /*const*/ timeval tv{.tv_sec = timeoutSec};
 
                 const int rv = ::select(
+#if defined ZEN_WIN
+                                   0,              //int nfds: "ignored"
+#else
                                    testSocket + 1, //int nfds = "highest-numbered file descriptor in any of the three sets, plus 1"
+#endif
                                    nullptr,       //fd_set* readfds
                                    &writefds,     //fd_set* writefds
                                    &exceptfds,    //fd_set* exceptfds
@@ -178,7 +243,11 @@ public:
                     THROW_LAST_SYS_ERROR_WSA("select");
 
                 if (rv == 0) //time-out!
+#if defined ZEN_WIN
+                    throw SysError(formatSystemError("select, " + utfTo<std::string>(_P("1 sec", "%x sec", timeoutSec)), static_cast<ErrorCode>(WSAETIMEDOUT)));
+#else
                     throw SysError(formatSystemError("select, " + utfTo<std::string>(_P("1 sec", "%x sec", timeoutSec)), ETIMEDOUT));
+#endif
                 int error = 0;
                 socklen_t optLen = sizeof(error);
                 if (::getsockopt(testSocket, //[in]      SOCKET s
@@ -255,8 +324,13 @@ size_t tryReadSocket(SocketType socket, void* buffer, size_t bytesToRead) //thro
                                static_cast<char*>(buffer),    //_Out_ char*  buf
                                static_cast<int>(bytesToRead), //_In_  int    len
                                0);                            //_In_  int    flags
+#if defined ZEN_WIN
+        if (bytesReceived >= 0 || ::WSAGetLastError() != WSAEINTR)
+            break;
+#else
         if (bytesReceived >= 0 || errno != EINTR)
             break;
+#endif
     }
     if (bytesReceived < 0)
         THROW_LAST_SYS_ERROR_WSA("recv");
@@ -279,8 +353,13 @@ size_t tryWriteSocket(SocketType socket, const void* buffer, size_t bytesToWrite
                               static_cast<const char*>(buffer), //_In_ const char*  buf
                               static_cast<int>(bytesToWrite),   //_In_       int    len
                               0);                               //_In_       int    flags
+#if defined ZEN_WIN
+        if (bytesWritten >= 0 || ::WSAGetLastError() != WSAEINTR)
+            break;
+#else
         if (bytesWritten >= 0 || errno != EINTR)
             break;
+#endif
     }
     if (bytesWritten < 0)
         THROW_LAST_SYS_ERROR_WSA("send");
@@ -299,14 +378,24 @@ size_t tryWriteSocket(SocketType socket, const void* buffer, size_t bytesToWrite
 inline
 void shutdownSocketSend(SocketType socket) //throw SysError
 {
+#if defined ZEN_WIN
+    if (::shutdown(socket, SD_SEND) != 0)
+        THROW_LAST_SYS_ERROR_WSA("shutdown");
+#else
     if (::shutdown(socket, SHUT_WR) != 0)
         THROW_LAST_SYS_ERROR_WSA("shutdown");
+#endif
 }
 
 
 inline
 void setNonBlocking(SocketType socket, bool nonBlocking) //throw SysError
 {
+#if defined ZEN_WIN
+    u_long mode = nonBlocking ? 1 : 0;
+    if (::ioctlsocket(socket, FIONBIO, &mode) != 0)
+        THROW_LAST_SYS_ERROR_WSA(nonBlocking ? "ioctlsocket(FIONBIO, 1)" : "ioctlsocket(FIONBIO, 0)");
+#else
     int flags = ::fcntl(socket, F_GETFL);
     if (flags == -1)
         THROW_LAST_SYS_ERROR("fcntl(F_GETFL)");
@@ -318,6 +407,6 @@ void setNonBlocking(SocketType socket, bool nonBlocking) //throw SysError
 
     if (::fcntl(socket, F_SETFL, flags) != 0)
         THROW_LAST_SYS_ERROR(nonBlocking ? "fcntl(F_SETFL, O_NONBLOCK)" : "fcntl(F_SETFL, ~O_NONBLOCK)");
-}
-}
 #endif
+}
+}
