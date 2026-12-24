@@ -261,10 +261,20 @@ kept_reports() # <name> <app>: number of envelopes and crash dumps kept for a la
     find "$db/cache" "$db/pending" -type f \( -name '*.envelope' -o -name '*.dmp' \) 2>/dev/null | wc -l
 }
 
-# In every GlobalSettings.xml written here: the last update check was just now, so the main window doesn't ask freefilesync.org.
-# Without it, a first start checks, and once upstream has a newer release than these sources the "... is available!" dialog
-# opens over the main window and takes the keyboard input meant for it (as sync_test --write-global does for the Mac checks).
-LAST_CHECK="    <LastOnlineCheck>$(date +%s)</LastOnlineCheck>"
+# No start on Linux may have an update check due: the main window would ask freefilesync.org, and once upstream has a newer
+# release than these sources the "... is available!" dialog opens over it and takes the keyboard input meant for it. So every
+# GlobalSettings.xml written here records a check made just now (as sync_test --write-global does for the Mac checks), which
+# found this version: without a version the main window claims that a newer one is available.
+LAST_CHECK="    <LastOnlineCheck>$(date +%s)</LastOnlineCheck>
+    <LastOnlineVersion>$VERSION</LastOnlineVersion>"
+
+# checked_only <file>: a GlobalSettings.xml with that update check and nothing else, for a start that would have no settings
+checked_only()
+{
+    mkdir -p "$(dirname "$1")"
+    printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<FreeFileSync XmlType="GLOBAL" XmlFormat="28">' \
+        "$LAST_CHECK" '</FreeFileSync>' > "$1"
+}
 
 # settings <name> <true|false>: GlobalSettings.xml with this answer to the first-start notice. RealTimeSync needs Language
 # and ColorTheme as well (it ignores a file without them); FreeFileSync takes defaults for the other settings. The welcome
@@ -439,7 +449,10 @@ start_check()
     if [ "$OS" = Darwin ]; then
         WAIT_SECONDS=30 "$ROOT/.github/build/check-mac-app-starts.sh" "${1%/Contents/MacOS/*}" '^FreeFileSync [0-9.]+ ' "$WORK/$2.png"
     else
-        WAIT_SECONDS=30 "$ROOT/.github/build/check-app-starts.sh" "$1" '^FreeFileSync [0-9.]+ '
+        # the check's HOME is empty: XDG_CONFIG_HOME, which the app prefers, gives it a config folder of the scenario's own
+        checked_only "$WORK/$2/home/.config/FreeFileSync/GlobalSettings.xml"
+        [ "${#RUN_AS[@]}" -eq 0 ] || chown -R nobody: "$WORK/$2"
+        XDG_CONFIG_HOME="$WORK/$2/home/.config" WAIT_SECONDS=30 "$ROOT/.github/build/check-app-starts.sh" "$1" '^FreeFileSync [0-9.]+ '
     fi
 }
 if FFS_NO_CRASH_REPORT=1 FFS_TEST_CRASH=segv start_check "$FFS" "$name" > "$WORK/$name/check.log" 2>&1 &&
@@ -458,6 +471,10 @@ kept_test() # <name> <answer: true|false>
     local name="$1" answer="$2"
     start_server "$name"
     new_home "$name" >/dev/null
+    if [ "$OS" != Darwin ]; then # no answer to the notice stored, as without a file
+        checked_only "$(cfg_dir "$WORK/$name/home")/GlobalSettings.xml"
+        [ "${#RUN_AS[@]}" -eq 0 ] || chown -R nobody: "$WORK/$name"
+    fi
     has_kept_envelope() { [ -n "$(find "$(database "$1" FreeFileSync)/cache" -name '*.envelope' 2>/dev/null)" ]; }
     # (stopped with SIGKILL: the envelope is on disk then; see run_app)
     STOP_SIGNAL=KILL STOP_WHEN=has_kept_envelope run_app "$name" "$FFS" FFS_TEST_CRASH=internal-error
@@ -613,6 +630,7 @@ xdotool key --window "$w" shift+Tab; sleep 0.2; xdotool key --window "$w" space;
 import -window root "$OUT/notice.png" 2>/dev/null
 xdotool key --window "$w" Return
 for i in $(seq 1 100); do grep -q 'CrashReports Enabled="false"' "$HOME/.config/FreeFileSync/GlobalSettings.xml" && break; sleep 0.1; done
+grep -q 'CrashReports Enabled="false"' "$HOME/.config/FreeFileSync/GlobalSettings.xml" || { . "$XDUMP"; x_dump answer-not-stored; }
 cp "$HOME/.config/FreeFileSync/GlobalSettings.xml" "$OUT/settings-after-answer.xml"
 kill -0 $a 2>/dev/null && echo "A still running after the answer"
 # B: started now, crashes
@@ -631,11 +649,13 @@ if grep -q 'CrashReports Enabled="false"' "$WORK/$name/settings-after-answer.xml
 else
     fail "$name: answer in a running FreeFileSync not stored at once, or the second process sent a report: $(ls "$WORK/$name/received" | tr '\n' ' ')"
 fi
-# ...and a process without an answer of its own (another, missing GlobalSettings.xml) next to a recorded "send"
+# ...and a process without an answer of its own (another GlobalSettings.xml) next to a recorded "send"
 settings "$name" true
 send_recorded() { consent_is "$1" FreeFileSync 1; }
 STOP_WHEN=send_recorded run_app "$name" "$FFS" # applies "send": the shared database records it
 if consent_is "$name" FreeFileSync 1; then
+    checked_only "$WORK/$name/other/GlobalSettings.xml"
+    [ "${#RUN_AS[@]}" -eq 0 ] || chown -R nobody: "$WORK/$name"
     cat > "$WORK/$name/drive2.sh" <<'EOF'
 FFS_TEST_CRASH=segv "$FFS" "$OUT/other/GlobalSettings.xml" > "$OUT/c.log" 2>&1; echo "C exit $?"
 FFS_TEST_CRASH=internal-error timeout 5 "$FFS" "$OUT/other/GlobalSettings.xml" > "$OUT/d.log" 2>&1; echo "D exit $?"
