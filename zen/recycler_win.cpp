@@ -8,14 +8,11 @@
 #include "recycler.h"
 #include <exception>
 #include <functional>
-#include <mutex>
-#include <set>
 #include <thread>
 #include <system_error>
 #include "file_access.h"
 #include "file_traverser.h"
 #include "format_unit.h"
-#include "globals.h"
 #include "scope_guard.h"
 
 #if defined ZEN_WIN
@@ -37,7 +34,8 @@ using namespace zen;
             c) items inside of a folder: the shell can't recycle the folder as a whole => cancel
         2. FOF_WANTNUKEWARNING: the shell asks before it deletes for good. There is no flag for "no": DialogDecliner cancels
         3. afterwards: success only if the shell tells the item's new place in the recycle bin. What happened to an item that was not
-           recycled is looked up, not concluded: ErrorDeletedPermanently if it is gone
+           recycled is looked up, not concluded: ErrorDeletedPermanently if it is gone. Every loss also goes to logExtraError(), see
+           reportLoss()
 
     If the limit is not known, only 2. and 3. are left: 2. is documented, but tested on Windows Server 2025 only.
     Before anything else, getShellItem(): the path must mean the same item for the shell as for zen                                       */
@@ -361,7 +359,7 @@ class RecycleSink final : public IFileOperationProgressSink //lives on the stack
 public:
     explicit RecycleSink(const std::function<void()>& checkItem /*throw X*/) : checkItem_(checkItem) {} //called before the item is touched
 
-    std::exception_ptr checkError;         //from checkItem: the item was not touched
+    std::exception_ptr checkError;         //from checkItem: the shell was told to cancel
     bool recycleBinMissing = false;
     bool deletionCancelled = false;
     bool partsDeleted = false;             //items inside of a folder
@@ -450,40 +448,26 @@ private:
 };
 
 
-/*  Items that turned out to be deleted instead of recycled. If FreeFileSync tries again (automatically or by the user), the item is missing,
-    which it takes for "nothing left to do". Its log then has the first attempt as information, but no error => repeat the error          */
-class DeletedItems
+/*  The user must get to know that data is lost, or may be. An exception is not enough: if FreeFileSync tries again (automatically or by the
+    user), it logs the first attempt as information, and the second one finds nothing left to do, or recycles what is left. And errors of
+    a sync that is cancelled at this moment can get lost. The "extra log" is always merged into the sync log, as errors                 */
+template <class E>
+[[noreturn]] void reportLoss(const E& error) //throw E
 {
-public:
-    void insert(const Zstring& itemPath) { std::lock_guard dummy(lockPaths_); paths_.insert(itemPath); }
-    void erase (const Zstring& itemPath) { std::lock_guard dummy(lockPaths_); paths_.erase (itemPath); }
-    bool contains(const Zstring& itemPath) { std::lock_guard dummy(lockPaths_); return paths_.contains(itemPath); }
-
-private:
-    std::mutex lockPaths_;
-    std::set<Zstring, LessNativePath> paths_;
-};
-constinit Global<DeletedItems> globalDeletedItems;
-GLOBAL_RUN_ONCE(globalDeletedItems.set(std::make_unique<DeletedItems>()));
+    logExtraError(error.toString());
+    throw error;
+}
 
 
 Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& testOptions) //throw FileError, RecycleBinUnavailable, ErrorDeletedPermanently
 {
     //requires COM (single-threaded apartment)
     const std::wstring errorMsg = replaceCpy(_("Unable to move %x to the recycle bin."), L"%x", fmtPath(itemPath));
-    const std::wstring errorDeleted = L"The item is gone, but it is not in the recycle bin: it was deleted permanently.";
-    const auto deletedItems = globalDeletedItems.get();
     try
     {
         const std::wstring itemPathApi = toWinApiPath(itemPath);
         if (!itemExists(itemPathApi)) //throw SysError
-        {
-            if (deletedItems && deletedItems->contains(itemPath))
-                throw ErrorDeletedPermanently(errorMsg, errorDeleted);
             throw SysError(formatSystemError("GetFileAttributes", static_cast<ErrorCode>(ERROR_FILE_NOT_FOUND)));
-        }
-        if (deletedItems)
-            deletedItems->erase(itemPath);
 
         ComPtr<IShellItem> shellItem;
         getShellItem(itemPath, shellItem); //throw SysError
@@ -524,29 +508,32 @@ Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& tes
         if (sink.trashPath)
             return utfTo<Zstring>(*sink.trashPath);
 
-        //the item was not touched
+        //first of all: is the item still there? Even if the shell was told to cancel
+        const bool itemStillThere = [&]
+        {
+            try
+            {
+                if (!itemExists(itemPathApi)) //throw SysError
+                    return false;
+                //or is it a new item with the same name, made by another program? (FAT may give it the file ID of the old one: not recognized)
+                const std::optional<BY_HANDLE_FILE_INFORMATION> itemInfoNow = getItemInfo(itemPathApi);
+                return !itemInfo || !itemInfoNow || isSameItem(*itemInfo, *itemInfoNow);
+            }
+            catch (const SysError& e) //e.g. network connection lost, or a deletion that is still pending
+            {
+                reportLoss(FileError(errorMsg, L"It is not known if the item still exists or was deleted permanently.\n" + e.toString())); //throw FileError
+            }
+        }();
+        if (!itemStillThere)
+            reportLoss(ErrorDeletedPermanently(errorMsg, L"The item is gone, but it is not in the recycle bin: it was deleted permanently.")); //throw ErrorDeletedPermanently
+
+        if (sink.partsDeleted || testOptions.pretendPartsDeleted)
+            reportLoss(FileError(errorMsg, L"Parts of the folder were deleted permanently.")); //throw FileError
+
         if (sink.recycleBinMissing)
             throw RecycleBinUnavailable(replaceCpy(_("The recycle bin is not available for %x."), L"%x", fmtPath(itemPath)));
         if (sink.checkError)
             std::rethrow_exception(sink.checkError); //throw FileError, SysError
-
-        const bool itemStillThere = [&]
-        {
-            if (!itemExists(itemPathApi)) //throw SysError
-                return false;
-            //or is it a new item with the same name, made by another program?
-            const std::optional<BY_HANDLE_FILE_INFORMATION> itemInfoNow = getItemInfo(itemPathApi);
-            return !itemInfo || !itemInfoNow || isSameItem(*itemInfo, *itemInfoNow);
-        }();
-        if (!itemStillThere)
-        {
-            if (deletedItems)
-                deletedItems->insert(itemPath);
-            throw ErrorDeletedPermanently(errorMsg, errorDeleted);
-        }
-
-        if (sink.partsDeleted)
-            throw SysError(formatSystemError("IFileOperation::PerformOperations", L"", L"Only parts of the folder were deleted."));
 
         //*not* RecycleBinUnavailable: FreeFileSync deletes permanently then
         if (sink.deletionCancelled || DialogDecliner::dialogDeclined())

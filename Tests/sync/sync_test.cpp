@@ -138,6 +138,7 @@ RunResult runEngine(const SyncCfg& cfg, bool doSync)
 {
     RunResult result;
     RecordingCallback callback(result, cfg.autoRetryCount);
+    (void)fetchExtraLog(); //start empty
 
     const MainConfiguration mainCfg = toMainCfg(cfg);
     WarningDialogs warnings; //all warnings on: they end up in result.warnings
@@ -164,6 +165,9 @@ RunResult runEngine(const SyncCfg& cfg, bool doSync)
                     folderCmp,
                     warnings,
                     callback);
+
+    for (const LogEntry& entry : fetchExtraLog()) //like BatchStatusHandler::prepareResult(), GuiStatusHandler...
+        result.extraErrors.push_back(utfTo<std::string>(entry.message));
     return result;
 }
 }

@@ -43,6 +43,7 @@ struct RecycleTestOptions
 {
     bool checkSize = true;
     bool allowDestruction = false; //the shell deletes permanently without asking, if it can't recycle
+    bool pretendPartsDeleted = false; //as if the shell had deleted parts of a folder (it can't be made to)
     std::function<void()> onAfterShell; //called after the shell is done, before the result is checked
 };
 Zstring moveToRecycleBinTest(const Zstring& itemPath, const RecycleTestOptions& testOptions); //throw FileError, RecycleBinUnavailable, ErrorDeletedPermanently
