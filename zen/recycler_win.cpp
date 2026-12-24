@@ -264,6 +264,7 @@ std::optional<uint64_t> getRecycleBinLimit(const std::wstring& itemPathApi)
 }
 
 
+//stops counting as soon as "sizeLimit" is exceeded
 bool isLargerThan(const Zstring& itemPath, uint64_t sizeLimit) //throw FileError; including subfolders
 {
     switch (getItemType(itemPath)) //throw FileError
@@ -276,19 +277,26 @@ bool isLargerThan(const Zstring& itemPath, uint64_t sizeLimit) //throw FileError
             break;
     }
 
+    struct LimitExceeded {};
     uint64_t itemSize = 0;
-    auto traverse = [&](this const auto& self, const Zstring& folderPath) -> void //throw FileError
+    auto traverse = [&](this const auto& self, const Zstring& folderPath) -> void //throw FileError, LimitExceeded
     {
         traverseFolder(folderPath,
                        [&](const FileInfo& fi)
         {
             itemSize += fi.fileSize;
+            if (itemSize > sizeLimit)
+                throw LimitExceeded();
         },
-        [&](const FolderInfo& fi) { self(fi.fullPath); }, //throw FileError
-        [&](const SymlinkInfo&) {}); //throw FileError
+        [&](const FolderInfo& fi) { self(fi.fullPath); }, //throw FileError, LimitExceeded
+        [&](const SymlinkInfo&) {}); //throw FileError, LimitExceeded
     };
-    traverse(itemPath); //throw FileError
-    return itemSize > sizeLimit;
+    try
+    {
+        traverse(itemPath); //throw FileError, LimitExceeded
+        return false;
+    }
+    catch (const LimitExceeded&) { return true; }
 }
 
 
