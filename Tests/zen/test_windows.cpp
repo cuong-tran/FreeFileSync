@@ -1146,7 +1146,12 @@ SANDBOX_TEST_CASE(windowsVolume)
 
         //...and removed: nothing was deleted, the reason for that counts
         (void)fetchExtraLog();
-        CHECK_THROWS(RecycleBinUnavailable, impl::moveToRecycleBinTest(filePath, {.onAfterShell = [&] { volume.detach(); }}));
+        try
+        {
+            (void)impl::moveToRecycleBinTest(filePath, {.onAfterShell = [&] { volume.detach(); }});
+            CHECK(false);
+        }
+        catch (const RecycleBinUnavailable& e) { CHECK(contains(e.toString(), L"It is not known if the item still exists")); }
         CHECK(!pathExists(filePath));
         CHECK(fetchExtraLog().empty());
     }
