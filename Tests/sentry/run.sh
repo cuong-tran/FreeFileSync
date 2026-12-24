@@ -29,6 +29,8 @@
 #   FFS_EXE, RTS_EXE         binary names in the bin folder (default FreeFileSync_<arch>, RealTimeSync_<arch>)
 #   WAIT_SECONDS             longest wait for an upload (default 60); waits poll, they don't sleep for fixed times
 #   SCREENSHOT_DIR           keep the screenshots of (h) and (o) there
+#   SENTRY_TEST_FAILURE_DIR  keep a failed scenario's files there: the apps' output and, for (h) and (o), a screenshot and the
+#                            X window list and tree taken where the GUI driving gave up
 #   SENTRY_TEST_NO_CRASH_CAPTURE=<reason>  skip the scenarios that need a real crash captured ((a), (c) setting, (f)), printing the
 #                            reason: for environments where Crashpad catches no crashes, e.g. x86_64 apps under Rosetta 2
 # Build first, e.g.: FFS_SENTRY=1 SENTRY_DSN=http://testkey@127.0.0.1:38917/1 SENTRY_ENVIRONMENT=ci .github/build/build-free-file-sync.sh
@@ -143,7 +145,17 @@ fi
 
 FAILED=()
 pass() { echo "== ok: $1"; }
-fail() { echo "== FAILED: $1" >&2; FAILED+=("$1"); }
+fail() { echo "== FAILED: $1" >&2; FAILED+=("$1"); keep_failure "${1%%:*}"; }
+# keep_failure <name>: copy the scenario's output, screenshots and window dumps to SENTRY_TEST_FAILURE_DIR
+keep_failure()
+{
+    [ -n "${SENTRY_TEST_FAILURE_DIR:-}" ] || return 0
+    local to="$SENTRY_TEST_FAILURE_DIR/$1" f
+    mkdir -p "$to"
+    for f in "$WORK/$1"/*.{log,txt,png,xml} "$(cfg_dir "$WORK/$1/home")/GlobalSettings.xml"; do
+        [ ! -f "$f" ] || cp "$f" "$to/" || true
+    done
+}
 
 # start_server <name>: fake endpoint for one scenario; its requests go to $WORK/<name>/received
 start_server()
@@ -521,13 +533,33 @@ poll()
 }
 consent_is() { [ "$(cat "$(database "$1" "$2")/user-consent" 2>/dev/null)" = "$3" ]; } # <name> <app> <0|1>
 
+# x_dump <tag>: for the scripts of in_x: what is on the X screen, as $OUT/<tag>.png and $OUT/<tag>.txt (also in x.log)
+cat > "$WORK/x_dump.sh" <<'EOF'
+x_dump()
+{
+    import -window root "$OUT/$1.png" 2>/dev/null
+    {
+        echo "focused window: $(xdotool getwindowfocus 2>&1) $(xdotool getwindowfocus getwindowname 2>&1)"
+        local w
+        for w in $(xdotool search --onlyvisible --name '' 2>/dev/null); do
+            echo "== visible window $w: $(xdotool getwindowname "$w" 2>/dev/null)"
+            xprop -id "$w" WM_CLASS WM_TRANSIENT_FOR _NET_WM_WINDOW_TYPE _NET_WM_STATE 2>&1
+        done
+        xwininfo -root -tree 2>&1
+    } > "$OUT/$1.txt"
+    echo "visible window titles ($1):"
+    grep '^== visible window' "$OUT/$1.txt"
+}
+EOF
+chmod 644 "$WORK/x_dump.sh"
+
 # in_x <name> <script>: run a bash script as the app's user under its own Xvfb, with the scenario's HOME (for GUI driving)
 in_x()
 {
     local name="$1" script="$2" home="$WORK/$1/home"
     [ "${#RUN_AS[@]}" -eq 0 ] || chown nobody: "$script"
     "${RUN_AS[@]}" env -i PATH="$PATH" HOME="$home" XDG_CONFIG_HOME="$home/.config" LANG=C.UTF-8 NO_AT_BRIDGE=1 \
-        FFS="$FFS" OUT="$WORK/$name" xvfb-run -a -s "-screen 0 1280x1024x24" bash "$script" > "$WORK/$name/x.log" 2>&1 || true
+        FFS="$FFS" OUT="$WORK/$name" XDUMP="$WORK/x_dump.sh" xvfb-run -a -s "-screen 0 1280x1024x24" bash "$script" > "$WORK/$name/x.log" 2>&1 || true
 }
 keep_screenshot() { [ -z "${SCREENSHOT_DIR:-}" ] || { mkdir -p "$SCREENSHOT_DIR"; cp "$1" "$SCREENSHOT_DIR/"; }; }
 
@@ -570,7 +602,7 @@ cat > "$WORK/$name/drive.sh" <<'EOF'
 "$FFS" > "$OUT/a.log" 2>&1 &
 a=$!
 for i in $(seq 1 300); do w=$(xdotool search --onlyvisible --name '^Crash reports$' 2>/dev/null | head -n 1); [ -n "$w" ] && break; sleep 0.1; done
-[ -n "$w" ] || { echo "no notice"; kill $a; exit 0; }
+[ -n "$w" ] || { . "$XDUMP"; x_dump no-notice; echo "no notice"; kill $a; exit 0; }
 xdotool windowactivate --sync "$w" 2>/dev/null; xdotool windowfocus --sync "$w"; sleep 0.5
 xdotool key --window "$w" shift+Tab; sleep 0.2; xdotool key --window "$w" space; sleep 0.2
 import -window root "$OUT/notice.png" 2>/dev/null
@@ -626,6 +658,7 @@ for i in $(seq 1 300); do w=$(xdotool search --onlyvisible --name '^FreeFileSync
 sleep 2; xdotool windowactivate --sync "$w" 2>/dev/null; xdotool windowfocus --sync "$w"; sleep 0.5
 xdotool key --window "$w" alt+t; sleep 0.5
 for i in $(seq 1 20); do o=$(xdotool search --onlyvisible --name '^Options$' 2>/dev/null | head -n 1); [ -n "$o" ] && break; xdotool key o; sleep 0.5; done
+[ -n "$o" ] || { . "$XDUMP"; x_dump no-options-dialog; }
 sleep 1; [ -n "$o" ] && import -window root "$OUT/options.png" 2>/dev/null && echo "options shown"
 kill $a; wait $a
 EOF
@@ -634,6 +667,7 @@ if grep -q 'options shown' "$WORK/$name/x.log"; then
     keep_screenshot "$WORK/$name/options.png"
     pass "$name: options dialog screenshot${SCREENSHOT_DIR:+ in $SCREENSHOT_DIR}"
 else
+    cat "$WORK/$name/x.log" >&2
     fail "$name: could not open the options dialog"
 fi
 
@@ -652,12 +686,12 @@ for i in $(seq 1 300); do w=$(xdotool search --onlyvisible --name '^FreeFileSync
 sleep 2; xdotool windowactivate --sync "$w" 2>/dev/null; xdotool windowfocus --sync "$w"; sleep 0.5
 xdotool key --window "$w" alt+t; sleep 0.5
 for i in $(seq 1 20); do o=$(xdotool search --onlyvisible --name '^Options$' 2>/dev/null | head -n 1); [ -n "$o" ] && break; xdotool key o; sleep 0.5; done
-[ -n "$o" ] || { echo "no options dialog"; kill $a; exit 0; }
+[ -n "$o" ] || { . "$XDUMP"; x_dump no-options-dialog; echo "no options dialog"; kill $a; exit 0; }
 sleep 1; import -window root "$OUT/options-no-answer.png" 2>/dev/null
 xdotool key --window "$o" Return; sleep 1
 xdotool windowfocus --sync "$w"; xdotool key --window "$w" alt+f; sleep 0.5; xdotool key x # File > Exit
 for i in $(seq 1 100); do kill -0 $a 2>/dev/null || break; sleep 0.1; done
-if kill -0 $a 2>/dev/null; then kill $a; else echo "exited normally"; fi
+if kill -0 $a 2>/dev/null; then . "$XDUMP"; x_dump no-exit; kill $a; else echo "exited normally"; fi
 EOF
 in_x "$name" "$WORK/$name/drive.sh"
 cfgFile="$WORK/$name/home/.config/FreeFileSync/GlobalSettings.xml"
