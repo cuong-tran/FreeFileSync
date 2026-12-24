@@ -138,8 +138,12 @@ void getShellItem(const Zstring& itemPath, ComPtr<IShellItem>& shellItem) //thro
 
         const std::wstring itemPathApi = toWinApiPath(itemPath);
         const std::optional<BY_HANDLE_FILE_INFORMATION> infoItem  = getItemInfo(itemPathApi);
-        if (!infoItem)
+        const std::optional<BY_HANDLE_FILE_INFORMATION> infoItem2 = getItemInfo(itemPathApi);
+        if (!infoItem || !infoItem2)
             return false;
+
+        if (!isSameItem(*infoItem, *infoItem2)) //some network drives make up IDs each time an item is opened => compare names
+            return ::CompareStringOrdinal(shellPath->c_str(), -1, itemPathShell.c_str(), -1, TRUE /*bIgnoreCase*/) == CSTR_EQUAL;
 
         const std::optional<BY_HANDLE_FILE_INFORMATION> infoShell = getItemInfo(toWinApiPath(utfTo<Zstring>(*shellPath)));
         return infoShell && isSameItem(*infoItem, *infoShell) &&
