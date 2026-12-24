@@ -182,6 +182,16 @@ binDir := ../../Build/Bin
 include ../crash_report.mk
 endif
 
+#macOS: header dependencies: -MMD writes <object>.d next to each object (in objPath, ignored by git), so a changed header rebuilds
+#the objects that include it; an object without its .d file (from a build before this) is rebuilt once. Objects don't depend on their
+#.d files: clang writes the .d a moment after the object, which would make every object out of date on every run. macOS only: the
+#Linux command lines stay as upstream wrote them. After the wxColorHook check above, whose "-E" run must not write a .d file
+ifeq ($(TARGET_OS),mac)
+CXXFLAGS += -MMD -MP
+-include $(wildcard $(objFiles:.o=.d))
+$(foreach obj,$(objFiles),$(if $(wildcard $(obj:.o=.d)),,$(eval $(obj): FORCE)))
+endif
+
 $(objPath)/ffs/src/rts/%.o : %
 	mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
