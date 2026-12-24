@@ -158,10 +158,12 @@ all: $(macBundle)
 #copied next to the main executable: crashpad_handler of a Sentry build (made by ../crash_report.mk)
 macBundleHelpers := $(if $(filter 1,$(FFS_SENTRY)),../../Build/Bin/crashpad_handler)
 
-#common.sh: the deployment target (LSMinimumSystemVersion); Animal.dat: copied when the resources lack it
+#common.sh: the deployment target (LSMinimumSystemVersion); Animal.dat: copied when the resources lack it;
+#RealTimeSync-macos.png: the icon mac_bundle.sh prefers to the one in Icons.zip
 #ffs_batch: RealTimeSync opens it too (MacOpenFiles()), as an alternative to FreeFileSync, the owner
 $(macBundle): ../../Build/Bin/$(exeName) ../mac_bundle.sh ../version/version.h $(wildcard ../../Build/Resources/*) \
-              ../../../.github/build/common.sh ../../../.github/build/resources/Animal.dat $(macBundleHelpers)
+              ../../../.github/build/common.sh ../../../.github/build/resources/Animal.dat $(macBundleHelpers) \
+              $(wildcard ../../../.github/build/resources/RealTimeSync-macos.png)
 	mkdir -p "$(objPath)"
 	unzip -p ../../Build/Resources/Icons.zip RealTimeSync.png > "$(objPath)/RealTimeSync.png"
 	$(SHELL) ../mac_bundle.sh "$@" "../../Build/Bin/$(exeName)" RealTimeSync io.github.cuong-tran.realtimesync "$(objPath)/RealTimeSync.png" \
