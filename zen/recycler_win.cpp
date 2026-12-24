@@ -233,12 +233,17 @@ std::optional<uint64_t> getRecycleBinLimit(const std::wstring& itemPathApi)
         return std::nullopt;
     ZEN_ON_SCOPE_EXIT(::RegCloseKey(hKey));
 
+    //redirected folders can be nested, e.g. Pictures inside of Documents: the settings of the innermost one apply (the shell does the same:
+    //measured on Windows Server 2025). If that one has no settings yet, it is not in this list, and the outer limit is used
+    size_t longestPrefix = 0;
+    std::optional<uint64_t> sizeLimit;
+
     for (DWORD i = 0;; ++i)
     {
         wchar_t folderGuid[256] = {}; //"{4BD8D571-6D19-48D3-BE97-422220080E43}"; 255: maximum length of key names
         DWORD charCount = static_cast<DWORD>(std::size(folderGuid));
         if (::RegEnumKeyExW(hKey, i, folderGuid, &charCount, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
-            return std::nullopt; //ERROR_NO_MORE_ITEMS
+            return sizeLimit; //ERROR_NO_MORE_ITEMS
 
         GUID folderId = {};
         if (FAILED(::CLSIDFromString(folderGuid, &folderId)))
@@ -254,12 +259,13 @@ std::optional<uint64_t> getRecycleBinLimit(const std::wstring& itemPathApi)
             continue;
 
         const std::wstring folderPrefix = endsWith(*folderPathFinal, L'\\') ? *folderPathFinal : *folderPathFinal + L'\\';
-        if (itemPath->size() > folderPrefix.size() &&
+        if (folderPrefix.size() > longestPrefix && itemPath->size() > folderPrefix.size() &&
             ::CompareStringOrdinal(itemPath->c_str(), static_cast<int>(folderPrefix.size()), folderPrefix.c_str(), static_cast<int>(folderPrefix.size()), TRUE /*bIgnoreCase*/) == CSTR_EQUAL)
         {
-            if (const std::optional<uint64_t> maxCapacity = readRegistryNumber(settingsKey + LR"(KnownFolder\)" + folderGuid, L"MaxCapacity"))
-                return *maxCapacity * megaByte;
-            return std::nullopt;
+            longestPrefix = folderPrefix.size();
+            sizeLimit = readRegistryNumber(settingsKey + LR"(KnownFolder\)" + folderGuid, L"MaxCapacity");
+            if (sizeLimit)
+                *sizeLimit *= megaByte;
         }
     }
 }
