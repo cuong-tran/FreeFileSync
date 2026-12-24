@@ -78,6 +78,7 @@ struct SyncCfg
 
     fff::FilterConfig filter;
     bool copyPermissions = false;
+    bool verifyCopiedFiles = false; //the setting "verify copied files"
     size_t autoRetryCount = 0; //the setting "automatic retry"
 };
 

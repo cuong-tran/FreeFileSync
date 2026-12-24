@@ -156,7 +156,7 @@ RunResult runEngine(const SyncCfg& cfg, bool doSync)
 
     if (doSync && !folderCmp.empty())
         synchronize(std::chrono::system_clock::now(),
-                    false /*verifyCopiedFiles*/,
+                    cfg.verifyCopiedFiles,
                     false /*copyLockedFiles*/,
                     cfg.copyPermissions,
                     true  /*failSafeFileCopy*/,
@@ -225,7 +225,12 @@ void synctest::makeSymlink(const Zstring& rootPath, const std::string& relPath, 
 {
     const Zstring path = itemPath(rootPath, relPath);
     fs::create_directories(toPath(path).parent_path());
-    fs::create_symlink(toPath(utfTo<Zstring>(target)), toPath(path));
+#ifdef ZEN_WIN //links to files and to folders are different things
+    if (fs::is_directory(toPath(path).parent_path() / toPath(utfTo<Zstring>(target))))
+        fs::create_directory_symlink(toPath(utfTo<Zstring>(target)), toPath(path));
+    else
+#endif
+        fs::create_symlink(toPath(utfTo<Zstring>(target)), toPath(path));
 }
 
 
@@ -237,8 +242,11 @@ void synctest::makeTree(const Zstring& rootPath, const Tree& tree)
         {
             case Entry::Type::file:    makeFile   (rootPath, relPath, e.content, e.modTime); break;
             case Entry::Type::folder:  makeFolder (rootPath, relPath); break;
-            case Entry::Type::symlink: makeSymlink(rootPath, relPath, e.content); break;
+            case Entry::Type::symlink: break;
         }
+    for (const auto& [relPath, e] : tree) //last: makeSymlink() looks at the target
+        if (e.type == Entry::Type::symlink)
+            makeSymlink(rootPath, relPath, e.content);
 }
 
 

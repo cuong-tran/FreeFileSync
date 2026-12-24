@@ -5,6 +5,7 @@ name: sync tests
 #permissions, errors, ZIP source; on macOS also extended attributes and a FAT disk image).
 #matrix: g++ and clang + libc++ on Ubuntu, Xcode's clang on macOS for arm64 and x86_64 (cross-compiled on the arm64 runner, run under
 #Rosetta 2). The libraries come from the caches of the build workflows (same keys; built here on a miss), compiler output from ccache.
+#Windows x64: sync_test.exe cross-built on Ubuntu with llvm-mingw, run under Wine there and natively on windows-2025 (the same .exe).
 #The macOS entries run on the owner's self-hosted Mac, except for pull requests from forks (see runs-on and CONTRIBUTING.md).
 on:
   push:
@@ -34,6 +35,10 @@ on:
         description: "Run the macOS jobs on GitHub's macos-15 instead of the self-hosted Mac (like the repository variable MACOS_RUNNER=hosted, for this run)"
         type: boolean
         default: false
+      windows_only:
+        description: "Run the Windows entries only (Wine and windows-2025), not the Linux and macOS ones"
+        type: boolean
+        default: false
 
 concurrency: #like the other workflows: a newer push cancels the run it supersedes
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -45,6 +50,7 @@ permissions:
 jobs:
   sync-tests:
     name: sync tests (${{ matrix.name }})
+    if: ${{ !inputs.windows_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -263,3 +269,111 @@ jobs:
       - name: Clean up the self-hosted Mac
         if: always() && matrix.platform == 'macos' && runner.environment == 'self-hosted'
         run: .github/build/mac-runner.sh cleanup
+
+  #Windows: sync_test.exe cross-built with llvm-mingw (static, UCRT), run under Ubuntu's Wine; the same program runs natively on
+  #windows-2025 in the next job
+  sync-tests-wine:
+    name: sync tests (Windows x64, Wine)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      FFS_TARGET: win-x86_64
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 500M
+      SYNC_TEST_OBJ: ${{ github.workspace }}/.build/sync-test-obj
+      SYNC_TEST_BIN: ${{ github.workspace }}/sync-test-bin
+      WINEPREFIX: ${{ github.workspace }}/.wine
+      WINEARCH: win64
+      WINEDEBUG: -all
+      WINEDLLOVERRIDES: mscoree,mshtml= #no Mono or Gecko installer prompts
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine wine64 make cmake pkg-config perl patch curl xz-utils bzip2 python3 ccache
+          wine --version
+      - name: Fetch llvm-mingw
+        run: .github/build/fetch-llvm-mingw.sh
+
+      #the same key as windows-build.yml's Libraries job, so its cache is shared
+      - name: Cache key
+        id: keys
+        env:
+          DEPS_KEY: deps-win-x86_64-${{ hashFiles('.github/build/common.sh', '.github/build/build.sh', '.github/build/fetch-llvm-mingw.sh', '.github/build/build-zlib.sh', '.github/build/build-openssl.sh', '.github/build/build-libssh2.sh', '.github/build/build-libidn2.sh', '.github/build/build-curl.sh', '.github/build/build-wxwidgets.sh', '.github/build/patches/**') }}
+        run: |
+          version="$(sed -nE 's/^FFS_LLVM_MINGW_VERSION=([0-9]+).*/\1/p' .github/build/common.sh)"
+          echo "deps=${DEPS_KEY/deps-win-x86_64-/deps-win-x86_64-llvm-mingw-$version-}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore libraries
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/deps/win-x86_64
+          key: ${{ steps.keys.outputs.deps }}
+
+      - name: Build libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: .github/build/build.sh
+
+      - name: Save libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build/deps/win-x86_64
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-sync-win-x86_64-${{ github.sha }}
+          restore-keys: ccache-sync-win-x86_64-
+
+      - name: Build sync tests
+        run: |
+          SYNC_TEST_RUNNER='' FFS_CXX_LAUNCHER=ccache bash Tests/sync/run.sh
+          ccache --show-stats | sed -n '1,12p'
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-sync-win-x86_64-${{ github.sha }}
+
+      - name: Upload the test program
+        uses: actions/upload-artifact@v7
+        with:
+          name: sync-test-win-x86_64
+          path: sync-test-bin/sync_test.exe
+          if-no-files-found: error
+
+      - name: Prepare the Wine prefix
+        run: wineboot --init && wineserver --wait
+      - name: Run sync tests under Wine
+        run: SYNC_TEST_PREBUILT=1 bash Tests/sync/run.sh
+
+  sync-tests-windows:
+    name: sync tests (Windows x64, windows-2025)
+    needs: sync-tests-wine
+    if: ${{ !cancelled() }} #also when the tests failed under Wine: a difference between Wine and Windows is worth knowing
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash #Git Bash: Tests/sync/run.sh runs the prebuilt program
+    env:
+      SYNC_TEST_PREBUILT: 1
+      ZEN_TEST_VHD: 1 #a throwaway machine: syncWinRecycleBinTooSmall changes the size of the recycle bin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: sync-test-win-x86_64
+          path: sync-test-bin
+      - name: Run sync tests
+        run: SYNC_TEST_BIN="$(cygpath -u "$GITHUB_WORKSPACE")/sync-test-bin" bash Tests/sync/run.sh
