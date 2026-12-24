@@ -6,6 +6,7 @@
 
 #include "abstract.h"
 #include <algorithm>
+#include <limits>
 #include <zen/serialize.h>
 #include <zen/guid.h>
 #include <zen/crc.h>
@@ -137,9 +138,9 @@ private:
 
         const std::wstring errorMsg = replaceCpy(_("Cannot read directory %x."), L"%x", fmtPath(getDisplayPath_(folderPath_))) + L"\n\n" +
                                       replaceCpy<std::wstring>(L"The item name %x is not supported on Windows.", L"%x", fmtPath(itemName));
-        for (size_t retryNumber = 0;; ++retryNumber)
-            if (cb_->reportItemError({errorMsg, std::chrono::steady_clock::now(), retryNumber}, itemName) == HandleError::ignore) //throw X
-                return false;
+        while (cb_->reportItemError({errorMsg, std::chrono::steady_clock::now(),
+                                     std::numeric_limits<size_t>::max() /*retryNumber: permanent error => no *automatic* retry*/}, itemName) != HandleError::ignore); //throw X
+        return false;
     }
 
     const AfsPath folderPath_;
