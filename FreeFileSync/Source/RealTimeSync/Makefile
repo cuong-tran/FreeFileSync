@@ -158,10 +158,12 @@ all: $(macBundle)
 #copied next to the main executable: crashpad_handler of a Sentry build (made by ../crash_report.mk)
 macBundleHelpers := $(if $(filter 1,$(FFS_SENTRY)),../../Build/Bin/crashpad_handler)
 
-#common.sh: the deployment target (LSMinimumSystemVersion); Animal.dat: copied when the resources lack it
+#common.sh: the deployment target (LSMinimumSystemVersion); Animal.dat: copied when the resources lack it;
+#RealTimeSync-macos.png: the icon mac_bundle.sh prefers to the one in Icons.zip
 #ffs_batch: RealTimeSync opens it too (MacOpenFiles()), as an alternative to FreeFileSync, the owner
 $(macBundle): ../../Build/Bin/$(exeName) ../mac_bundle.sh ../version/version.h $(wildcard ../../Build/Resources/*) \
-              ../../../.github/build/common.sh ../../../.github/build/resources/Animal.dat $(macBundleHelpers)
+              ../../../.github/build/common.sh ../../../.github/build/resources/Animal.dat $(macBundleHelpers) \
+              $(wildcard ../../../.github/build/resources/RealTimeSync-macos.png)
 	mkdir -p "$(objPath)"
 	unzip -p ../../Build/Resources/Icons.zip RealTimeSync.png > "$(objPath)/RealTimeSync.png"
 	$(SHELL) ../mac_bundle.sh "$@" "../../Build/Bin/$(exeName)" RealTimeSync io.github.cuong-tran.realtimesync "$(objPath)/RealTimeSync.png" \
@@ -180,6 +182,16 @@ $(shell mkdir -p $(dir $(crashReportStamp)) && { echo '$(FFS_SENTRY)' | cmp -s -
 ifeq ($(FFS_SENTRY)$(if $(filter-out clean,$(MAKECMDGOALS)),,$(filter clean,$(MAKECMDGOALS))),1)
 binDir := ../../Build/Bin
 include ../crash_report.mk
+endif
+
+#macOS: header dependencies: -MMD writes <object>.d next to each object (in objPath, ignored by git), so a changed header rebuilds
+#the objects that include it; an object without its .d file (from a build before this) is rebuilt once. Objects don't depend on their
+#.d files: clang writes the .d a moment after the object, which would make every object out of date on every run. macOS only: the
+#Linux command lines stay as upstream wrote them. After the wxColorHook check above, whose "-E" run must not write a .d file
+ifeq ($(TARGET_OS),mac)
+CXXFLAGS += -MMD -MP
+-include $(wildcard $(objFiles:.o=.d))
+$(foreach obj,$(objFiles),$(if $(wildcard $(obj:.o=.d)),,$(eval $(obj): FORCE)))
 endif
 
 $(objPath)/ffs/src/rts/%.o : %
