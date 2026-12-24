@@ -12,7 +12,7 @@
 
 namespace zen
 {
-Zstring escapeCommandArg(const Zstring& arg); //throw SysError (Windows only: quotation marks can't be passed on safely; Linux/macOS: noexcept)
+Zstring escapeCommandArg(const Zstring& arg); //throw SysError (Windows only: quotation marks and look-alikes can't be passed on safely; Linux/macOS: noexcept)
 //put the result into the command line as is: never inside other quotes
 
 

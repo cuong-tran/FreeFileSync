@@ -24,6 +24,48 @@ std::unique_lock<std::mutex> zen::lockFdInheritance()
 }
 
 
+namespace
+{
+/*  Programs with main(char**) get their command line in the ANSI code page, and Windows replaces characters it can't hold by similar ones
+    ("best fit"), before the program's C runtime looks for quotes and backslashes. In 1252: U+FF02, U+02BA, U+030E, U+2033... => "
+    and U+FF3C, U+2216 => \. A quote ends the argument; a backslash does as well if it comes to stand before one of our own quotes: the
+    rest of the name, or the next argument, becomes options of its own. (cmd.exe works with UTF-16: no command can run this way.)
+    In East Asian code pages there is no such quote, but U+00A5 (932) and U+20A9 (949) are backslashes.  */
+void checkAnsiBestFit(const Zstring& arg) //throw SysError
+{
+    bool backslashBestFit = false; //a character that only becomes a backslash is part of the current run of backslashes
+
+    auto checkBackslash = [&] //the run is followed by a quote that escapeCommandArg() inserts
+    {
+        if (backslashBestFit)
+            throw SysError(L"The name contains a character that some programs read as a backslash before a quotation mark, and cannot be passed to a Windows command safely: " + utfTo<std::wstring>(arg));
+    };
+
+    for (const wchar_t c : utfTo<std::wstring>(arg))
+    {
+        char ansi[8] = {}; //0 for characters of several bytes, ? for halves of surrogate pairs: neither a quote nor a backslash
+        if (c < 0x80)
+            ansi[0] = static_cast<char>(c);
+        else if (::WideCharToMultiByte(CP_ACP, 0 /*best fit*/, &c, 1, ansi, static_cast<int>(sizeof(ansi)), nullptr, nullptr) != 1)
+            ansi[0] = 0;
+
+        if (ansi[0] == '"')
+            throw SysError(L"The name contains a quotation mark (\"), or a character that some programs read as one, and cannot be passed to a Windows command safely: " + utfTo<std::wstring>(arg));
+
+        if (ansi[0] == '\\')
+            backslashBestFit = backslashBestFit || c != L'\\';
+        else
+        {
+            if (c == L'%') //gets a quote before it
+                checkBackslash(); //throw SysError
+            backslashBestFit = false;
+        }
+    }
+    checkBackslash(); //throw SysError
+}
+}
+
+
 Zstring zen::escapeCommandArg(const Zstring& arg) //throw SysError
 {
     /*  One argument, to be put as is (outside of any quotes) into a command line for consoleExecute(). It has to arrive byte for byte
@@ -40,17 +82,18 @@ Zstring zen::escapeCommandArg(const Zstring& arg) //throw SysError
 
         An argument with a quotation mark is refused: cmd.exe knows no \", so the quote ends its quoted state and the rest of the name is
         a command. Carets instead of the quoted state don't help: %CMDCMDLINE:x=% changes them, and a .cmd file parses the argument
-        once more after they are gone ("BatBadBut"). Windows names can't contain a quotation mark, only names on SFTP, FTP or Google Drive.
+        once more after they are gone ("BatBadBut"). Windows names can't contain a quotation mark, only names on SFTP, FTP or Google Drive
+        and in ZIP archives. Characters that a program may see as a quotation mark are refused, too: checkAnsiBestFit().
 
         Not covered:
         - quotes around the result: they end its quoted state, and & in the name becomes a command. FreeFileSync removes quotes that enclose
           exactly one macro ("%item_path%"), but not others, e.g. "--file=%item_path%" (main_dlg.cpp; to be refused with M4 step 5)
         - batch files that parse their arguments again on their own: "call other.cmd %*" expands % and doubles ^ once more, so such names
-          arrive changed or the call does nothing (cmd.exe doesn't run a CALL with a & outside of quotes); %~1 without quotes, or
-          delayed expansion, are unsafe for any name with & or !
+          arrive changed or the call does nothing (cmd.exe doesn't run a CALL with & or | outside of quotes, and ignores < and >)
+        - batch files that put an argument into a command of their own: %~1 without quotes, "%~1" (each % taken out ends its quotes),
+          set x=%1, cmd /c ... %*, delayed expansion: a name with & or ! can still become a command there
         - line breaks and NUL, which end a command for cmd.exe: refused by consoleExecute()                                         */
-    if (contains(arg, '"'))
-        throw SysError(L"The name contains a quotation mark (\") and cannot be passed to a Windows command safely: " + utfTo<std::wstring>(arg));
+    checkAnsiBestFit(arg); //throw SysError; includes " itself
 
     //nothing to protect: only characters known to have no meaning for cmd.exe (quotes never hurt)
     if (!arg.empty() && std::all_of(arg.begin(), arg.end(), [](const char c) { return isAsciiAlpha(c) || isDigit(c) || contains("\\:._-", c); }))

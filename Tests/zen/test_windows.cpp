@@ -12,6 +12,7 @@
 #include <zen/process_exec.h>
 #include <zen/symlink_target.h>
 #include <zen/sys_info.h>
+#include <zen/win.h>
 #include "test.h"
 
 using namespace zen;
@@ -339,6 +340,7 @@ TEST_CASE(windowsEscapeCommandArg)
     writeFile(appendPath(exeDir, "call pass on.cmd"), "@call \"%~dp0pass on.cmd\" %*\r\n");
 
     const Zstring runExe       = escapeCommandArg(appendPath(exeDir, "zen test.exe")) + " --print-args"; //throw SysError
+    const Zstring runExeAnsi   = escapeCommandArg(appendPath(exeDir, "zen test.exe")) + " --print-ansi-args"; //
     const Zstring runBatch     = escapeCommandArg(appendPath(exeDir, "pass on.cmd"));                    //
     const Zstring runBatchCall = escapeCommandArg(appendPath(exeDir, "call pass on.cmd"));               //
 
@@ -386,7 +388,8 @@ TEST_CASE(windowsEscapeCommandArg)
         {"&"}, {"|"}, {"^"}, {"^^"}, {"a^b"}, {"<>"}, {"( )"}, {"!"}, {"!PATH!"}, {"a&echo INJECTED&.txt"}, {"&echo INJECTED&"}, {"^&echo INJECTED&"}, {"|echo INJECTED"},
         {"a\\"}, {"a\\\\"}, {"C:\\dir with blank\\"}, {"\\\\server\\share\\"}, {"C:\\a&echo INJECTED&\\"},
         {"d\xC3\xA9j\xC3\xA0 vu"}, {"\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"}, {"\xF0\x9F\x98\x80"}, {"a\xC2\xA0" "b"},
-        {"\xEF\xBC\x82&echo INJECTED&\xEF\xBC\x82"}, //FULLWIDTH QUOTATION MARK: not a quote for cmd.exe
+        {"\xE2\x80\x9C&echo INJECTED&\xE2\x80\x9D"}, //LEFT/RIGHT DOUBLE QUOTATION MARK: no " in any code page
+        {"a\xEF\xBC\xBC" "b"}, {"\xEF\xBC\xBC" "a", "b c"}, //FULLWIDTH REVERSE SOLIDUS: a backslash in the ANSI code page, harmless if no quote follows
         {"a\x0B" "b"}, {"a\x0C" "b"}, {"a\x1A&echo INJECTED&"}, {"a\x7F" "b"}, //control characters: only in remote names
         //percent expansion: %NAME%, search and replace, substrings, batch file parameters
         {"%"}, {"%%"}, {"50% off"}, {"a%b%c"}, {"%PATH%"}, {"%ZEN_TEST_VAR%"}, {"%%OS%%"}, {"^%PATH^%"}, {"%=ExitCode%"}, {"%1"}, {"%*"}, {"%~1"}, {"%~dp0"},
@@ -422,6 +425,14 @@ TEST_CASE(windowsEscapeCommandArg)
             }
             catch (const SysError& e) { reportFailure(__FILE__, __LINE__, argsText + ": " + utfTo<std::string>(e.toString())); }
 
+        //a program with main(char**): not every character arrives, but no argument is split or joined with the next one
+        try
+        {
+            const std::vector<Zstring> received = printArgs(runExeAnsi, args); //throw SysError
+            CHECK_EQUAL(received.size(), args.size());
+        }
+        catch (const SysError& e) { reportFailure(__FILE__, __LINE__, argsText + ": " + utfTo<std::string>(e.toString())); }
+
         //"call" expands % and doubles ^ once more, nothing can prevent that: arguments may arrive changed, but nothing may run
         try
         {
@@ -447,6 +458,24 @@ TEST_CASE(windowsEscapeCommandArg)
             reportFailure(__FILE__, __LINE__, "not refused: " + toPrintable(arg));
         }
         catch (const SysError& e) { CHECK(contains(e.toString(), L"quotation mark")); } //by escapeCommandArg(): there is no command line to run yet
+
+    //characters that Windows' conversion to the ANSI code page turns into " or \: a program with main(char**) would get "x", "--option"
+    //(argument injection). In East Asian code pages and UTF-8 they are kept or lost, but not turned into " => accepted
+    const UINT ansiCodePage = ::GetACP();
+    if ((1250 <= ansiCodePage && ansiCodePage <= 1258) || ansiCodePage == 874)
+    {
+        CHECK_THROWS(SysError, (void)escapeCommandArg("x\xEF\xBC\x82 \xEF\xBC\x82--option")); //FULLWIDTH QUOTATION MARK
+        CHECK_THROWS(SysError, (void)escapeCommandArg("\xEF\xBC\x82"));
+        CHECK_THROWS(SysError, (void)escapeCommandArg("x\xEF\xBC\xBC"));     //FULLWIDTH REVERSE SOLIDUS before the closing quote
+        CHECK_THROWS(SysError, (void)escapeCommandArg("x\xEF\xBC\xBC\\"));   //...in a run of backslashes
+        CHECK_THROWS(SysError, (void)escapeCommandArg("x\\\xEF\xBC\xBC%y")); //...before a quote that takes out a %
+    }
+    if (ansiCodePage == 1250 || ansiCodePage == 1252)
+    {
+        CHECK_THROWS(SysError, (void)escapeCommandArg("x\xCA\xBA --option"));  //MODIFIER LETTER DOUBLE PRIME
+        CHECK_THROWS(SysError, (void)escapeCommandArg("x\xCC\x8E --option"));  //COMBINING DOUBLE VERTICAL LINE ABOVE
+        CHECK_THROWS(SysError, (void)escapeCommandArg("x\xE2\x88\x96"));      //SET MINUS
+    }
 
     //line breaks can't pass cmd.exe: consoleExecute() refuses instead of running a cut command
     CHECK_THROWS(SysError, (void)getOutput(runExe, {"a\nb"}));

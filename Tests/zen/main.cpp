@@ -11,6 +11,9 @@
 #include <cstdlib>
 #include <random>
 #include "test.h"
+#ifdef ZEN_WIN
+    #include <corecrt_startup.h> //_configure_narrow_argv()
+#endif
 
 using namespace zentest;
 namespace fs = std::filesystem;
@@ -18,23 +21,27 @@ namespace fs = std::filesystem;
 
 namespace
 {
+//hidden mode for the command line round trip of escapeCommandArg() (test_windows.cpp): prints each argument as hex of its bytes, one per
+//line, so that neither the console's code page nor blanks can change what the test compares
+int printArgs(const std::vector<std::string>& args)
+{
+    for (const std::string& arg : args)
+    {
+        std::cout << "ARG ";
+        for (const unsigned char c : arg)
+            std::cout << "0123456789abcdef"[c >> 4] << "0123456789abcdef"[c & 15];
+        std::cout << '\n';
+    }
+    return 0;
+}
+
+
 int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0] is the program
 {
     const size_t argc = argv.size();
 
-    //hidden mode for the command line round trip of escapeCommandArg() (test_windows.cpp): prints each argument as hex of its UTF-8
-    //bytes, one per line, so that neither the console's code page nor blanks can change what the test compares
     if (argc >= 2 && argv[1] == "--print-args")
-    {
-        for (size_t i = 2; i < argc; ++i)
-        {
-            std::cout << "ARG ";
-            for (const unsigned char c : argv[i])
-                std::cout << "0123456789abcdef"[c >> 4] << "0123456789abcdef"[c & 15];
-            std::cout << '\n';
-        }
-        return 0;
-    }
+        return printArgs({argv.begin() + 2, argv.end()});
 
     fs::path rootPath = fs::temp_directory_path();
     std::vector<std::string> selected;
@@ -172,6 +179,14 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
 //the ANSI code page, which can't hold every name
 int wmain(int argc, wchar_t* argv[])
 {
+    //--print-args for programs with main(char**): the arguments as the C runtime parses them from the ANSI command line
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"--print-ansi-args")
+    {
+        if (::_configure_narrow_argv(_crt_argv_unexpanded_arguments) != 0 || __argc < 2)
+            return 1;
+        return printArgs({__argv + 2, __argv + __argc});
+    }
+
     std::vector<std::string> args;
     for (int i = 0; i < argc; ++i)
         args.push_back(zen::utfTo<std::string>(std::wstring_view(argv[i])));
