@@ -22,7 +22,7 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
 {
     const size_t argc = argv.size();
 
-    //hidden mode for the command line round trip of escapeCommandArg() (test_system.cpp): prints each argument as hex of its UTF-8
+    //hidden mode for the command line round trip of escapeCommandArg() (test_windows.cpp): prints each argument as hex of its UTF-8
     //bytes, one per line, so that neither the console's code page nor blanks can change what the test compares
     if (argc >= 2 && argv[1] == "--print-args")
     {
