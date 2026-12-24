@@ -11,7 +11,10 @@
 #include <iostream>
 #include <map>
 #include <sstream>
-#include <sys/stat.h>
+#include <zen/build_info.h>
+#if !defined ZEN_WIN
+    #include <sys/stat.h>
+#endif
 #include <FreeFileSync/Source/afs/zip.h>
 
 using namespace zen;
@@ -99,6 +102,12 @@ std::string readAll(const AbstractPath& filePath) //throw FileError
 }
 
 
+Zstring toNativeRelPath(const std::string& relPath) //'/'-separated
+{
+    return replaceCpy(utfTo<Zstring>(relPath), Zstr('/'), FILE_NAME_SEPARATOR);
+}
+
+
 std::string readNativeFile(const fs::path& filePath)
 {
     std::ifstream file(filePath, std::ios::binary);
@@ -113,7 +122,7 @@ void compareWithReference(const Zstring& archivePath, const fs::path& refRoot)
     const AbstractPath rootPath = createItemPathZip(Zstr("zip:") + archivePath);
 
     check(AFS::getItemTypeIfExists(rootPath) == AFS::ItemType::folder, "archive root must be a folder");
-    check(!AFS::getItemTypeIfExists(AFS::appendRelPath(rootPath, Zstr("does/not/exist"))), "missing item must not exist");
+    check(!AFS::getItemTypeIfExists(AFS::appendRelPath(rootPath, toNativeRelPath("does/not/exist"))), "missing item must not exist");
     //missing archive: "does not exist" (not an error) for the root and for inner paths
     check(!AFS::getItemTypeIfExists(createItemPathZip(Zstr("zip:") + archivePath + Zstr(".missing.zip"))), "missing archive root must not exist");
     check(!AFS::getItemTypeIfExists(createItemPathZip(Zstr("zip:") + archivePath + Zstr(".missing.zip|sub dir"))), "inner path of missing archive must not exist");
@@ -124,14 +133,19 @@ void compareWithReference(const Zstring& archivePath, const fs::path& refRoot)
     std::map<std::string, ItemDetails> refItems;
     for (const fs::directory_entry& de : fs::recursive_directory_iterator(refRoot))
     {
-        const std::string relPath = fs::relative(de.path(), refRoot).generic_string();
+        const std::u8string relPathU8 = fs::relative(de.path(), refRoot).generic_u8string();
+        const std::string relPath(relPathU8.begin(), relPathU8.end());
         if (de.is_directory())
             refItems[relPath] = {true};
         else
         {
+#if defined ZEN_WIN
+            refItems[relPath] = {false, de.file_size(), std::chrono::system_clock::to_time_t(std::chrono::time_point_cast<std::chrono::system_clock::duration>(std::chrono::file_clock::to_sys(de.last_write_time())))};
+#else
             struct stat fileInfo = {};
             ::stat(de.path().c_str(), &fileInfo);
             refItems[relPath] = {false, static_cast<uint64_t>(fileInfo.st_size), fileInfo.st_mtime};
+#endif
         }
     }
 
@@ -148,7 +162,7 @@ void compareWithReference(const Zstring& archivePath, const fs::path& refRoot)
 
         if (!ref.isFolder)
         {
-            const AbstractPath filePath = AFS::appendRelPath(rootPath, utfTo<Zstring>(relPath));
+            const AbstractPath filePath = AFS::appendRelPath(rootPath, toNativeRelPath(relPath));
             check(AFS::getItemType(filePath) == AFS::ItemType::file, "getItemType() != file: " + relPath);
             check(item.fileSize == ref.fileSize, "file size mismatch: " + relPath);
             //FFS default tolerance is 2 seconds (DOS time stamp precision)
@@ -156,7 +170,7 @@ void compareWithReference(const Zstring& archivePath, const fs::path& refRoot)
                   " (" + std::to_string(item.modTime) + " vs " + std::to_string(ref.modTime) + ')');
             try
             {
-                check(readAll(filePath) == readNativeFile(refRoot / relPath), "content mismatch: " + relPath);
+                check(readAll(filePath) == readNativeFile(refRoot / fs::path(std::u8string(relPath.begin(), relPath.end()))), "content mismatch: " + relPath);
             }
             catch (const FileError& e) { check(false, "read error: " + utfTo<std::string>(e.toString())); }
         }
@@ -168,8 +182,8 @@ void compareWithReference(const Zstring& archivePath, const fs::path& refRoot)
     for (const auto& [relPath, ref] : refItems)
         if (ref.isFolder)
         {
-            const AbstractPath subPath = createItemPathZip(Zstr("zip:") + archivePath + Zstr('|') + utfTo<Zstring>(relPath));
-            check(AFS::getInitPathPhrase(subPath) == Zstr("zip:") + archivePath + Zstr('|') + utfTo<Zstring>(relPath), "path phrase round trip: " + relPath);
+            const AbstractPath subPath = createItemPathZip(Zstr("zip:") + archivePath + Zstr('|') + toNativeRelPath(relPath));
+            check(AFS::getInitPathPhrase(subPath) == Zstr("zip:") + archivePath + Zstr('|') + toNativeRelPath(relPath), "path phrase round trip: " + relPath);
             size_t expectedCount = 0;
             for (const auto& [relPath2, ref2] : refItems)
                 if (relPath2.starts_with(relPath + '/'))
@@ -198,37 +212,38 @@ void compareWithReference(const Zstring& archivePath, const fs::path& refRoot)
 }
 
 
-int main(int argc, char* argv[])
+int runTest(const std::vector<std::string>& argv) //UTF-8
 {
+    const size_t argc = argv.size();
     zipInit();
 
-    if (argc == 4 && std::string(argv[1]) == "--expect-read-error")
+    if (argc == 4 && argv[1] == "--expect-read-error")
     {
-        const AbstractPath filePath = AFS::appendRelPath(createItemPathZip(Zstr("zip:") + Zstring(argv[2])), argv[3]);
+        const AbstractPath filePath = AFS::appendRelPath(createItemPathZip(Zstr("zip:") + utfTo<Zstring>(argv[2])), toNativeRelPath(argv[3]));
         try
         {
             readAll(filePath);
-            check(false, std::string("reading corrupted item must fail: ") + argv[3]);
+            check(false, "reading corrupted item must fail: " + argv[3]);
         }
         catch (const FileError& e) { std::cout << "expected error: " << utfTo<std::string>(e.toString()) << '\n'; }
     }
-    else if (argc == 4 && std::string(argv[1]) == "--expect-item-count")
+    else if (argc == 4 && argv[1] == "--expect-item-count")
     {
-        const size_t itemCount = traverse(createItemPathZip(Zstr("zip:") + Zstring(argv[2]))).size();
+        const size_t itemCount = traverse(createItemPathZip(Zstr("zip:") + utfTo<Zstring>(argv[2]))).size();
         check(itemCount == std::stoul(argv[3]), "item count mismatch: " + std::to_string(itemCount) + " vs " + argv[3]);
         std::cout << itemCount << " items listed in " << argv[2] << '\n';
     }
-    else if (argc == 4 && std::string(argv[1]) == "--expect-item")
+    else if (argc == 4 && argv[1] == "--expect-item")
     {
-        const auto items = traverse(createItemPathZip(Zstr("zip:") + Zstring(argv[2])));
+        const auto items = traverse(createItemPathZip(Zstr("zip:") + utfTo<Zstring>(argv[2])));
         std::string listing;
         for (const auto& [relPath, item] : items)
             listing += "\n    " + relPath;
-        check(items.contains(argv[3]), std::string("missing in archive listing: ") + argv[3] + "\n  listed:" + listing);
+        check(items.contains(argv[3]), "missing in archive listing: " + argv[3] + "\n  listed:" + listing);
         std::cout << "listed: " << argv[3] << '\n';
     }
     else if (argc == 3)
-        compareWithReference(argv[1], argv[2]);
+        compareWithReference(utfTo<Zstring>(argv[1]), fs::path(std::u8string(argv[2].begin(), argv[2].end())));
     else
     {
         std::cerr << "usage: zip_afs_test <archive.zip> <reference folder>\n"
@@ -248,3 +263,16 @@ int main(int argc, char* argv[])
     std::cout << "OK\n";
     return EXIT_SUCCESS;
 }
+
+
+#if defined ZEN_WIN //linked with -municode: main() would get the arguments in the ANSI code page
+int wmain(int argc, wchar_t* argv[])
+{
+    std::vector<std::string> args;
+    for (int i = 0; i < argc; ++i)
+        args.push_back(utfTo<std::string>(std::wstring_view(argv[i])));
+    return runTest(args);
+}
+#else
+int main(int argc, char* argv[]) { return runTest({argv, argv + argc}); }
+#endif
