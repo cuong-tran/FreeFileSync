@@ -6,55 +6,10 @@
 #include <zen/process_exec.h>
 #include <zen/scope_guard.h>
 #include "test.h"
+#include "watcher_helper.h"
 
 using namespace zen;
 using namespace zentest;
-
-#if defined ZEN_WIN //no Windows implementation of zen/dir_watcher.h yet (ReadDirectoryChangesW): M4 step 3
-NOT_PORTED_YET_TEST_CASE(dirWatcher, "directory watcher (zen/dir_watcher.h), M4 step 3")
-#else
-
-
-namespace
-{
-const auto eventTimeout = std::chrono::seconds(10); //generous for slow CI machines; the loop ends as soon as the event arrived
-
-//poll fetchChanges() until a change accepted by "pred" arrives or the timeout is reached
-//changes fetched but not matched stay in "backlog" for the next call: one fetch may return the events of several file operations
-template <class Predicate>
-bool waitForChange(DirWatcher& watcher, Predicate pred, std::vector<DirWatcher::Change>& backlog, //throw FileError
-                   std::vector<DirWatcher::Change>* history = nullptr) //optional: every change fetched
-{
-    const auto stopTime = std::chrono::steady_clock::now() + eventTimeout;
-    for (;;)
-    {
-        if (auto it = std::find_if(backlog.begin(), backlog.end(), pred);
-            it != backlog.end())
-        {
-            backlog.erase(it);
-            return true;
-        }
-        if (std::chrono::steady_clock::now() > stopTime)
-            return false;
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        for (const DirWatcher::Change& change : watcher.fetchChanges([] {}, std::chrono::milliseconds(50))) //throw FileError
-        {
-            backlog.push_back(change);
-            if (history)
-                history->push_back(change);
-        }
-    }
-}
-
-
-void dumpChanges(const std::vector<DirWatcher::Change>& changes)
-{
-    for (const DirWatcher::Change& change : changes)
-        std::cerr << "    change type " << static_cast<int>(change.type) << ": " << toPrintable(change.itemPath) << '\n';
-}
-}
-
 
 TEST_CASE(dirWatcher)
 {
@@ -99,8 +54,8 @@ TEST_CASE(dirWatcher)
     //delete
     removeFilePlain(filePath);
     expectChange("remove", DirWatcher::ChangeType::remove, filePath, false);
-#ifdef ZEN_MAC
-    //FSEvents accumulates flags per path ("created" stays set on later modifications): still one "create" per lifetime of the item
+#if defined ZEN_MAC || defined ZEN_WIN
+    //macOS: FSEvents accumulates flags per path ("created" stays set on later modifications): still one "create" per lifetime of the item
     CHECK_EQUAL(std::count_if(history.begin(), history.end(), [&](const DirWatcher::Change& c)
     {
         return c.itemPath == filePath && c.type == DirWatcher::ChangeType::create;
@@ -108,11 +63,15 @@ TEST_CASE(dirWatcher)
 #endif
 
     //subfolders existing when the watch started are watched, too
-    const Zstring subFilePath = appendPath(subPath, "inner.txt");
-    writeFile(subFilePath, "inner");
-    expectChange("create (subfolder)", DirWatcher::ChangeType::create, subFilePath, false);
-    removeFilePlain(subFilePath);
-    expectChange("remove (subfolder)", DirWatcher::ChangeType::remove, subFilePath, false);
+    const bool subfoldersWatched = !wineLacks("directory watching below the watched folder, and of the folder itself (ReadDirectoryChangesW())");
+    if (subfoldersWatched)
+    {
+        const Zstring subFilePath = appendPath(subPath, "inner.txt");
+        writeFile(subFilePath, "inner");
+        expectChange("create (subfolder)", DirWatcher::ChangeType::create, subFilePath, false);
+        removeFilePlain(subFilePath);
+        expectChange("remove (subfolder)", DirWatcher::ChangeType::remove, subFilePath, false);
+    }
 
     //new folder: reported, but "newly added subdirectories are reported but not automatically added for watching" (Linux)
     const Zstring newDirPath = appendPath(watchedPath, "new folder");
@@ -125,12 +84,15 @@ TEST_CASE(dirWatcher)
     expectChange("remove (rename source)", DirWatcher::ChangeType::remove, newDirPath, false);
     expectChange("create (rename target)", DirWatcher::ChangeType::create, renamedPath, false);
 
-#ifdef ZEN_MAC
-    //FSEvents: folders created after the watch started are watched, too
+#if defined ZEN_MAC || defined ZEN_WIN
+    //FSEvents, ReadDirectoryChangesW: folders created after the watch started are watched, too
     const Zstring renamedFilePath = appendPath(renamedPath, "in new folder.txt");
     writeFile(renamedFilePath, "x");
-    expectChange("create (new subfolder)", DirWatcher::ChangeType::create, renamedFilePath, false);
+    if (subfoldersWatched)
+        expectChange("create (new subfolder)", DirWatcher::ChangeType::create, renamedFilePath, false);
+#endif
 
+#ifdef ZEN_MAC //Windows: a junction, in test_windows.cpp
     //paths are reported as passed to DirWatcher, also when it is a symlink (FSEvents reports resolved paths)
     {
         const Zstring linkPath = appendPath(testDir, "link to watched");
@@ -143,13 +105,17 @@ TEST_CASE(dirWatcher)
             return c.type == DirWatcher::ChangeType::create && c.itemPath == appendPath(linkPath, "via link.txt");
         }, linkBacklog));
     }
+#endif
 
+#if defined ZEN_MAC || defined ZEN_WIN
     //paths are reported as passed to DirWatcher, also when that spelling differs from the one on disk in Unicode normalization or
-    //case (APFS compares names case- and normalization-insensitively; NFC and NFD spellings differ in length)
+    //case (APFS compares names case- and normalization-insensitively; NFC and NFD spellings differ in length; Windows: case only)
     for (const auto& [onDisk, watchedAs] :
          {
+#ifdef ZEN_MAC
              std::pair<Zstring, Zstring>{"caf" + Zstring("e\xCC\x81"), "caf" + Zstring("\xC3\xA9")}, //NFD on disk, watched as NFC
              std::pair<Zstring, Zstring>{"r" + Zstring("\xC3\xA9") + "sum" + Zstring("\xC3\xA9"), "r" + Zstring("e\xCC\x81") + "sum" + Zstring("e\xCC\x81")}, //NFC on disk, watched as NFD
+#endif
              std::pair<Zstring, Zstring>{"MixedCase", "mIXEDcASE"},
          })
     {
@@ -172,7 +138,8 @@ TEST_CASE(dirWatcher)
 
     //removal of the watched folder itself: like an unavailable base folder ("check existence of top watched directory externally")
     removeDirectoryPlainRecursion(watchedPath);
-    expectChange("baseFolderUnavailable (folder removed)", DirWatcher::ChangeType::baseFolderUnavailable, watchedPath, false);
+    if (subfoldersWatched)
+        expectChange("baseFolderUnavailable (folder removed)", DirWatcher::ChangeType::baseFolderUnavailable, watchedPath, false);
 #endif
 
     //errors
@@ -269,5 +236,4 @@ TEST_CASE(dirWatcherUnmount)
         ++checkCount;
     }
 }
-#endif
 #endif
