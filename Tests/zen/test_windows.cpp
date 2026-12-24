@@ -1126,6 +1126,14 @@ SANDBOX_TEST_CASE(windowsVolume)
         writeSparseFile(filePath, sizeLimit);
         CHECK_NO_THROW(deleteFromTrash(impl::moveToRecycleBinGetTrashPath(filePath)));
         CHECK(getRecyclerSetting(volume.getSettingsKey(), L"MaxCapacity") == static_cast<DWORD>(5119));
+
+        //the drive is removed before the result can be checked: "not found" doesn't mean that the item was deleted
+        writeSparseFile(filePath, sizeLimit + 1);
+        (void)fetchExtraLog();
+        CHECK_THROWS_NOT(FileError, ErrorDeletedPermanently, impl::moveToRecycleBinTest(filePath, {.checkSize = false, .onAfterShell = [&] { volume.detach(); }}));
+        CHECK(!pathExists(filePath));
+        const ErrorLog log = fetchExtraLog();
+        CHECK(log.size() == 1 && contains(log[0].message, "It is not known"));
     }
 
     //too small for a recycle bin
@@ -1135,6 +1143,12 @@ SANDBOX_TEST_CASE(windowsVolume)
         writeFile(filePath, "x");
         CHECK_THROWS(RecycleBinUnavailable, moveToRecycleBin(filePath));
         CHECK(pathExists(filePath));
+
+        //...and removed: nothing was deleted, the reason for that counts
+        (void)fetchExtraLog();
+        CHECK_THROWS(RecycleBinUnavailable, impl::moveToRecycleBinTest(filePath, {.onAfterShell = [&] { volume.detach(); }}));
+        CHECK(!pathExists(filePath));
+        CHECK(fetchExtraLog().empty());
     }
 
     //a user folder redirected to a network share: has a recycle bin, with settings of its own
@@ -1143,7 +1157,7 @@ SANDBOX_TEST_CASE(windowsVolume)
         const Zstring redirectedPath = appendPath(sharePath, "redirected");
         createDirectory(redirectedPath);
 
-        const RedirectedFolder music(L"{4BD8D571-6D19-48D3-BE97-422220080E43}", redirectedPath);
+        const RedirectedFolder outer(L"{33E28130-4E1E-4676-835A-98395C3BC3BB}" /*Pictures*/, redirectedPath);
 
         const Zstring filePath = appendPath(redirectedPath, "file");
         writeFile(filePath, std::string(3 * megaByte, 'x'));
@@ -1151,7 +1165,7 @@ SANDBOX_TEST_CASE(windowsVolume)
         CHECK_NO_THROW(trashPath = impl::moveToRecycleBinGetTrashPath(filePath)); //limit not known yet
         CHECK(contains(trashPath, "\\redirected\\$RECYCLE.BIN\\"));
 
-        music.getSettings().set(L"MaxCapacity", 1);
+        outer.getSettings().set(L"MaxCapacity", 1);
         writeFile(filePath, std::string(megaByte + 1, 'x'));
         checkNotRecycled(filePath, {});
         checkNotRecycled(filePath, {.checkSize = false});
@@ -1163,12 +1177,12 @@ SANDBOX_TEST_CASE(windowsVolume)
         {
             const Zstring innerPath = appendPath(redirectedPath, "inner");
             createDirectory(innerPath);
-            const RedirectedFolder pictures(L"{33E28130-4E1E-4676-835A-98395C3BC3BB}", innerPath);
+            const RedirectedFolder inner(L"{4BD8D571-6D19-48D3-BE97-422220080E43}" /*Music*/, innerPath); //comes last in the registry: don't take the first match
             const Zstring innerFilePath = appendPath(innerPath, "file");
             for (const auto& [limitOuter, limitInner] : {std::pair<DWORD, DWORD>{1, 5}, std::pair<DWORD, DWORD>{5, 1}})
             {
-                music   .getSettings().set(L"MaxCapacity", limitOuter);
-                pictures.getSettings().set(L"MaxCapacity", limitInner);
+                outer.getSettings().set(L"MaxCapacity", limitOuter);
+                inner.getSettings().set(L"MaxCapacity", limitInner);
                 for (const bool checkSize : {true, false})
                 {
                     writeFile(innerFilePath, std::string(3 * megaByte, 'x'));
