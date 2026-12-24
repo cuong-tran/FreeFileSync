@@ -29,9 +29,7 @@ Running log for the multi-platform port. The plan is in [`docs/PORTING_PLAN.md`]
 
 ## Paused
 
-Paused by the owner on 2026-11-30 for a two-day break; both engineer sessions are idle and have written a "Status at pause" section into their hand-over notes in the shared notes folder (`m4-step2-windows-report.md`, `mac-eng-report-2026-11-30.md`). To resume: the owner says go; the coordinator re-reads those notes and PR #18, takes #18 (head `ab30a6e`, branch `claude/m4-windows-step2`, all checks green), has the step 2 review fixes (findings below) checked by a second review, merges #18 into `dev` once green, and starts M4 step 3 (directory watcher, recycle bin, shutdown, sockets). The macOS engineer has no assigned work; candidates are in Open issues (VoiceOver for `zen::Grid`, RealTimeSync dependency files, CONTRIBUTING.md notes).
-
-Earlier pause (2026-11-25, before M4) was lifted on 2026-11-30, when the owner restarted the work with a team of sessions.
+Not paused. The two-day pause of 2026-11-30 ended on 2026-12-24, when the owner said to continue (plan approved that day: close M4 step 2 with a second review, then steps 3 to 5, then the M4 pull request; the macOS engineer does small leftovers on `claude/mac-leftovers`, then idles; engineers stay separate sessions on the owner's MacBook). Upstream is still 14.13 (the monthly import of 2026-12-02 found nothing).
 
 ## Team
 
@@ -135,6 +133,9 @@ No Windows machine is available (the Parallels entries in the home folder point 
 | 2026-11-30 | Windows path comparison uses Windows' own case table (BMP, ordinal, no normalization), so σ and ς differ there | Matches how NTFS sees names; a sync between two Windows folders must agree with the file system. |
 | 2026-11-30 | Windows: `Zstring` stays UTF-8; paths reach Win32 only through `toWinApiPath()` (UTF-16, `\\?\` or `\\?\UNC\` for absolute paths) | One conversion point; long paths without the manifest. Names with unpaired UTF-16 surrogates (valid on NTFS) cannot be represented: they are listed with U+FFFD, and using them throws `FileError` (checked on windows-2025). |
 | 2026-11-30 | Work paused by the owner for two days | |
+| 2026-12-24 | Work resumed; engineers stay separate sessions, reviewers and the test/upstream roles are subagents of the coordinator | Asked by the owner. |
+| 2026-12-24 | Windows `escapeCommandArg()`: a user's command template that puts its own quotes around a macro is not supported, as on Linux and macOS | FreeFileSync's own macros are inserted unquoted and `main_dlg.cpp` strips quotes around them; same limitation as the POSIX quoting. |
+| 2026-12-24 | The `%` cases of the cmd.exe round-trip test are checked only on `windows-2025` | Wine's cmd.exe handles `%` and carets differently from Windows'; Wine is the second device, Windows the reference. |
 
 ## Needed from the repository owner
 
