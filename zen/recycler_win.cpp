@@ -8,6 +8,7 @@
 #include "recycler.h"
 #include <exception>
 #include <thread>
+#include <system_error>
 #include "file_access.h"
 #include "file_traverser.h"
 #include "format_unit.h"
@@ -473,7 +474,14 @@ Zstring recycleOnOwnThread(const Zstring& itemPath, bool checkSize) //throw File
         }
         catch (...) { exception = std::current_exception(); }
     };
-    std::thread(recycle).join();
+    try
+    {
+        std::thread(recycle).join(); //throw std::system_error
+    }
+    catch (const std::system_error& e) //e.g. not enough resources for a new thread
+    {
+        throw FileError(replaceCpy(_("Unable to move %x to the recycle bin."), L"%x", fmtPath(itemPath)), formatSystemError("std::thread", L"", utfTo<std::wstring>(e.what())));
+    }
 
     if (exception)
         std::rethrow_exception(exception); //throw FileError, RecycleBinUnavailable
