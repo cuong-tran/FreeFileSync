@@ -343,6 +343,17 @@ bool changeArrives(DirWatcher& watcher, DirWatcher::ChangeType type, const Zstri
     dumpChanges(history);
     return false;
 }
+
+
+//a letter without a drive; none left is a failure of the test, not a reason to skip it
+std::optional<char> getFreeDriveLetter()
+{
+    for (char letter = 'P'; letter <= 'Y'; ++letter)
+        if (::GetDriveTypeW((std::wstring(1, letter) + L":\\").c_str()) == DRIVE_NO_ROOT_DIR)
+            return letter;
+    reportFailure(__FILE__, __LINE__, "no free drive letter from P: to Y:");
+    return std::nullopt;
+}
 }
 
 
@@ -477,13 +488,11 @@ TEST_CASE(windowsDirWatcher)
     }
 
     //the drive of the watched folder disappears (a drive letter for a folder: no admin rights needed)
+    if (const std::optional<char> letter = getFreeDriveLetter())
     {
         const Zstring watchedPath = appendPath(testDir, "watched drive");
         createDirectory(watchedPath);
-        Zstring drive;
-        for (char letter = 'P'; letter <= 'Y' && drive.empty(); ++letter)
-            if (::GetDriveTypeW((std::wstring(1, letter) + L":\\").c_str()) == DRIVE_NO_ROOT_DIR)
-                drive = Zstring(1, letter) + ':';
+        const Zstring drive = Zstring(1, *letter) + ':';
         const auto [exitCode, output] = runCmd("subst " + drive + ' ' + escapeCommandArg(watchedPath)); //throw SysError
         CHECK_EQUAL(exitCode, 0);
         bool attached = exitCode == 0;
@@ -687,10 +696,10 @@ SANDBOX_TEST_CASE(windowsVolume)
         return;
     }
 
-    char letter = 0;
-    for (char l = 'P'; l <= 'Y' && letter == 0; ++l)
-        if (::GetDriveTypeW((std::wstring(1, l) + L":\\").c_str()) == DRIVE_NO_ROOT_DIR)
-            letter = l;
+    const std::optional<char> freeLetter = getFreeDriveLetter();
+    if (!freeLetter)
+        return;
+    const char letter = *freeLetter;
     const Zstring drive = Zstring(1, letter) + ":\\";
     const Zstring imagePath = appendPath(testDir, "volume.vhdx");
 
