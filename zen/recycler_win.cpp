@@ -22,6 +22,7 @@
 #include <shellapi.h> //FOF_*
 #include <sherrors.h> //COPYENGINE_E_*
 #include <commctrl.h> //TDM_CLICK_BUTTON
+#include <shlobj.h>   //SHGetKnownFolderPath
 
 using namespace zen;
 
@@ -221,7 +222,45 @@ std::optional<uint64_t> getRecycleBinLimit(const std::wstring& itemPathApi)
         return (firstPart / 10 + (volumeSize.QuadPart - firstPart) / 20) / megaByte * megaByte;
     }
 
-    return std::nullopt;
+    //network share: no recycle bin, except for redirected user folders
+    const std::optional<std::wstring> itemPath = getFinalPath(itemPathApi, VOLUME_NAME_DOS);
+    if (!itemPath)
+        return std::nullopt;
+
+    HKEY hKey = nullptr;
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER, (settingsKey + L"KnownFolder").c_str(), 0, KEY_ENUMERATE_SUB_KEYS, &hKey) != ERROR_SUCCESS)
+        return std::nullopt;
+    ZEN_ON_SCOPE_EXIT(::RegCloseKey(hKey));
+
+    for (DWORD i = 0;; ++i)
+    {
+        wchar_t folderGuid[256] = {}; //"{4BD8D571-6D19-48D3-BE97-422220080E43}"; 255: maximum length of key names
+        DWORD charCount = static_cast<DWORD>(std::size(folderGuid));
+        if (::RegEnumKeyExW(hKey, i, folderGuid, &charCount, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+            return std::nullopt; //ERROR_NO_MORE_ITEMS
+
+        GUID folderId = {};
+        if (FAILED(::CLSIDFromString(folderGuid, &folderId)))
+            continue;
+
+        PWSTR folderPath = nullptr;
+        ZEN_ON_SCOPE_EXIT(::CoTaskMemFree(folderPath)); //"regardless of whether [it] succeeds"
+        if (FAILED(::SHGetKnownFolderPath(folderId, KF_FLAG_DONT_VERIFY, nullptr, &folderPath)) || !folderPath)
+            continue;
+
+        const std::optional<std::wstring> folderPathFinal = getFinalPath(toWinApiPath(utfTo<Zstring>(std::wstring(folderPath))), VOLUME_NAME_DOS);
+        if (!folderPathFinal)
+            continue;
+
+        const std::wstring folderPrefix = endsWith(*folderPathFinal, L'\\') ? *folderPathFinal : *folderPathFinal + L'\\';
+        if (itemPath->size() > folderPrefix.size() &&
+            ::CompareStringOrdinal(itemPath->c_str(), static_cast<int>(folderPrefix.size()), folderPrefix.c_str(), static_cast<int>(folderPrefix.size()), TRUE /*bIgnoreCase*/) == CSTR_EQUAL)
+        {
+            if (const std::optional<uint64_t> maxCapacity = readRegistryNumber(settingsKey + LR"(KnownFolder\)" + folderGuid, L"MaxCapacity"))
+                return *maxCapacity * megaByte;
+            return std::nullopt;
+        }
+    }
 }
 
 
