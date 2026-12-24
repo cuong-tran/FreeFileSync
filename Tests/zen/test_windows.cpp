@@ -657,7 +657,7 @@ SANDBOX_TEST_CASE(windowsRecycler)
         writeFile(appendPath(folderPath, relPath), "deep");
         try
         {
-            const Zstring trashPath = checkSize ? impl::moveToRecycleBinGetTrashPath(folderPath) : impl::moveToRecycleBinNoSizeCheck(folderPath); //throw FileError, RecycleBinUnavailable
+            const Zstring trashPath = checkSize ? impl::moveToRecycleBinGetTrashPath(folderPath) : impl::moveToRecycleBinTest(folderPath, {.checkSize = false}); //throw FileError, RecycleBinUnavailable
             CHECK(!pathExists(folderPath));
             CHECK_EQUAL(readFile(appendPath(trashPath, relPath)), std::string("deep"));
             deleteFromTrash(trashPath); //throw FileError
@@ -804,7 +804,7 @@ SANDBOX_TEST_CASE(windowsVolume)
         writeFile(filePath, std::string(static_cast<size_t>(fileSize), 'x'));
         try
         {
-            (void)(checkSize ? impl::moveToRecycleBinGetTrashPath(itemPath) : impl::moveToRecycleBinNoSizeCheck(itemPath)); //throw FileError, RecycleBinUnavailable
+            (void)(checkSize ? impl::moveToRecycleBinGetTrashPath(itemPath) : impl::moveToRecycleBinTest(itemPath, {.checkSize = false})); //throw FileError, RecycleBinUnavailable
             reportFailure(__FILE__, __LINE__, "not refused: " + std::to_string(fileSize) + " bytes");
         }
         catch (const RecycleBinUnavailable& e) { reportFailure(__FILE__, __LINE__, utfTo<std::string>(e.toString())); }
@@ -854,7 +854,7 @@ SANDBOX_TEST_CASE(windowsVolume)
         CHECK_EQUAL(::RegSetKeyValueW(HKEY_CURRENT_USER, regKey.c_str(), L"NukeOnDelete", REG_DWORD, &nukeOnDelete, sizeof(nukeOnDelete)), static_cast<LSTATUS>(ERROR_SUCCESS));
         writeFile(smallPath, "small");
         CHECK_THROWS(RecycleBinUnavailable, impl::moveToRecycleBinGetTrashPath(smallPath));
-        CHECK_THROWS(RecycleBinUnavailable, impl::moveToRecycleBinNoSizeCheck(smallPath)); //the shell says so, too
+        CHECK_THROWS(RecycleBinUnavailable, impl::moveToRecycleBinTest(smallPath, {.checkSize = false})); //the shell says so, too
         CHECK_EQUAL(readFile(smallPath), std::string("small"));
     }
 

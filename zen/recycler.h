@@ -18,7 +18,7 @@ namespace zen
 
     Windows: -> Recycler API (IFileOperation) always available
              -> can be called from any thread: needs no COM initialization by the caller, and doesn't change its state
-             -> RecycleBinUnavailable only if the volume has none; items the recycle bin can't take (e.g. path too long): FileError
+             -> RecycleBinUnavailable only if there is none; items the recycle bin can't take (e.g. path too long): FileError
 
     Linux: Compiler flags: `pkg-config --cflags gio-2.0`
            Linker   flags: `pkg-config --libs gio-2.0`
@@ -37,8 +37,12 @@ namespace impl
 //the result is empty if the item was moved, but the trash didn't tell where to
 Zstring moveToRecycleBinGetTrashPath(const Zstring& itemPath); //throw FileError, RecycleBinUnavailable
 #if defined ZEN_WIN
-//without the check that the item fits into the recycle bin: tests that the second line of defence holds, too
-Zstring moveToRecycleBinNoSizeCheck(const Zstring& itemPath); //throw FileError, RecycleBinUnavailable
+//switch off what protects the item, one by one: tests that the rest still works. Never use outside of tests!
+struct RecycleTestOptions
+{
+    bool checkSize = true;
+};
+Zstring moveToRecycleBinTest(const Zstring& itemPath, const RecycleTestOptions& testOptions); //throw FileError, RecycleBinUnavailable
 #endif
 }
 #endif
