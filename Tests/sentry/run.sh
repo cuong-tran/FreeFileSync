@@ -261,6 +261,11 @@ kept_reports() # <name> <app>: number of envelopes and crash dumps kept for a la
     find "$db/cache" "$db/pending" -type f \( -name '*.envelope' -o -name '*.dmp' \) 2>/dev/null | wc -l
 }
 
+# In every GlobalSettings.xml written here: the last update check was just now, so the main window doesn't ask freefilesync.org.
+# Without it, a first start checks, and once upstream has a newer release than these sources the "... is available!" dialog
+# opens over the main window and takes the keyboard input meant for it (as sync_test --write-global does for the Mac checks).
+LAST_CHECK="    <LastOnlineCheck>$(date +%s)</LastOnlineCheck>"
+
 # settings <name> <true|false>: GlobalSettings.xml with this answer to the first-start notice. RealTimeSync needs Language
 # and ColorTheme as well (it ignores a file without them); FreeFileSync takes defaults for the other settings. The welcome
 # dialog counts as seen, so that no modal dialog is in the way of GUI driving.
@@ -270,7 +275,7 @@ settings()
     mkdir -p "$dir"
     printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<FreeFileSync XmlType="GLOBAL" XmlFormat="28">' \
         '    <Language Code="en_US"/>' '    <ColorTheme Appearance="Default"/>' \
-        "    <WelcomeDialogVersion>$VERSION</WelcomeDialogVersion>" \
+        "$LAST_CHECK" "    <WelcomeDialogVersion>$VERSION</WelcomeDialogVersion>" \
         "    <CrashReports Enabled=\"$2\"/>" '</FreeFileSync>' > "$dir/GlobalSettings.xml"
     [ "${#RUN_AS[@]}" -eq 0 ] || chown -R nobody: "$WORK/$1"
 }
@@ -595,7 +600,7 @@ start_server "$name"
 new_home "$name" >/dev/null
 mkdir -p "$WORK/$name/home/.config/FreeFileSync"
 printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<FreeFileSync XmlType="GLOBAL" XmlFormat="28">' \
-    '    <WelcomeDialogVersion>'"$VERSION"'</WelcomeDialogVersion>' '</FreeFileSync>' > "$WORK/$name/home/.config/FreeFileSync/GlobalSettings.xml"
+    "$LAST_CHECK" "    <WelcomeDialogVersion>$VERSION</WelcomeDialogVersion>" '</FreeFileSync>' > "$WORK/$name/home/.config/FreeFileSync/GlobalSettings.xml"
 [ "${#RUN_AS[@]}" -eq 0 ] || chown -R nobody: "$WORK/$name"
 cat > "$WORK/$name/drive.sh" <<'EOF'
 # A: first start without an answer => the notice; answer "don't send": focus the checkbox (shift+Tab), untick it, close
@@ -677,7 +682,7 @@ name=o-options-no-answer
 new_home "$name" >/dev/null
 mkdir -p "$WORK/$name/home/.config/FreeFileSync"
 printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<FreeFileSync XmlType="GLOBAL" XmlFormat="28">' \
-    '    <WelcomeDialogVersion>'"$VERSION"'</WelcomeDialogVersion>' '</FreeFileSync>' > "$WORK/$name/home/.config/FreeFileSync/GlobalSettings.xml"
+    "$LAST_CHECK" "    <WelcomeDialogVersion>$VERSION</WelcomeDialogVersion>" '</FreeFileSync>' > "$WORK/$name/home/.config/FreeFileSync/GlobalSettings.xml"
 [ "${#RUN_AS[@]}" -eq 0 ] || chown -R nobody: "$WORK/$name"
 cat > "$WORK/$name/drive.sh" <<'EOF'
 FFS_NO_CRASH_REPORT=1 "$FFS" > "$OUT/a.log" 2>&1 &
