@@ -32,9 +32,15 @@ void NameFilter::parseFilterPhrase(const Zstring& filterPhrase, FilterSet& filte
     if constexpr (FILE_NAME_SEPARATOR != Zstr('/' )) replace(filterPhraseNorm, Zstr('/'),  FILE_NAME_SEPARATOR);
     if constexpr (FILE_NAME_SEPARATOR != Zstr('\\')) replace(filterPhraseNorm, Zstr('\\'), FILE_NAME_SEPARATOR);
 
+#if defined ZEN_WIN
+    static_assert(FILE_NAME_SEPARATOR == '\\');
+    const Zstring sepAsterisk = Zstr("\\*");
+    const Zstring asteriskSep = Zstr("*\\");
+#else
     static_assert(FILE_NAME_SEPARATOR == '/');
     const Zstring sepAsterisk = Zstr("/*");
     const Zstring asteriskSep = Zstr("*/");
+#endif
 
     auto processTail = [&](const ZstringView phrase)
     {

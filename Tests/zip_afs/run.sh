@@ -5,6 +5,10 @@
 #   STDLIB: "libc++" to build against LLVM's libc++ instead of the compiler's default C++ library (like the makefiles' STDLIB)
 #   ARCH:   macOS only: arm64 or x86_64 (default: the host's); the other one is cross-compiled and runs under Rosetta 2
 #   CXXFLAGS, LDFLAGS from the environment are appended to the compile/link commands
+#   Windows (x64): FFS_TARGET=win-x86_64 cross-builds zip_afs_test.exe on Linux with llvm-mingw (.github/build/fetch-llvm-mingw.sh) and
+#           zlib from .build/deps/win-x86_64 (build-zlib.sh; FFS_DEPS_PREFIX), and runs it with ZIP_TEST_RUNNER (default: wine)
+#   ZIP_TEST_KEEP=<folder>: keep the test program and the test archives there ("tests.tar"), to run them elsewhere:
+#   ZIP_TEST_PREBUILT=<folder>: run these instead of building, e.g. on Windows (Git Bash)
 set -euo pipefail
 if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
     echo "bash 4.4 or newer needed (this is $BASH_VERSION); on macOS: brew install bash" >&2 # empty arrays under set -u, negative indexes
@@ -20,7 +24,28 @@ ZEN_SOURCES=("$ROOT"/zen/{zstring,file_path,resolve_path,file_access,file_io,fil
 PLATFORM_FLAGS=()
 PLATFORM_LIBS=()
 OBJC_SOURCES=()
-case "$(uname -s)" in
+EXE=""
+RUNNER=() # runs the test program: e.g. wine
+toNative() { echo "$1"; } # path as the test program takes it
+if [ "${FFS_TARGET:-}" = win-x86_64 ]; then
+    EXE=.exe
+    read -r -a RUNNER <<< "${ZIP_TEST_RUNNER-wine}"
+    toNative() { winepath -w "$1"; }
+fi
+if [ -z "${ZIP_TEST_PREBUILT:-}" ]; then
+case "$(uname -s)$([ "${FFS_TARGET:-}" != win-x86_64 ] || echo -win)" in
+    Linux-win)
+        LLVM_MINGW_VERSION="$(sed -nE 's/^FFS_LLVM_MINGW_VERSION=([0-9]+).*/\1/p' "$ROOT/.github/build/common.sh")"
+        LLVM_MINGW_DIR="${FFS_LLVM_MINGW:-$ROOT/.build/toolchains/llvm-mingw-$LLVM_MINGW_VERSION-ucrt-ubuntu-22.04-x86_64}"
+        CXX="$LLVM_MINGW_DIR/bin/x86_64-w64-mingw32-clang++"
+        [ -x "$CXX" ] || { echo "no llvm-mingw in $LLVM_MINGW_DIR: run .github/build/fetch-llvm-mingw.sh first (or set FFS_LLVM_MINGW)" >&2; exit 2; }
+        PREFIX="${FFS_DEPS_PREFIX:-$ROOT/.build/deps/win-x86_64}"
+        read -r -a PLATFORM_FLAGS <<< "$(sed -nE 's/^winTargetFlags := (.*)$/\1/p' "$ROOT/FreeFileSync/Source/platform.mk")"
+        [ ${#PLATFORM_FLAGS[@]} -gt 0 ] || { echo "no winTargetFlags in FreeFileSync/Source/platform.mk" >&2; exit 2; }
+        PLATFORM_FLAGS+=(-I"$PREFIX/include")
+        PLATFORM_LIBS+=(-static -municode -L"$PREFIX/lib" -lz -lbcrypt -lshell32 -lole32 -luuid -ladvapi32)
+        ZEN_SOURCES+=("$ROOT"/zen/{file_io_win,file_traverser_win,process_exec_win,sys_info_win}.cpp)
+        ;;
     Linux)
         CXX="${CXX:-g++}"
         #glib >= 2.78 can make g_free() a function-like macro, which breaks "::g_free(ptr)" in zen/zstring.cpp:
@@ -79,7 +104,7 @@ done
     "$ROOT/FreeFileSync/Source/afs/zip.cpp" \
     "$ROOT/FreeFileSync/Source/afs/abstract.cpp" \
     "${ZEN_SOURCES[@]}" "${OBJC_OBJECTS[@]}" \
-    "${PLATFORM_LIBS[@]}" "${LDFLAGS_USER[@]}" -o "$WORK/zip_afs_test"
+    "${PLATFORM_LIBS[@]}" "${LDFLAGS_USER[@]}" -o "$WORK/zip_afs_test$EXE"
 
 if [ "${ZIP_TEST_COMPILE_ONLY:-0}" = 1 ]; then
     echo "== built (ZIP_TEST_COMPILE_ONLY=1: not run)"
@@ -176,19 +201,34 @@ EOF
 zip -q -r "$WORK/infozip.zip" .                 # Info-ZIP: extended time stamps, UTF-8 names
 zip -q -r -fz "$WORK/infozip64.zip" .           # force Zip64 extra fields
 cd "$WORK"
+if [ -n "${ZIP_TEST_KEEP:-}" ]; then # a tar file keeps the modification times
+    mkdir -p "$ZIP_TEST_KEEP"
+    tar -cf "$ZIP_TEST_KEEP/tests.tar" ref ./*.zip "zip_afs_test$EXE"
+    [ ${#RUNNER[@]} -gt 0 ] || [ -z "$EXE" ] || { echo "== built and kept in $ZIP_TEST_KEEP (no ZIP_TEST_RUNNER: not run)"; exit 0; }
+fi
+else # ZIP_TEST_PREBUILT
+    case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=.exe; RUNNER=(); toNative() { cygpath -w "$1"; } ;; esac
+    tar -xf "$ZIP_TEST_PREBUILT/tests.tar" -C "$WORK"
+    cd "$WORK"
+fi
 
 echo "== test"
+WORK_NATIVE="$(toNative "$WORK")"
+SEP=/; [ -z "$EXE" ] || SEP='\'
+run_test() { "${RUNNER[@]}" "$WORK/zip_afs_test$EXE" "$@"; }
 for archive in py_deflate py_stored py_zip64 sfx_py_deflate sfx_py_zip64 infozip infozip64; do
-    "$WORK/zip_afs_test" "$WORK/$archive.zip" "$REF"
+    run_test "$WORK_NATIVE$SEP$archive.zip" "$WORK_NATIVE${SEP}ref"
 done
-cp "$WORK/py_deflate.zip" "$WORK/pipe|name.zip"       # '|' in the archive name must not be taken as the inner path separator
-"$WORK/zip_afs_test" "$WORK/pipe|name.zip" "$REF"
-"$WORK/zip_afs_test" --expect-read-error "$WORK/corrupt.zip" corrupt.txt
-"$WORK/zip_afs_test" --expect-item-count "$WORK/many.zip" 65540
-"$WORK/zip_afs_test" --expect-item-count "$WORK/unsafe.zip" 3
-"$WORK/zip_afs_test" --expect-item-count "$WORK/comment.zip" 1
-"$WORK/zip_afs_test" --expect-item-count "$WORK/unflagged.zip" 2
-"$WORK/zip_afs_test" --expect-item "$WORK/unflagged.zip" "├⌐_dos.txt"  # CP437
-"$WORK/zip_afs_test" --expect-item "$WORK/unflagged.zip" "é_unix.txt"  # UTF-8
+if [ -z "$EXE" ]; then # not a valid name on Windows
+    cp "$WORK/py_deflate.zip" "$WORK/pipe|name.zip"   # '|' in the archive name must not be taken as the inner path separator
+    run_test "$WORK/pipe|name.zip" "$WORK/ref"
+fi
+run_test --expect-read-error "$WORK_NATIVE${SEP}corrupt.zip" corrupt.txt
+run_test --expect-item-count "$WORK_NATIVE${SEP}many.zip" 65540
+run_test --expect-item-count "$WORK_NATIVE${SEP}unsafe.zip" 3
+run_test --expect-item-count "$WORK_NATIVE${SEP}comment.zip" 1
+run_test --expect-item-count "$WORK_NATIVE${SEP}unflagged.zip" 2
+run_test --expect-item "$WORK_NATIVE${SEP}unflagged.zip" "├⌐_dos.txt"  # CP437
+run_test --expect-item "$WORK_NATIVE${SEP}unflagged.zip" "é_unix.txt"  # UTF-8
 
 echo "== all ZIP tests passed"

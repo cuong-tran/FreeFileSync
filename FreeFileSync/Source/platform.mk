@@ -1,9 +1,15 @@
 #Target platform for the FreeFileSync and RealTimeSync makefiles (docs/PORTING_PLAN.md, "Build system"), included by both right
 #after CXX is set. The Linux build stays as upstream wrote it; this file only decides which platform block the makefiles use.
 #
-#   TARGET_OS  "linux" or "mac" (default: the build host's, from uname -s). Cross builds are not supported yet: macOS needs
-#              Apple's SDK, so it is built on a Mac; Windows ("win") comes with M4.
+#   TARGET_OS  "linux" or "mac" (default: the build host's, from uname -s), or "win": Windows x64, cross-compiled on an x86_64 Linux host
+#              with llvm-mingw. macOS needs Apple's SDK, so it is built on a Mac.
 #   ARCH       macOS only: "arm64" or "x86_64" (default: the host's). The other one is cross-compiled with -arch on the same Mac.
+#
+#Windows (TARGET_OS=win) also takes:
+#   FFS_LLVM_MINGW   the toolchain (default: where .github/build/fetch-llvm-mingw.sh puts it). Its compiler is used whatever CXX says
+#   FFS_CXX_LAUNCHER a program that runs the compiler, e.g. ccache
+#   FFS_DEPS_PREFIX  the static libraries built by .github/build/build.sh with FFS_TARGET=win-x86_64 (default: <repo>/.build/deps/win-x86_64)
+#So far only the engine ("make engine") builds for Windows, not the apps: M4 step 5 of docs/PORTING_PLAN.md
 #
 #macOS (TARGET_OS=mac) also takes:
 #   FFS_DEPS_PREFIX  the static libraries built by .github/build/build.sh with FFS_TARGET=macos-<arch>
@@ -66,11 +72,32 @@ else ifeq ($(TARGET_OS),mac)
     #the prefix's .pc files only (Homebrew's describe libraries for the host architecture), plus one for the SDK's zlib, which
     #the prefix's libcurl and libssh2 require (without it, pkg-config fails for them and prints nothing on stdout)
     macPkgConfig := PKG_CONFIG_LIBDIR=$(FFS_DEPS_PREFIX)/lib/pkgconfig:$(abspath $(platformMkDir)../../.github/build/pkgconfig-macos) pkg-config
+else ifeq ($(TARGET_OS),win)
+    ifeq ($(filter Linux,$(hostOs))$(platformOnlyClean),)
+        $(error TARGET_OS=win: Windows builds are cross-compiled on an x86_64 Linux host (this is $(hostOs)))
+    endif
+    ifneq ($(platformOnlyClean),yes)
+        winToolchainVersion := $(shell sed -nE 's/^FFS_LLVM_MINGW_VERSION=([0-9]+).*/\1/p' $(platformMkDir)../../.github/build/common.sh)
+        FFS_LLVM_MINGW ?= $(abspath $(platformMkDir)../../.build)/toolchains/llvm-mingw-$(winToolchainVersion)-ucrt-ubuntu-22.04-x86_64
+        ifeq ($(wildcard $(FFS_LLVM_MINGW)/bin/x86_64-w64-mingw32-clang++),)
+            $(error TARGET_OS=win: no llvm-mingw in $(FFS_LLVM_MINGW); run .github/build/fetch-llvm-mingw.sh or set FFS_LLVM_MINGW)
+        endif
+        override CXX := $(strip $(FFS_CXX_LAUNCHER) $(FFS_LLVM_MINGW)/bin/x86_64-w64-mingw32-clang++)
+        override AR  := $(FFS_LLVM_MINGW)/bin/x86_64-w64-mingw32-ar
+
+        FFS_DEPS_PREFIX ?= $(abspath $(platformMkDir)../../.build/deps/win-x86_64)
+        ifeq ($(wildcard $(FFS_DEPS_PREFIX)/bin/wx-config),)
+            $(error TARGET_OS=win: no wxWidgets in $(FFS_DEPS_PREFIX); build the libraries with "FFS_TARGET=win-x86_64 .github/build/build.sh" or set FFS_DEPS_PREFIX)
+        endif
+    endif
+    winWxConfig  := $(FFS_DEPS_PREFIX)/bin/wx-config
+    winPkgConfig := PKG_CONFIG_LIBDIR=$(FFS_DEPS_PREFIX)/lib/pkgconfig pkg-config
+    #as for macOS: no path of the build machine in the executables
+    winPathFlags := -ffile-prefix-map=$(abspath $(platformMkDir)../..)=.
 else
-    $(error TARGET_OS must be "linux" or "mac", not "$(TARGET_OS)")
+    $(error TARGET_OS must be "linux", "mac" or "win", not "$(TARGET_OS)")
 endif
 
-#Windows (M4 of docs/PORTING_PLAN.md; the makefiles' Windows block follows in step 4): the macros every Windows compile needs before
-#any system header is read: the Windows 10 API level (mingw-w64 defaults to Windows 7), the Unicode ("W") Win32 functions, no
+#Windows: the macros every Windows compile needs before any system header is read: the Windows 10 API level (mingw-w64 defaults to Windows 7), the Unicode ("W") Win32 functions, no
 #min/max macros from windows.h. Defined once, here: Tests/zen/run.sh and .github/build/windows-report.sh read this line.
 winTargetFlags := -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DNTDDI_VERSION=0x0A000000 -DUNICODE -D_UNICODE -DNOMINMAX

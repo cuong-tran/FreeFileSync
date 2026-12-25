@@ -1,0 +1,529 @@
+// Windows: what is special there about a sync: attributes, long paths, junctions, files in use, the recycle bin, file icons
+
+#include <zen/build_info.h>
+#ifdef ZEN_WIN
+#include <zen/file_access.h>
+#include <zen/process_exec.h>
+#include <zen/scope_guard.h>
+#include <zen/win.h>
+#include <FreeFileSync/Source/afs/native.h>
+#include "sync_test.h"
+
+using namespace zen;
+using namespace fff;
+using namespace zentest;
+using namespace synctest;
+namespace fs = std::filesystem;
+
+
+namespace
+{
+const time_t t0 = timeBase();
+
+DWORD getAttributes(const Zstring& rootPath, const std::string& relPath) //only those that are copied
+{
+    const DWORD attr = ::GetFileAttributesW(toWinApiPath(itemPath(rootPath, relPath)).c_str());
+    return attr == INVALID_FILE_ATTRIBUTES ? attr : attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+}
+
+void setAttributes(const Zstring& rootPath, const std::string& relPath, DWORD attr)
+{
+    CHECK(::SetFileAttributesW(toWinApiPath(itemPath(rootPath, relPath)).c_str(), attr));
+}
+
+size_t countMessages(const std::vector<std::string>& messages, const std::string& text)
+{
+    return std::count_if(messages.begin(), messages.end(), [&](const std::string& msg) { return contains(msg, text); });
+}
+}
+
+
+TEST_CASE(syncWinAttributes)
+{
+    const Zstring left  = appendPath(testDir, "left");
+    const Zstring right = appendPath(testDir, "right");
+    makeTree(left,
+    {
+        {"read-only.txt",          {Entry::Type::file, "read-only", t0}},
+        {"hidden.txt",             {Entry::Type::file, "hidden", t0}},
+        {"changed.txt",            {Entry::Type::file, "new version", t0 + TIME_STEP}},
+        {"hidden folder",          {Entry::Type::folder}},
+        {"hidden folder/file.txt", {Entry::Type::file, "x", t0}},
+    });
+    makeTree(right,
+    {
+        {"changed.txt",            {Entry::Type::file, "old version", t0}},
+        {"gone.txt",               {Entry::Type::file, "x", t0}},
+        {"gone folder/file.txt",   {Entry::Type::file, "x", t0}},
+    });
+    setAttributes(left, "read-only.txt", FILE_ATTRIBUTE_READONLY);
+    setAttributes(left, "hidden.txt",    FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    setAttributes(left, "hidden folder", FILE_ATTRIBUTE_HIDDEN);
+    //read-only items on the target must not be in the way, neither for overwriting nor for deleting
+    for (const char* relPath : {"changed.txt", "gone.txt", "gone folder/file.txt", "gone folder"})
+        setAttributes(right, relPath, FILE_ATTRIBUTE_READONLY);
+
+    const RunResult res = runSync({.left = left, .right = right});
+    CHECK_NO_ERRORS(res);
+    CHECK_TREES_EQUAL(readTree(right), readTree(left));
+    for (const char* relPath : {"read-only.txt", "hidden.txt", "changed.txt", "hidden folder", "hidden folder/file.txt"})
+        CHECK_EQUAL(getAttributes(right, relPath), getAttributes(left, relPath));
+    CHECK(compareOnly({.left = left, .right = right}).allEqual);
+
+    //the database of a two-way sync is hidden, and can be written again
+    for (int i = 0; i < 2; ++i)
+    {
+        makeFile(left, "new " + std::to_string(i), "x", t0);
+        CHECK_NO_ERRORS(runSync({.left = left, .right = right, .syncVar = SyncVariant::twoWay}));
+        for (const Zstring& root : {left, right})
+            CHECK_EQUAL(getAttributes(root, ".sync.ffs_db"), static_cast<DWORD>(FILE_ATTRIBUTE_HIDDEN));
+    }
+    CHECK_TREES_EQUAL(readTree(right), readTree(left));
+}
+
+
+//item paths over 260 characters: create, update, rename and delete
+TEST_CASE(syncWinLongPaths)
+{
+    const Zstring left  = appendPath(testDir, "left");
+    const Zstring right = appendPath(testDir, "right");
+    const std::string folder = std::string(120, 'a') + '/' + std::string(120, 'b') + '/' + std::string(120, 'c');
+    makeFile(left, folder + "/file.txt",    "new",  t0);
+    makeFile(left, folder + "/changed.txt", "old",  t0);
+    makeFile(left, folder + "/gone.txt",    "gone", t0);
+    makeFile(left, folder + "/" + std::string(250, 'x'), "long name", t0);
+    makeFolder(right, "");
+
+    CHECK_NO_ERRORS(runSync({.left = left, .right = right}));
+    CHECK_TREES_EQUAL(readTree(right), readTree(left));
+
+    makeFile(left, folder + "/changed.txt", "new version", t0 + TIME_STEP);
+    fs::remove(toPath(itemPath(left, folder + "/gone.txt")));
+    fs::rename(toPath(itemPath(left, folder + "/file.txt")), toPath(itemPath(left, folder + "/File.txt")));
+    const RunResult res = runSync({.left = left, .right = right, .deletion = DeletionVariant::versioning, .versioningFolder = appendPath(testDir, "versions")});
+    CHECK_NO_ERRORS(res);
+    CHECK_TREES_EQUAL(readTree(right), readTree(left));
+    CHECK_EQUAL(readFile(itemPath(appendPath(testDir, "versions"), folder + "/gone.txt")),    std::string("gone"));
+    CHECK_EQUAL(readFile(itemPath(appendPath(testDir, "versions"), folder + "/changed.txt")), std::string("old"));
+
+    fs::remove_all(toPath(itemPath(left, std::string(120, 'a'))));
+    makeFolder(left, "");
+    CHECK_NO_ERRORS(runSync({.left = left, .right = right}));
+    CHECK(readTree(right).empty());
+}
+
+
+//junctions are handled like symbolic links to folders
+TEST_CASE(syncWinJunctions)
+{
+    if (wineLacks("junctions (mklink /J)"))
+        return;
+
+    const Zstring target = appendPath(testDir, "target");
+    makeFile(target, "keep.txt", "keep", t0);
+
+    for (const SymLinkHandling handling : {SymLinkHandling::exclude, SymLinkHandling::asLink, SymLinkHandling::follow})
+    {
+        const Zstring name = numberTo<Zstring>(static_cast<int>(handling));
+        const Zstring left  = appendPath(testDir, "left "  + name);
+        const Zstring right = appendPath(testDir, "right " + name);
+        makeFile(left, "file.txt", "x", t0);
+        makeFolder(right, "");
+        runShell("mklink /J " + escapeCommandArg(itemPath(left,  "junction")) + ' ' + escapeCommandArg(target));
+        runShell("mklink /J " + escapeCommandArg(itemPath(right, "gone junction")) + ' ' + escapeCommandArg(target));
+
+        CHECK_NO_ERRORS(runSync({.left = left, .right = right, .handleSymlinks = handling}));
+
+        auto isLink = [&](const std::string& relPath) { return getItemType(itemPath(right, relPath)) == zen::ItemType::symlink; }; //throw FileError
+        switch (handling)
+        {
+            case SymLinkHandling::exclude:
+                CHECK(!pathExists(itemPath(right, "junction")));
+                CHECK(pathExists(itemPath(right, "gone junction")));
+                break;
+            case SymLinkHandling::asLink:
+                CHECK(pathExists(itemPath(right, "junction")) && isLink("junction"));
+                CHECK(!pathExists(itemPath(right, "gone junction")));
+                break;
+            case SymLinkHandling::follow:
+                CHECK(pathExists(itemPath(right, "junction/keep.txt")) && !isLink("junction"));
+                CHECK(!pathExists(itemPath(right, "gone junction")));
+                break;
+        }
+        CHECK_EQUAL(readFile(appendPath(target, "keep.txt")), std::string("keep")); //never deleted through a link
+        CHECK(compareOnly({.left = left, .right = right, .handleSymlinks = handling}).allEqual);
+        for (const Zstring& link : {itemPath(left, "junction"), itemPath(right, "junction"), itemPath(right, "gone junction")}) //remove_all() overlooks dangling ones
+            if (pathExists(link) && getItemType(link) == zen::ItemType::symlink)
+                removeSymlinkPlain(link); //throw FileError
+    }
+}
+
+
+//files that another program has open without sharing: an error for each, the rest is synchronized
+TEST_CASE(syncWinFileInUse)
+{
+    const Zstring left  = appendPath(testDir, "left");
+    const Zstring right = appendPath(testDir, "right");
+    makeTree(left,
+    {
+        {"a source in use.txt", {Entry::Type::file, "new version", t0 + TIME_STEP}},
+        {"b target in use.txt", {Entry::Type::file, "new version", t0 + TIME_STEP}},
+        {"free.txt",            {Entry::Type::file, "new version", t0 + TIME_STEP}},
+    });
+    makeTree(right,
+    {
+        {"a source in use.txt", {Entry::Type::file, "old version", t0}},
+        {"b target in use.txt", {Entry::Type::file, "old version", t0}},
+        {"free.txt",            {Entry::Type::file, "old version", t0}},
+    });
+    {
+        auto openExclusively = [](const Zstring& filePath) { return ::CreateFileW(toWinApiPath(filePath).c_str(), GENERIC_READ, 0 /*dwShareMode*/, nullptr, OPEN_EXISTING, 0, nullptr); };
+        const HANDLE hSource = openExclusively(itemPath(left,  "a source in use.txt"));
+        const HANDLE hTarget = openExclusively(itemPath(right, "b target in use.txt"));
+        CHECK(hSource != INVALID_HANDLE_VALUE && hTarget != INVALID_HANDLE_VALUE);
+        ZEN_ON_SCOPE_EXIT(::CloseHandle(hSource); ::CloseHandle(hTarget));
+
+        const RunResult res = runSync({.left = left, .right = right});
+        CHECK_EQUAL(res.errors.size(), static_cast<size_t>(2));
+        CHECK_EQUAL(countMessages(res.errors, "a source in use.txt"), static_cast<size_t>(1));
+        CHECK_EQUAL(countMessages(res.errors, "b target in use.txt"), static_cast<size_t>(1));
+        if (res.errors.size() != 2)
+            std::cerr << res.toString();
+    }
+    const Tree tree = readTree(right); //no temporary files left behind, either
+    CHECK_EQUAL(tree.size(), static_cast<size_t>(3));
+    CHECK_EQUAL(readFile(itemPath(right, "a source in use.txt")), std::string("old version"));
+    CHECK_EQUAL(readFile(itemPath(right, "b target in use.txt")), std::string("old version"));
+    CHECK_EQUAL(readFile(itemPath(right, "free.txt")),            std::string("new version"));
+
+    CHECK_NO_ERRORS(runSync({.left = left, .right = right}));
+    CHECK_TREES_EQUAL(readTree(right), readTree(left));
+}
+
+
+//a two-way database with file IDs that don't match anymore, as after a sync of the same folders by Linux or macOS (network share): the
+//file IDs are only used to find moved files, everything else goes by name, size and time
+TEST_CASE(syncWinDatabaseOtherFileIds)
+{
+    const Zstring left  = appendPath(testDir, "left");
+    const Zstring right = appendPath(testDir, "right");
+    const SyncCfg cfg{.left = left, .right = right, .syncVar = SyncVariant::twoWay};
+    const Tree tree
+    {
+        {"keep.txt",         {Entry::Type::file, "keep", t0}},
+        {"gone left.txt",    {Entry::Type::file, "gone left", t0}},
+        {"sub",              {Entry::Type::folder}},
+        {"sub/changed.txt",  {Entry::Type::file, "old version", t0}},
+    };
+    makeTree(left, tree);
+    makeFolder(right, "");
+    CHECK_NO_ERRORS(runSync(cfg));
+
+    //the same files again, but new ones for the file system
+    for (const Zstring& root : {left, right})
+        for (const auto& [relPath, e] : tree)
+            if (e.type == Entry::Type::file)
+            {
+                makeFile(root, relPath + ".new", e.content, e.modTime);
+                fs::remove(toPath(itemPath(root, relPath)));
+                fs::rename(toPath(itemPath(root, relPath + ".new")), toPath(itemPath(root, relPath)));
+            }
+    CHECK(compareOnly(cfg).allEqual);
+
+    fs::remove(toPath(itemPath(left, "gone left.txt")));
+    makeFile(right, "sub/changed.txt", "new version", t0 + TIME_STEP);
+    const RunResult res = runSync(cfg);
+    CHECK_NO_ERRORS(res);
+    CHECK_EQUAL(res.conflicts, 0);
+    CHECK_EQUAL(res.opCount(SO_DELETE_RIGHT), 1);
+    CHECK_EQUAL(res.opCount(SO_OVERWRITE_LEFT), 1);
+    if (res.plan.size() != 2)
+        std::cerr << res.toString();
+    CHECK_TREES_EQUAL(readTree(left), readTree(right));
+}
+
+
+namespace
+{
+//a server that lists whatever names it likes. Everything but the listing fails (and is counted)
+class HostileFileSystem : public AbstractFileSystem
+{
+public:
+    explicit HostileFileSystem(const std::vector<std::pair<ItemType, Zstring>>& items) : items_(items) {}
+
+    mutable std::vector<std::string> traversed; //folders
+    mutable std::vector<std::string> removed;
+
+private:
+    [[noreturn]] static void fail() { throw FileError(L"HostileFileSystem: not supported"); }
+    static std::string toStr(const AfsPath& path) { return utfTo<std::string>(path.value); }
+
+    void traverseFolderRecursive(const TraverserWorkload& workload, size_t parallelOps) const override
+    {
+        for (auto [folderPath, cb] : workload)
+        {
+            traversed.push_back(toStr(folderPath));
+            for (const auto& [type, name] : items_)
+                switch (type)
+                {
+                    case ItemType::file:
+                        cb->onFile({name, 1, 0, 0, false});
+                        break;
+                    case ItemType::folder:
+                        if (std::shared_ptr<TraverserCallback> cbSub = cb->onFolder({name, false}))
+                            traversed.push_back(toStr(folderPath) + '|' + utfTo<std::string>(name));
+                        break;
+                    case ItemType::symlink:
+                        if (cb->onSymlink({name, 0}) == TraverserCallback::HandleLink::follow)
+                            cb->onFile({name, 1, 0, 0, true});
+                        break;
+                }
+        }
+    }
+    std::optional<ItemType> getItemTypeIfExists(const AfsPath&) const override { return ItemType::folder; }
+    ItemType getItemType(const AfsPath&) const override { return ItemType::folder; }
+    void removeFilePlain   (const AfsPath& path) const override { removed.push_back(toStr(path)); }
+    void removeSymlinkPlain(const AfsPath& path) const override { removed.push_back(toStr(path)); }
+    void removeFolderPlain (const AfsPath& path) const override { removed.push_back(toStr(path)); }
+    void removeFolderIfExistsRecursion(const AfsPath& path, const std::function<void(const std::wstring&)>& onFile,
+                                       const std::function<void(const std::wstring&)>& onSymlink, const std::function<void(const std::wstring&)>& onFolder) const override
+    {
+        AbstractFileSystem::removeFolderIfExistsRecursion(path, onFile, onSymlink, onFolder); //the default implementation, as all file systems do
+    }
+    std::wstring getDisplayPath(const AfsPath& path) const override { return L"hostile:" + utfTo<std::wstring>(path.value); }
+
+    Zstring getInitPathPhrase(const AfsPath&) const override { return "hostile:"; }
+    std::vector<Zstring> getPathPhraseAliases(const AfsPath&) const override { return {}; }
+    bool isNullFileSystem() const override { return false; }
+    std::weak_ordering compareDeviceSameAfsType(const AbstractFileSystem&) const override { return std::weak_ordering::equivalent; }
+    void createFolderPlain(const AfsPath&) const override { fail(); }
+    AbstractPath getSymlinkResolvedPath(const AfsPath&) const override { fail(); }
+    bool equalSymlinkContentForSameAfsType(const AfsPath&, const AbstractPath&) const override { fail(); }
+    std::unique_ptr<InputStream> getInputStream(const AfsPath&) const override { fail(); }
+    std::unique_ptr<OutputStreamImpl> getOutputStream(const AfsPath&, std::optional<uint64_t>, std::optional<time_t>) const override { fail(); }
+    bool supportsPermissions(const AfsPath&) const override { return false; }
+    void moveAndRenameItemForSameAfsType(const AfsPath&, const AbstractPath&) const override { fail(); }
+    FileCopyResult copyFileForSameAfsType(const AfsPath&, const StreamAttributes&, const AbstractPath&, bool, const IoCallback&) const override { fail(); }
+    void copyNewFolderForSameAfsType(const AfsPath&, const AbstractPath&, bool) const override { fail(); }
+    void copySymlinkForSameAfsType(const AfsPath&, const AbstractPath&, bool) const override { fail(); }
+    FileIconHolder getFileIcon(const AfsPath&, int) const override { fail(); }
+    ImageHolder getThumbnailImage(const AfsPath&, int) const override { fail(); }
+    void authenticateAccess(const RequestPasswordFun&) const override {}
+    bool hasNativeTransactionalCopy() const override { return false; }
+    int64_t getFreeDiskSpace(const AfsPath&) const override { return -1; }
+    std::unique_ptr<RecycleSession> createRecyclerSession(const AfsPath&) const override { fail(); }
+    void moveToRecycleBin(const AfsPath&) const override { fail(); }
+
+    const std::vector<std::pair<ItemType, Zstring>> items_;
+};
+
+
+struct ItemCollector : public AFS::TraverserCallback
+{
+    explicit ItemCollector(bool withSubFolders) : withSubFolders_(withSubFolders) {}
+
+    void       onFile   (const AFS::FileInfo&    fi) override { names.push_back(utfTo<std::string>(fi.itemName)); }
+    HandleLink onSymlink(const AFS::SymlinkInfo& si) override { return HandleLink::follow; }
+    std::shared_ptr<TraverserCallback> onFolder(const AFS::FolderInfo& fi) override
+    {
+        names.push_back(utfTo<std::string>(fi.itemName));
+        return withSubFolders_ ? std::make_shared<ItemCollector>(false) : nullptr;
+    }
+    HandleError reportDirError (const ErrorInfo&) override { errors.push_back("folder error"); return HandleError::ignore; }
+    HandleError reportItemError(const ErrorInfo& errorInfo, const Zstring& itemName) override
+    {
+        if (errorInfo.retryNumber == 0)
+            return HandleError::retry;
+        errors.push_back(utfTo<std::string>(errorInfo.msg));
+        return HandleError::ignore;
+    }
+    std::vector<std::string> names;
+    std::vector<std::string> errors;
+
+private:
+    const bool withSubFolders_;
+};
+}
+
+
+//item names that are paths or alternate data streams on Windows must not reach the engine or the file system, whatever file system lists them
+TEST_CASE(syncWinUnsafeItemNames)
+{
+    using ItemType = AFS::ItemType;
+    const std::vector<Zstring> unsafeNames{"..", ".", "", "a\\b", "..\\..\\x", "\\x", "x\\", "a/b", "../x", Zstring("a\0b", 3)};
+    const std::vector<Zstring> safeNames{"file.txt", "..file", "file..", "...", "a:b", "sub folder", " "}; //"a:b" is refused when it is created: below
+
+    std::vector<std::pair<ItemType, Zstring>> safeItems;
+    std::vector<std::pair<ItemType, Zstring>> allItems;
+    for (const ItemType type : {ItemType::file, ItemType::folder, ItemType::symlink})
+    {
+        for (const Zstring& name : safeNames)
+        {
+            safeItems.emplace_back(type, name);
+            allItems .emplace_back(type, name);
+        }
+        for (const Zstring& name : unsafeNames)
+            allItems.emplace_back(type, name);
+    }
+
+    const auto hostileFs = makeSharedRef<HostileFileSystem>(allItems);
+    const AfsDevice device = hostileFs;
+    const AbstractPath hostileFolder(device, AfsPath("base"));
+
+    auto collector = std::make_shared<ItemCollector>(true /*withSubFolders*/);
+    AFS::traverseFolderRecursive(device, {{hostileFolder.afsPath, collector}}, 1 /*parallelOps*/);
+    CHECK_EQUAL(collector->names .size(), 3 * safeNames.size());
+    CHECK_EQUAL(collector->errors.size(), 3 * unsafeNames.size());
+    CHECK_EQUAL(hostileFs.ref().traversed.size(), 1 + safeNames.size()); //no unsafe folder is entered
+    for (const std::string& name : collector->names)
+        CHECK(std::find(safeNames.begin(), safeNames.end(), Zstring(name)) != safeNames.end());
+    CHECK(contains(collector->errors[0], "hostile:base"));
+
+    //deleting a folder with such an item: an error before anything is deleted
+    CHECK_THROWS(FileError, AFS::traverseFolder(hostileFolder, nullptr, nullptr, nullptr));
+    CHECK_THROWS(FileError, AFS::removeFolderIfExistsRecursion(hostileFolder, nullptr, nullptr, nullptr));
+    CHECK(hostileFs.ref().removed.empty());
+
+    CHECK_NO_THROW(AFS::traverseFolder(AbstractPath(makeSharedRef<HostileFileSystem>(safeItems), AfsPath("base")), nullptr, nullptr, nullptr));
+
+    writeFile(appendPath(testDir, "file.txt"), "x");
+    const AbstractPath folderPath = createItemPathNative(testDir);
+    const AbstractPath filePath   = AFS::appendRelPath(folderPath, "file.txt");
+    const AbstractPath streamPath = AFS::appendRelPath(folderPath, "file.txt:stream");
+    CHECK_THROWS(FileError, AFS::createFolderPlain(streamPath));
+    CHECK_THROWS(FileError, AFS::getOutputStream(streamPath, std::nullopt /*streamSize*/, std::nullopt /*modTime*/));
+    CHECK_THROWS(FileError, AFS::moveAndRenameItem(filePath, streamPath));
+    CHECK_EQUAL(readFile(appendPath(testDir, "file.txt")), std::string("x"));
+    CHECK(::GetFileAttributesW(toWinApiPath(appendPath(testDir, "file.txt:stream")).c_str()) == INVALID_FILE_ATTRIBUTES);
+}
+
+
+//a lock file that nobody owns anymore: waits until no life signs are seen for 12 seconds, then goes on
+TEST_CASE(syncWinAbandonedLock)
+{
+    const Zstring left  = appendPath(testDir, "left");
+    const Zstring right = appendPath(testDir, "right");
+    makeFile(left, "file.txt", "x", t0);
+    makeFolder(right, "");
+    writeFile(itemPath(right, "sync.ffs_lock"), "abandoned");
+
+    CHECK_NO_ERRORS(runSync({.left = left, .right = right}));
+    CHECK(!pathExists(itemPath(right, "sync.ffs_lock")));
+    CHECK_TREES_EQUAL(readTree(right), readTree(left));
+}
+
+
+SANDBOX_TEST_CASE(syncWinRecycleBin)
+{
+    if (wineLacks("the recycle bin (IFileOperation)"))
+        return;
+
+    const Zstring left  = appendPath(testDir, "left");
+    const Zstring right = appendPath(testDir, "right");
+    const std::string goneFile    = uniqueName("gone.txt");
+    const std::string goneFolder  = uniqueName("gone folder");
+    const std::string changedFile = uniqueName("changed.txt");
+    makeFile(left,  changedFile, "new version", t0 + TIME_STEP);
+    makeFile(right, changedFile, "old version", t0);
+    makeFile(right, goneFile, "deleted file", t0);
+    makeFile(right, goneFolder + "/inside.txt", "inside deleted folder", t0);
+
+    CHECK_NO_ERRORS(runSync({.left = left, .right = right, .deletion = DeletionVariant::recycler}));
+    CHECK_TREES_EQUAL(readTree(right), readTree(left));
+
+    //"$I<id>" has the original path (UTF-16), "$R<id>" is the item. Look only at those of this test, and delete them
+    std::map<std::string, fs::path> recycled; //original name => item
+    const fs::path recycleBin = toPath(Zstring(1, testDir[0]) + ":\\$Recycle.Bin");
+    for (const fs::directory_entry& userBin : fs::directory_iterator(recycleBin, fs::directory_options::skip_permission_denied))
+    {
+        std::error_code ec;
+        for (auto it = fs::directory_iterator(userBin.path(), ec); !ec && it != fs::directory_iterator(); it.increment(ec))
+            if (const std::wstring name = it->path().filename().wstring(); startsWith(name, L"$I"))
+            {
+                std::ifstream in(it->path(), std::ios::binary);
+                const std::string info((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                in.close();
+                for (const std::string& itemName : {goneFile, goneFolder, changedFile})
+                {
+                    const std::wstring itemNameW = utfTo<std::wstring>(itemName);
+                    if (contains(info, std::string(reinterpret_cast<const char*>(itemNameW.c_str()), itemNameW.size() * sizeof(wchar_t))))
+                    {
+                        recycled[itemName] = userBin.path() / (L"$R" + name.substr(2));
+                        fs::remove(it->path());
+                        break;
+                    }
+                }
+            }
+    }
+    CHECK_EQUAL(recycled.size(), static_cast<size_t>(3));
+    if (recycled.size() == 3)
+    {
+        CHECK_EQUAL(readFile(toZ(recycled[goneFile])),    std::string("deleted file"));
+        CHECK_EQUAL(readFile(toZ(recycled[changedFile])), std::string("old version")); //the overwritten version, too
+        CHECK_EQUAL(readFile(toZ(recycled[goneFolder] / "inside.txt")), std::string("inside deleted folder"));
+    }
+    for (const auto& [itemName, path] : recycled)
+        fs::remove_all(path);
+
+    //network share: no recycle bin. A warning, then deleted permanently: the engine's rule on every platform
+    const Zstring share = "\\\\localhost\\" + Zstring(1, testDir[0]) + '$' + Zstring(testDir.begin() + 2, testDir.end());
+    if (!pathExists(share))
+        std::cout << "   no access to " << toPrintable(share) << ": test without network share" << std::endl;
+    else
+    {
+        makeFile(right, goneFile, "deleted file", t0);
+        const RunResult res = runSync({.left = appendPath(share, "left"), .right = appendPath(share, "right"), .deletion = DeletionVariant::recycler});
+        CHECK_NO_ERRORS(res);
+        CHECK(countMessages(res.warnings, "recycle bin") > 0);
+        CHECK_TREES_EQUAL(readTree(right), readTree(left));
+    }
+}
+
+
+//an item larger than the recycle bin: an error, and the item stays. Changes the user's setting for a moment: only on a throwaway machine
+SANDBOX_TEST_CASE(syncWinRecycleBinTooSmall)
+{
+    if (const char* allowed = std::getenv("ZEN_TEST_VHD"); !allowed || std::string(allowed) != "1")
+    {
+        std::cout << "   SKIPPED: changes the size of the recycle bin (ZEN_TEST_VHD=1 is not set)" << std::endl;
+        return;
+    }
+    std::wstring volumeName(100, L'\0');
+    CHECK(::GetVolumeNameForVolumeMountPointW((utfTo<std::wstring>(Zstring(1, testDir[0])) + L":\\").c_str(), volumeName.data(), static_cast<DWORD>(volumeName.size())));
+    const std::wstring key = LR"(Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{)" +
+                             afterFirst<std::wstring>(beforeFirst<std::wstring>(volumeName, L'}', IfNotFoundReturn::none), L'{', IfNotFoundReturn::none) + L'}';
+    DWORD sizeBefore = 0;
+    DWORD bufSize = sizeof(sizeBefore);
+    const bool existedBefore = ::RegGetValueW(HKEY_CURRENT_USER, key.c_str(), L"MaxCapacity", RRF_RT_REG_DWORD, nullptr, &sizeBefore, &bufSize) == ERROR_SUCCESS;
+    const DWORD oneMegaByte = 1;
+    CHECK(::RegSetKeyValueW(HKEY_CURRENT_USER, key.c_str(), L"MaxCapacity", REG_DWORD, &oneMegaByte, sizeof(oneMegaByte)) == ERROR_SUCCESS);
+    ZEN_ON_SCOPE_EXIT(if (existedBefore) ::RegSetKeyValueW(HKEY_CURRENT_USER, key.c_str(), L"MaxCapacity", REG_DWORD, &sizeBefore, sizeof(sizeBefore));
+                      else ::RegDeleteKeyValueW(HKEY_CURRENT_USER, key.c_str(), L"MaxCapacity"););
+
+    const Zstring left  = appendPath(testDir, "left");
+    const Zstring right = appendPath(testDir, "right");
+    makeFile(left, "new.txt", "x", t0);
+    makeFile(right, "large.bin", std::string(3 * 1024 * 1024, 'x'), t0);
+
+    const RunResult res = runSync({.left = left, .right = right, .deletion = DeletionVariant::recycler, .autoRetryCount = 1});
+    CHECK_EQUAL(res.errors.size(), static_cast<size_t>(1));
+    CHECK_EQUAL(countMessages(res.errors, "too large for the recycle bin"), static_cast<size_t>(1));
+    CHECK(res.warnings.empty()); //no "deleted permanently instead"
+    CHECK(res.extraErrors.empty());
+    CHECK(pathExists(itemPath(right, "large.bin")));
+    CHECK(pathExists(itemPath(right, "new.txt"))); //the rest is done
+}
+
+
+TEST_CASE(syncWinIcons)
+{
+    if (wineLacks("icons and thumbnails of the shell"))
+        return;
+
+    const Zstring filePath = appendPath(testDir, "text.txt");
+    writeFile(filePath, "x");
+    CHECK_NO_THROW(CHECK(static_cast<bool>(AFS::getFileIcon(createItemPathNative(filePath), 32)))); //throw FileError
+    CHECK_THROWS(FileError, AFS::getFileIcon(createItemPathNative(appendPath(testDir, "missing")), 32));
+    CHECK_THROWS(FileError, AFS::getThumbnailImage(createItemPathNative(appendPath(testDir, "missing")), 128));
+}
+#endif

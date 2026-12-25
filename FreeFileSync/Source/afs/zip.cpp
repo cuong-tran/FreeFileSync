@@ -5,6 +5,7 @@
 // *****************************************************************************
 
 #include "zip.h"
+#include <algorithm>
 #include <cerrno>
 #include <limits>
 #include <map>
@@ -19,10 +20,19 @@
 #include <zen/utf.h>
 #include "abstract_impl.h"
 
+#include <zen/build_info.h>
+#if defined ZEN_WIN
+    #include <sys/stat.h> //S_IFMT
+    #include <zen/win.h>
+    #include <zen/file_access.h> //nativeFileTimeToTimeT
+    #if !defined S_IFLNK
+        #define S_IFLNK 0120000 //archives made on Unix hold its file types: not in the Windows headers
+    #endif
+#else
 #include <fcntl.h>    //open
 #include <unistd.h>   //pread, close
 #include <sys/stat.h> //fstat, stat
-#include <zen/build_info.h>
+#endif
 
 #if defined ZEN_MAC && !defined st_mtim
     #define st_mtim st_mtimespec //macOS names the nanosecond time stamps of struct stat st_*timespec
@@ -64,11 +74,93 @@ struct ArchiveVersion
 {
     time_t  modTime   = 0;
     int64_t modTimeNs = 0;
+#if defined ZEN_WIN
+    DWORD    device   = 0; //volume serial number
+    uint64_t inode    = 0; //file index
+#else
     dev_t   device    = 0;
     ino_t   inode     = 0;
+#endif
     bool operator==(const ArchiveVersion&) const = default;
 };
 
+#if defined ZEN_WIN
+struct ArchiveDetails
+{
+    uint64_t fileSize;
+    ArchiveVersion version;
+};
+ArchiveDetails getArchiveDetails(HANDLE hFile) //throw SysError
+{
+    BY_HANDLE_FILE_INFORMATION fileInfo = {};
+    if (!::GetFileInformationByHandle(hFile, &fileInfo))
+        THROW_LAST_SYS_ERROR("GetFileInformationByHandle");
+
+    const uint64_t ticks = (static_cast<uint64_t>(fileInfo.ftLastWriteTime.dwHighDateTime) << 32) | fileInfo.ftLastWriteTime.dwLowDateTime; //unit: 100 ns
+    return {(static_cast<uint64_t>(fileInfo.nFileSizeHigh) << 32) | fileInfo.nFileSizeLow,
+            {nativeFileTimeToTimeT(fileInfo.ftLastWriteTime), static_cast<int64_t>(ticks % 10'000'000 * 100),
+             fileInfo.dwVolumeSerialNumber, (static_cast<uint64_t>(fileInfo.nFileIndexHigh) << 32) | fileInfo.nFileIndexLow}};
+}
+
+
+class ArchiveFile //thread-safe: each ReadFile() has its own offset
+{
+public:
+    explicit ArchiveFile(const Zstring& archivePath) : //throw SysError
+        hFile_(::CreateFileW(toWinApiPath(archivePath).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE /*like open()*/, nullptr,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr))
+    {
+        if (hFile_ == INVALID_HANDLE_VALUE)
+            THROW_LAST_SYS_ERROR("CreateFile");
+    }
+
+    ~ArchiveFile() { ::CloseHandle(hFile_); }
+
+    ArchiveFile           (const ArchiveFile&) = delete;
+    ArchiveFile& operator=(const ArchiveFile&) = delete;
+
+    using Details = ArchiveDetails;
+    Details getDetails() const { return getArchiveDetails(hFile_); } //throw SysError
+
+    //read exactly "len" bytes, fail otherwise
+    void readAt(uint64_t offset, void* buffer, size_t len) const //throw SysError
+    {
+        auto it = static_cast<char*>(buffer);
+        while (len > 0)
+        {
+            OVERLAPPED overlapped = {};
+            overlapped.Offset     = static_cast<DWORD>(offset);
+            overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32);
+
+            DWORD bytesRead = 0;
+            if (!::ReadFile(hFile_, it, static_cast<DWORD>(std::min<size_t>(len, 1024 * 1024 * 1024)), &bytesRead, &overlapped))
+                if (const DWORD ec = ::GetLastError();
+                    ec != ERROR_HANDLE_EOF)
+                    throw SysError(formatSystemError("ReadFile", ec));
+            if (bytesRead == 0)
+                throw SysError(_("Unexpected end of file.") + L" [ZIP]");
+
+            it     += bytesRead;
+            offset += bytesRead;
+            len    -= bytesRead;
+        }
+    }
+
+    std::string readAt(uint64_t offset, size_t len) const //throw SysError
+    {
+        std::string buf;
+        try { buf.resize(len); } //throw std::bad_alloc, std::length_error
+        catch (const std::bad_alloc& e) { throw SysError(_("Out of memory.") + L' ' + utfTo<std::wstring>(e.what())); }
+        catch (const std::length_error& e) { throw SysError(_("Out of memory.") + L' ' + utfTo<std::wstring>(e.what())); }
+
+        readAt(offset, buf.data(), len); //throw SysError
+        return buf;
+    }
+
+private:
+    const HANDLE hFile_;
+};
+#else
 ArchiveVersion getArchiveVersion(const struct stat& fileInfo)
 {
     return {fileInfo.st_mtim.tv_sec, static_cast<int64_t>(fileInfo.st_mtim.tv_nsec), fileInfo.st_dev, fileInfo.st_ino};
@@ -139,6 +231,7 @@ public:
 private:
     int fd_ = -1;
 };
+#endif
 
 //-----------------------------------------------------------------------------------------------------------
 
@@ -501,6 +594,14 @@ public:
     {
         std::lock_guard dummy(lockIndex_); //parse each archive once, even for concurrent access
 
+#if defined ZEN_WIN
+        const ArchiveFile::Details details = ArchiveFile(archivePath).getDetails(); //throw SysError
+        if (auto it = indexes_.find(archivePath);
+            it != indexes_.end() &&
+            it->second->archiveSize    == details.fileSize &&
+            it->second->archiveVersion == details.version)
+            return it->second;
+#else
         struct stat fileInfo = {};
         if (::stat(archivePath.c_str(), &fileInfo) != 0)
             THROW_LAST_SYS_ERROR("stat");
@@ -510,6 +611,7 @@ public:
             it->second->archiveSize    == static_cast<uint64_t>(fileInfo.st_size) &&
             it->second->archiveVersion == getArchiveVersion(fileInfo))
             return it->second;
+#endif
 
         auto index = std::make_shared<const ZipIndex>(parseZipArchive(archivePath)); //throw SysError
         indexes_[archivePath] = index;
@@ -710,6 +812,15 @@ private:
     std::optional<ItemType> getItemTypeIfExistsImpl(const AfsPath& itemPath) const //throw SysError
     {
         //missing archive => neither the root nor any item inside exists (e.g. base folder "zip:/media/usb/backup.zip|docs" on an unmounted drive)
+#if defined ZEN_WIN
+        if (::GetFileAttributesW(toWinApiPath(archivePath_).c_str()) == INVALID_FILE_ATTRIBUTES)
+        {
+            const DWORD ec = ::GetLastError();
+            if (ec == ERROR_FILE_NOT_FOUND || ec == ERROR_PATH_NOT_FOUND)
+                return std::nullopt;
+            throw SysError(formatSystemError("GetFileAttributes", ec));
+        }
+#else
         struct stat fileInfo = {};
         if (::stat(archivePath_.c_str(), &fileInfo) != 0)
         {
@@ -717,6 +828,7 @@ private:
                 return std::nullopt;
             THROW_LAST_SYS_ERROR("stat");
         }
+#endif
 
         const std::shared_ptr<const ZipIndex> index = getZipIndex(archivePath_); //throw SysError => also access test for the archive root
 

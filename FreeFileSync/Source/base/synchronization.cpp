@@ -8,6 +8,7 @@
 #include <tuple>
 #include <zen/process_priority.h>
 #include "algorithm.h"
+#include "comparison.h"
 #include "db_file.h"
 #include "status_handler_impl.h"
 #include "versioning.h"
@@ -15,8 +16,13 @@
 #include "../afs/concrete.h"
 #include "../afs/native.h"
 
+#include <zen/build_info.h>
+#if defined ZEN_WIN
+    #include <zen/win.h>
+#else
     #include <unistd.h> //fsync
     #include <fcntl.h>  //open
+#endif
 
 using namespace zen;
 using namespace fff;
@@ -647,6 +653,27 @@ void checkPathRaceCondition(const BaseFolderPair& baseFolderP, const BaseFolderP
 //--------------------- data verification -------------------------
 void flushFileBuffers(const Zstring& nativeFilePath) //throw FileError
 {
+#if defined ZEN_WIN
+    //a read-only file (the attribute was copied from the source) can't be opened for writing: clear the attribute for a moment
+    const std::wstring filePathW = toWinApiPath(nativeFilePath);
+    const DWORD attr = ::GetFileAttributesW(filePathW.c_str());
+    const bool isReadOnly = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY);
+    if (isReadOnly && !::SetFileAttributesW(filePathW.c_str(), attr & ~FILE_ATTRIBUTE_READONLY))
+        THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(nativeFilePath)), "SetFileAttributes");
+    ZEN_ON_SCOPE_FAIL(if (isReadOnly) ::SetFileAttributesW(filePathW.c_str(), attr));
+
+    const HANDLE hFile = ::CreateFileW(filePathW.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE)
+        THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(nativeFilePath)), "CreateFile");
+    ZEN_ON_SCOPE_EXIT(::CloseHandle(hFile));
+
+    if (!::FlushFileBuffers(hFile))
+        THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot read file %x."), L"%x", fmtPath(nativeFilePath)), "FlushFileBuffers");
+
+    if (isReadOnly && !::SetFileAttributesW(filePathW.c_str(), attr))
+        THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot write file attributes of %x."), L"%x", fmtPath(nativeFilePath)), "SetFileAttributes");
+#else
     const int fdFile = ::open(nativeFilePath.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
     if (fdFile == -1)
         THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(nativeFilePath)), "open");
@@ -654,6 +681,7 @@ void flushFileBuffers(const Zstring& nativeFilePath) //throw FileError
 
     if (::fsync(fdFile) != 0)
         THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot read file %x."), L"%x", fmtPath(nativeFilePath)), "fsync");
+#endif
 }
 
 
@@ -2545,6 +2573,12 @@ void fff::synchronize(const std::chrono::system_clock::time_point& syncStartTime
         //=> avoid redundant errors in checkBaseFolderStatus() if base folder existence test failed during comparison
         if (getCUD(folderPairStat) == 0 && !folderPairCfg.saveSyncDB)
         {
+            //change of this fork: don't skip conflicts silently, e.g. names that differ only in case, in a mirror job that is in sync otherwise
+            if (folderPairStat.conflictCount() > 0 &&
+                namesClashIfOnlyCaseDiffers(baseFolder.getAbstractPath<SelectSide::left >(),
+                                            baseFolder.getAbstractPath<SelectSide::right>()))
+                checkUnresolvedConflicts.emplace_back(&baseFolder, folderPairStat.conflictCount(), folderPairStat.getConflictsPreview());
+
             skipFolderPair[folderIndex] = true;
             continue;
         }

@@ -1,6 +1,6 @@
 // Deletion handling: permanent, versioning (replace, time stamp folder, time stamp file), recycle bin
 //
-// Recycle bin: Linux: run.sh points HOME/XDG_DATA_HOME into its sandbox, so gio moves the items into a trash folder there.
+// Recycle bin (Windows: test_windows.cpp): Linux: run.sh points HOME/XDG_DATA_HOME into its sandbox, so gio moves the items into a trash folder there.
 // macOS: NSFileManager always uses the user's real trash (~/.Trash for the startup volume, where the test folders are), so the
 // items get names unique to this run and the test deletes them from the trash again; nothing else in the trash is touched.
 
@@ -156,6 +156,7 @@ TEST_CASE(syncVersioningTimestamp)
 }
 
 
+#ifndef ZEN_WIN //renames the items: syncWinRecycleBin in test_windows.cpp
 SANDBOX_TEST_CASE(syncRecycleBin)
 {
     const Zstring left  = appendPath(testDir, "left");
@@ -238,3 +239,4 @@ SANDBOX_TEST_CASE(syncRecycleBin)
         CHECK(!res.warnings.empty());
     }
 }
+#endif

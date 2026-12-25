@@ -22,7 +22,9 @@
 #include <zen/zlib_wrap.h>
 #include "abstract_impl.h"
 #include "init_curl_libssh2.h"
+#if !defined ZEN_WIN //winsock2.h: WSAPoll()
     #include <poll.h>
+#endif
 #if defined ZEN_MAC
     #include <fcntl.h> //FD_CLOEXEC
 #endif
@@ -459,12 +461,19 @@ GdriveAccessInfo gdriveExchangeAuthCode(const GdriveAuthCode& authCode, int time
 
 GdriveAccessInfo gdriveAuthorizeAccess(const std::string& gdriveLoginHint, const std::function<void()>& updateGui /*throw X*/, int timeoutSec) //throw SysError, X
 {
+#if defined ZEN_WIN
+    initWinsock(); //throw SysError
+#endif
     //spin up a web server to wait for the HTTP GET after Google authentication
     const addrinfo hints
     {
+#if defined ZEN_WIN //loopback only: no question of the Windows firewall, no access from the network. The redirect URL below is a loopback address anyway
+        .ai_flags = 0, //no AI_PASSIVE: getaddrinfo() returns 127.0.0.1 and ::1. No AI_ADDRCONFIG: loopback addresses don't count as configured
+#else
         .ai_flags =
         AI_ADDRCONFIG | //no such issue on Linux: https://bugs.chromium.org/p/chromium/issues/detail?id=5234
         AI_PASSIVE, //the returned socket addresses will be suitable for bind(2)ing a socket that will accept(2) connections.
+#endif
         .ai_family   = AF_UNSPEC, //don't care if AF_INET or AF_INET6
         .ai_socktype = SOCK_STREAM, //we *do* care about this one!
     };
@@ -496,6 +505,11 @@ GdriveAccessInfo gdriveAuthorizeAccess(const std::string& gdriveLoginHint, const
         if (::fcntl(testSocket, F_SETFD, FD_CLOEXEC) != 0)
             THROW_LAST_SYS_ERROR("fcntl(FD_CLOEXEC)");
         fdLock.unlock();
+#elif defined ZEN_WIN //never inheritable: no lockFdInheritance() needed
+        SocketType testSocket = ::WSASocketW(ai.ai_family, ai.ai_socktype, ai.ai_protocol, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+        if (testSocket == invalidSocket)
+            THROW_LAST_SYS_ERROR_WSA("WSASocket");
+        ZEN_ON_SCOPE_FAIL(closeSocket(testSocket));
 #else
         SocketType testSocket = ::socket(ai.ai_family,    //int socket_family
                                          SOCK_CLOEXEC |
@@ -563,6 +577,8 @@ GdriveAccessInfo gdriveAuthorizeAccess(const std::string& gdriveLoginHint, const
 #if defined ZEN_MAC //accept() below must not block: see there
     if (const int flags = ::fcntl(socket, F_GETFL); flags == -1 || ::fcntl(socket, F_SETFL, flags | O_NONBLOCK) != 0)
         THROW_LAST_SYS_ERROR("fcntl(O_NONBLOCK)");
+#elif defined ZEN_WIN //the same: accept() is called with a process-wide lock held
+    setNonBlocking(socket, true); //throw SysError
 #endif
 
 
@@ -601,8 +617,13 @@ GdriveAccessInfo gdriveAuthorizeAccess(const std::string& gdriveLoginHint, const
             const int waitTimeMs = 100;
             pollfd fds[] = {{socket, POLLIN}};
 
+#if defined ZEN_WIN
+            const char* functionName = "WSAPoll";
+            const int rv = ::WSAPoll(fds, static_cast<ULONG>(std::size(fds)), waitTimeMs);
+#else
             const char* functionName = "poll";
             const int rv = ::poll(fds, std::size(fds), waitTimeMs); //int timeout
+#endif
             if (rv < 0)
                 THROW_LAST_SYS_ERROR_WSA(functionName);
             else if (rv != 0)
@@ -646,6 +667,23 @@ GdriveAccessInfo gdriveAuthorizeAccess(const std::string& gdriveLoginHint, const
             closeSocket(clientSocket);
             throw SysError(formatSystemError("setsockopt(SO_NOSIGPIPE)", ec));
         }
+#elif defined ZEN_WIN //accept() has no flag for a socket that is not inherited by child processes: see getBoundSocket(), macOS
+        std::unique_lock fdLock = lockFdInheritance();
+        const SocketType clientSocket = ::accept(socket,   //SOCKET s
+                                                 nullptr,  //sockaddr* addr
+                                                 nullptr); //int* addrlen
+        if (clientSocket == invalidSocket)
+        {
+            const int ec = ::WSAGetLastError();
+            fdLock.unlock();
+            if (ec == WSAEWOULDBLOCK || ec == WSAECONNRESET || ec == WSAECONNABORTED)
+                continue;
+            throw SysError(formatSystemError("accept", static_cast<ErrorCode>(ec)));
+        }
+        ::SetHandleInformation(reinterpret_cast<HANDLE>(clientSocket), HANDLE_FLAG_INHERIT, 0);
+        fdLock.unlock();
+        try { setNonBlocking(clientSocket, false); /*throw SysError; inherited from the listening socket*/ }
+        catch (const SysError&) { closeSocket(clientSocket); throw; }
 #else
         const int clientSocket = ::accept4(socket,        //int sockfd
                                            nullptr,       //sockaddr* addr

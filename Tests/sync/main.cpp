@@ -35,20 +35,24 @@ using namespace zentest;
 namespace fs = std::filesystem;
 
 
-int main(int argc, char* argv[])
+namespace
 {
-    if (argc == 6 && std::string(argv[1]) == "--write-batch")
+int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0] is the program
+{
+    const size_t argc = argv.size();
+
+    if (argc == 6 && argv[1] == "--write-batch")
         try
         {
             fff::FfsBatchConfig cfg;
             cfg.guiCfg.mainCfg.syncCfg.directionCfg = fff::getDefaultSyncCfg(fff::SyncVariant::mirror);
             cfg.guiCfg.mainCfg.syncCfg.deletionVariant = fff::DeletionVariant::permanent;
-            cfg.guiCfg.mainCfg.firstPair.folderPathPhraseLeft  = argv[3];
-            cfg.guiCfg.mainCfg.firstPair.folderPathPhraseRight = argv[4];
-            cfg.guiCfg.mainCfg.altLogFolderPathPhrase = argv[5];
+            cfg.guiCfg.mainCfg.firstPair.folderPathPhraseLeft  = Zstring(argv[3]);
+            cfg.guiCfg.mainCfg.firstPair.folderPathPhraseRight = Zstring(argv[4]);
+            cfg.guiCfg.mainCfg.altLogFolderPathPhrase = Zstring(argv[5]);
             cfg.batchExCfg.autoCloseSummary   = true;
             cfg.batchExCfg.batchErrorHandling = fff::BatchErrorHandling::cancel;
-            fff::writeConfig(cfg, argv[2]); //throw FileError
+            fff::writeConfig(cfg, Zstring(argv[2])); //throw FileError
             return 0;
         }
         catch (const zen::FileError& e)
@@ -57,13 +61,13 @@ int main(int argc, char* argv[])
             return 1;
         }
 
-    if (argc == 5 && std::string(argv[1]) == "--write-gui")
+    if (argc == 5 && argv[1] == "--write-gui")
         try
         {
             fff::FfsGuiConfig cfg;
-            cfg.mainCfg.firstPair.folderPathPhraseLeft  = argv[3];
-            cfg.mainCfg.firstPair.folderPathPhraseRight = argv[4];
-            fff::writeConfig(cfg, argv[2]); //throw FileError
+            cfg.mainCfg.firstPair.folderPathPhraseLeft  = Zstring(argv[3]);
+            cfg.mainCfg.firstPair.folderPathPhraseRight = Zstring(argv[4]);
+            fff::writeConfig(cfg, Zstring(argv[2])); //throw FileError
             return 0;
         }
         catch (const zen::FileError& e)
@@ -72,15 +76,16 @@ int main(int argc, char* argv[])
             return 1;
         }
 
-    if (argc == 3 && (std::string(argv[1]) == "--write-global" || std::string(argv[1]) == "--write-global-unanswered"))
+    if (argc == 3 && (argv[1] == "--write-global" || argv[1] == "--write-global-unanswered"))
         try
         {
             fff::GlobalConfig cfg;
             cfg.welcomeDialogLastVersion = fff::ffsVersion;
             cfg.lastUpdateCheck = std::time(nullptr);
-            if (std::string(argv[1]) == "--write-global")
+            cfg.lastOnlineVersion = fff::ffsVersion;
+            if (argv[1] == "--write-global")
                 cfg.crashReports = false; //no first-start notice in a crash reporting build, and nothing sent
-            fff::writeConfig(cfg, argv[2]); //throw FileError
+            fff::writeConfig(cfg, Zstring(argv[2])); //throw FileError
             return 0;
         }
         catch (const zen::FileError& e)
@@ -93,11 +98,11 @@ int main(int argc, char* argv[])
     std::vector<std::string> selected;
     bool listOnly = false;
 
-    for (int i = 1; i < argc; ++i)
+    for (size_t i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
         if (arg == "--root" && i + 1 < argc)
-            rootPath = toPath(argv[++i]);
+            rootPath = toPath(Zstring(argv[++i]));
         else if (arg == "--list")
             listOnly = true;
         else if (arg.starts_with("--"))
@@ -135,7 +140,11 @@ int main(int argc, char* argv[])
         std::cerr << "folder already exists: " << basePath << '\n';
         return 2;
     }
+#ifdef ZEN_WIN //without the "\\?\" prefix of canonical(), as zen's paths: see Tests/zen/main.cpp
+    const fs::path baseCanonical = fs::path(zen::utfTo<std::wstring>(zen::fromWinApiPath(fs::canonical(basePath).wstring())));
+#else
     const fs::path baseCanonical = fs::canonical(basePath); //tests compare paths: avoid symlinks in the temp folder path (e.g. /tmp => /private/tmp on macOS)
+#endif
 
     //engine globals: AFS config (Google Drive sessions, CA file) in a folder of its own, removed at the end
     const fs::path afsConfigPath = baseCanonical / "afs config";
@@ -170,14 +179,15 @@ int main(int argc, char* argv[])
 
         //in case a test left items read-only or unreadable: pass by pass, as folders made readable reveal their content
         std::error_code ec;
-        fs::permissions(testPath, fs::perms::owner_all, fs::perm_options::add, ec);
+        const fs::path testPathLong = toPath(toZ(testPath)); //Windows: "\\?\" prefix for long names; read-only items can't be deleted there
+        fs::permissions(testPathLong, fs::perms::owner_all, fs::perm_options::add, ec);
         for (int pass = 0; pass < 3; ++pass)
-            for (auto it = fs::recursive_directory_iterator(testPath, fs::directory_options::skip_permission_denied, ec);
+            for (auto it = fs::recursive_directory_iterator(testPathLong, fs::directory_options::skip_permission_denied, ec);
                  !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
                 if (!it->is_symlink())
                     fs::permissions(it->path(), fs::perms::owner_all, fs::perm_options::add, ec);
         ec.clear();
-        fs::remove_all(testPath, ec);
+        fs::remove_all(testPathLong, ec);
         if (ec)
             reportFailure(tc.name, 0, "cannot remove test folder: " + ec.message());
 
@@ -193,10 +203,29 @@ int main(int argc, char* argv[])
     if (ec)
         reportFailure("main", 0, "cannot remove base folder (not empty?): " + ec.message());
 
+    for (const std::string& wl : wineLimitations)
+        std::cout << "not tested under Wine (Wine lacks it, Windows runs it): " << wl << std::endl;
+
     std::cout << "== sync tests: " << tests.size() - skippedCount << " test cases, " << checkCount << " checks, " <<
               failureCount << " failures, " << knownIssueCount << " known issues";
     if (skippedCount > 0)
         std::cout << ", " << skippedCount << " skipped (no sandbox)";
+    if (!wineLimitations.empty())
+        std::cout << ", " << wineLimitations.size() << " parts skipped under Wine";
     std::cout << std::endl;
     return failureCount == 0 ? 0 : 1;
 }
+}
+
+
+#ifdef ZEN_WIN //linked with -municode: main() would get the arguments in the ANSI code page
+int wmain(int argc, wchar_t* argv[])
+{
+    std::vector<std::string> args;
+    for (int i = 0; i < argc; ++i)
+        args.push_back(zen::utfTo<std::string>(std::wstring_view(argv[i])));
+    return runTests(args);
+}
+#else
+int main(int argc, char* argv[]) { return runTests({argv, argv + argc}); }
+#endif

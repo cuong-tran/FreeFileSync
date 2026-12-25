@@ -75,6 +75,8 @@ TEST_CASE(syncCaseOnlyRename)
     if (res.opCount(SO_RENAME_RIGHT) != 2)
         std::cerr << res.toString();
 
+    if (wineLacks("case-only rename (Wine: MoveFileEx() keeps the old case on a case-sensitive host file system)"))
+        return;
     CHECK_TREES_EQUAL(readTree(right), readTree(left)); //exact spelling: readTree() returns the names as stored
     CHECK(compareOnly({.left = left, .right = right}).allEqual);
 }
@@ -103,6 +105,28 @@ TEST_CASE(syncUnicodeNormalization)
         std::cerr << res.toString();
     CHECK_TREES_EQUAL(readTree(right), before);
     CHECK(compareOnly({.left = left, .right = right}).allEqual);
+}
+
+
+//"verify copied files": flushes and reads every copied file, also a read-only one, whose attribute Windows copies along
+TEST_CASE(syncVerifyCopiedFiles)
+{
+    const Zstring left  = appendPath(testDir, "left");
+    const Zstring right = appendPath(testDir, "right");
+    makeTree(left,
+    {
+        {"empty.txt",     {Entry::Type::file, "", t0}},
+        {"large.bin",     {Entry::Type::file, std::string(3'000'000, 'x') + "end", t0}},
+        {"read-only.txt", {Entry::Type::file, "can't be opened for writing", t0}},
+    });
+    makeFolder(right, "");
+    fs::permissions(toPath(itemPath(left, "read-only.txt")), fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+
+    CHECK_NO_ERRORS(runSync({.left = left, .right = right, .verifyCopiedFiles = true}));
+    CHECK_TREES_EQUAL(readTree(right), readTree(left));
+#ifdef ZEN_WIN //the attribute is cleared for a moment, to flush the file
+    CHECK((fs::status(toPath(itemPath(right, "read-only.txt"))).permissions() & fs::perms::owner_write) == fs::perms::none);
+#endif
 }
 
 

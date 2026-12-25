@@ -504,12 +504,14 @@ Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& tes
             return utfTo<Zstring>(*sink.trashPath);
 
         //first of all: is the item still there? Even if the shell was told to cancel
+        std::wstring lookupError; //only bound if the shell was told to cancel
         const bool itemStillThere = [&]
         {
             try
             {
-                if (!getItemTypeIfExists(itemPath)) //throw FileError; "not found" may also mean that the whole drive is gone: checks parent folders, too
-                    return false;
+                if (::GetFileAttributesW(itemPathApi.c_str()) == INVALID_FILE_ATTRIBUTES) //doesn't need access to the parent folder
+                    if (!getItemTypeIfExists(itemPath)) //throw FileError; "not found" may also mean that the whole drive is gone: checks parent folders, too
+                        return false;
                 //or is it a new item with the same name, made by another program? (FAT may give it the file ID of the old one: not recognized)
                 const std::optional<BY_HANDLE_FILE_INFORMATION> itemInfoNow = getItemInfo(itemPathApi);
                 return !itemInfo || !itemInfoNow || isSameItem(*itemInfo, *itemInfoNow);
@@ -517,7 +519,10 @@ Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& tes
             catch (const FileError& e) //e.g. network connection lost, drive removed, or a deletion that is still pending
             {
                 if (sink.recycleBinMissing || sink.checkError) //the shell was told to cancel: more important is why
+                {
+                    lookupError = L"It is not known if the item still exists.\n" + replaceCpy(e.toString(), L"\n\n", L"\n");
                     return true;
+                }
                 reportLoss(FileError(errorMsg, L"It is not known if the item still exists or was deleted permanently.\n" + replaceCpy(e.toString(), L"\n\n", L"\n"))); //throw FileError
             }
         }();
@@ -528,9 +533,12 @@ Zstring recycleItem(const Zstring& itemPath, const impl::RecycleTestOptions& tes
             reportLoss(FileError(errorMsg, L"Parts of the folder were deleted permanently.")); //throw FileError
 
         if (sink.recycleBinMissing)
-            throw RecycleBinUnavailable(replaceCpy(_("The recycle bin is not available for %x."), L"%x", fmtPath(itemPath)));
+            throw RecycleBinUnavailable(replaceCpy(_("The recycle bin is not available for %x."), L"%x", fmtPath(itemPath)) +
+                                        (lookupError.empty() ? L"" : L"\n\n" + lookupError));
         if (sink.checkError)
-            std::rethrow_exception(sink.checkError); //throw FileError, SysError
+            try { std::rethrow_exception(sink.checkError); }
+            catch (const SysError&  e) { throw SysError (e.toString() + (lookupError.empty() ? L"" : L'\n'  + lookupError)); }
+            catch (const FileError& e) { throw FileError(e.toString() + (lookupError.empty() ? L"" : L"\n\n" + lookupError)); }
 
         //*not* RecycleBinUnavailable: FreeFileSync deletes permanently then
         if (sink.deletionCancelled || DialogDecliner::dialogDeclined())
