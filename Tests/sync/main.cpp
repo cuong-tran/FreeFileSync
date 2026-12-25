@@ -3,7 +3,7 @@
 // apps do. No wxWidgets initialization: the engine needs no wxApp, translations are off (English texts).
 //
 // usage: sync_test [--root <folder>] [--list] [<test name>...]
-//        sync_test --write-batch <file.ffs_batch> <left folder> <right folder> <log folder>
+//        sync_test --write-batch <file.ffs_batch> <left folder> <right folder> <log folder> [<post-sync command>]
 //        sync_test --write-gui <file.ffs_gui> <left folder> <right folder>
 //        sync_test --write-global <GlobalSettings.xml>
 //        sync_test --write-global-unanswered <GlobalSettings.xml>
@@ -53,7 +53,7 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
         return 0;
     }
 
-    if (argc == 6 && argv[1] == "--write-batch")
+    if ((argc == 6 || argc == 7) && argv[1] == "--write-batch")
         try
         {
             fff::FfsBatchConfig cfg;
@@ -62,6 +62,8 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
             cfg.guiCfg.mainCfg.firstPair.folderPathPhraseLeft  = Zstring(argv[3]);
             cfg.guiCfg.mainCfg.firstPair.folderPathPhraseRight = Zstring(argv[4]);
             cfg.guiCfg.mainCfg.altLogFolderPathPhrase = Zstring(argv[5]);
+            if (argc == 7)
+                cfg.guiCfg.mainCfg.postSyncCommand = Zstring(argv[6]);
             cfg.batchExCfg.autoCloseSummary   = true;
             cfg.batchExCfg.batchErrorHandling = fff::BatchErrorHandling::cancel;
             fff::writeConfig(cfg, Zstring(argv[2])); //throw FileError

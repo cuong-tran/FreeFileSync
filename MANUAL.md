@@ -150,9 +150,11 @@ Append `2` (e.g. `%local_path2%`) to refer to the item on the other side, or `s`
 - **Reveal in Explorer:** `explorer.exe /select, %local_path% & exit 0`. The `exit 0` is there because Explorer doesn't return a success code.
 - **Open a console in the folder:** `start cmd.exe /k cd /D %parent_path%`
 - **Copy the path:** `echo %item_path%| clip`
-- **Append to a list:** `echo %item_path% >> %csidl_Desktop%\file_list.txt`
+- **Append to a list:** `echo %item_path% >> "%UserProfile%\Desktop\file_list.txt"`
 - **Quick Look on macOS:** `qlmanage -p %local_path%`
 - **Pass all selected files to a script:** `C:\my-script.cmd %local_paths%`
+
+In the Windows build of this repository, names of files are quoted automatically, so put the macros into the command without quotation marks of your own. A macro is refused where a file name could become part of a command: inside quotation marks with other text (`"--file=%item_path%"`), directly after `cmd /c`, after `start` with a script in quotation marks, in the brackets of `for /f`, and in PowerShell commands without `-File`. PowerShell reads its command once more and would run `$(…)` in a file name; use a script instead: `powershell -File C:\my-script.ps1 %item_path%`. The same can happen with other programs that run a text as a command, such as `bash -c` or `python -c`: FreeFileSync doesn't recognize those.
 
 ## Macros
 
@@ -167,7 +169,7 @@ Folder paths can contain `%…%` macros, which are expanded when a sync runs. Th
 - `%Hour%`, `%Min%`, `%Sec%`
 - `%WeekDay%` (1–7; the week start depends on locale), `%WeekDayName%` (Mon–Sun), `%Week%` (calendar week)
 
-Environment variables work as well. On Windows, for example, `%AppData%`, `%LocalAppData%`, `%ProgramData%`, `%ProgramFiles%`, `%UserProfile%`, `%UserName%`, `%ComputerName%`, `%Temp%` and `%WinDir%`. There are also special-folder macros such as `%csidl_Desktop%`, `%csidl_Documents%`, `%csidl_Pictures%`, `%csidl_Music%`, `%csidl_Videos%`, `%csidl_Downloads%`, `%csidl_StartMenu%` and `%csidl_Startup%`; most have a public variant, e.g. `%csidl_PublicDocuments%`.
+Environment variables work as well. On Windows, for example, `%AppData%`, `%LocalAppData%`, `%ProgramData%`, `%ProgramFiles%`, `%UserProfile%`, `%UserName%`, `%ComputerName%`, `%Temp%` and `%WinDir%`. There are also special-folder macros such as `%csidl_Desktop%`, `%csidl_Documents%`, `%csidl_Pictures%`, `%csidl_Music%`, `%csidl_Videos%`, `%csidl_Downloads%`, `%csidl_StartMenu%` and `%csidl_Startup%`; most have a public variant, e.g. `%csidl_PublicDocuments%`. (The Windows build of this repository doesn't support the `%csidl_…%` macros yet: paths and commands with them fail with an error.)
 
 A batch config can refer to a variable that a wrapper script sets, for example a target folder written as `%MyVar%`:
 
@@ -212,7 +214,15 @@ To set it up, start RealTimeSync and either pick the folders by hand or open or 
 
 ![Monitor a USB stick](docs/images/manual/realtimesync-monitor-usb.png)
 
-The command can read `%change_path%` and `%change_action%` (create/update/delete) for the last change, e.g. `echo %change_action% %change_path% >> "%UserProfile%\Desktop\log.txt"` on Windows (put no quotation marks around `%change_path%`: the path is quoted automatically, and inside other quotation marks it is refused, because a file name could then run a command), or `echo $change_action $change_path >> ~/Desktop/log.txt` on Linux/macOS. It has some limitations:
+The command can read `%change_path%` and `%change_action%` (create/update/delete) for the last change, e.g. `echo %change_action% %change_path% >> "%UserProfile%\Desktop\log.txt"` on Windows (put no quotation marks around `%change_path%`: the path is quoted automatically, and inside other quotation marks it is refused, because a file name could then run a command), or `echo $change_action $change_path >> ~/Desktop/log.txt` on Linux/macOS. A Windows script that RealTimeSync starts finds both in its environment; read them with delayed expansion, because `%change_path%` in a script inserts the name before the line is parsed, and a file named `a&b.txt` would then run `b.txt` as a command:
+
+```bat
+@echo off
+setlocal EnableDelayedExpansion
+echo !change_action! "!change_path!" >> "%UserProfile%\Desktop\log.txt"
+```
+
+It has some limitations:
 
 - only the first path is reported when several changes happen at once
 - monitoring pauses while the command runs, so FreeFileSync's own writes don't retrigger it

@@ -37,6 +37,7 @@
     #include <iostream>
     #include <signal.h>
     #include <zen/win.h>
+    #include "command_template_win.h"
 #endif
 
 using namespace zen;
@@ -722,13 +723,20 @@ void Application::runBatchMode(const FfsBatchConfig& batchCfg, const Zstring& cf
     else
     {
         //--------------------- post sync command ----------------------
+#if defined ZEN_WIN //macros are expanded below, see command_template_win.h: RealTimeSync's %change_path% is the name of a file
+        if (Zstring cmdLine = trimCpy(batchCfg.guiCfg.mainCfg.postSyncCommand);
+#else
         if (const Zstring cmdLine = trimCpy(expandMacros(batchCfg.guiCfg.mainCfg.postSyncCommand));
+#endif
             !cmdLine.empty())
             if (batchCfg.guiCfg.mainCfg.postSyncCondition == PostSyncCondition::completion ||
                 (batchCfg.guiCfg.mainCfg.postSyncCondition == PostSyncCondition::errors) == (r.summary.result == TaskResult::cancelled ||
                     r.summary.result == TaskResult::error))
                 try
                 {
+#if defined ZEN_WIN
+                    cmdLine = expandCommandTemplate(cmdLine, {}); //throw SysError
+#endif
                     //give consoleExecute() some "time to fail", but not too long to hang our process
                     const int DEFAULT_APP_TIMEOUT_MS = 100;
 

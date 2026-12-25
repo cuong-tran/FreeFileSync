@@ -253,14 +253,12 @@ rts::CancelReason rts::runFolderMonitor(const FfsRealConfig& config, const wxStr
     {
 #if defined ZEN_WIN
         /*  cmd.exe would replace %change_path% as it is, and a changed file named "a&calc&.txt" would run a command => pass the name as one
-            escaped argument. Other macros first, while the variables of an earlier change are not set. A script that is started still finds
-            the variables in its environment                                                                                     */
-        ::wxUnsetEnv(L"change_path");
-        ::wxUnsetEnv(L"change_action");
+            escaped argument. A script that is started finds the variables in its environment (MANUAL.md: to be read as !change_path!), and so
+            does FreeFileSync, which handles them the same way in its post-sync command (command_template_win.h)                        */
         Zstring cmdLineExp;
         try
         {
-            cmdLineExp = fff::expandCommandTemplate(expandMacros(cmdLine), //throw SysError
+            cmdLineExp = fff::expandCommandTemplate(cmdLine, //throw SysError
             {
                 {Zstr("%change_path%"),   {changedItemPath}},
                 {Zstr("%change_action%"), {utfTo<Zstring>(actionName)}},

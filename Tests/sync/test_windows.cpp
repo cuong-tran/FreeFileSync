@@ -566,6 +566,7 @@ TEST_CASE(syncWinCommandTemplates)
         "a^b", "a^&echo INJECTED", "(a) | b", "!PATH!", "it's, a; b=c", "--option value", "Ünïcödé 名前", "ends with \\",
     };
     using Macros = std::vector<CommandMacro>;
+    ZEN_ON_SCOPE_EXIT(::SetEnvironmentVariableW(L"change_path", nullptr));
     const bool skipPercent = wineLacks("arguments with % through cmd.exe (Wine's cmd.exe keeps ^ before %)");
     for (const Zstring& name : names)
     {
@@ -573,6 +574,7 @@ TEST_CASE(syncWinCommandTemplates)
             continue;
         const Zstring path = "C:\\some folder\\" + name;
         const Macros macros{{"%item_path%", {path}}, {"%item_name%", {name}}, {"%item_names%", {name, "second & last"}}};
+        CHECK(::SetEnvironmentVariableW(L"change_path", utfTo<std::wstring>(path).c_str())); //as RealTimeSync does for the programs it starts
 
         using Args = std::vector<Zstring>;
         const std::vector<std::pair<Zstring /*template*/, Args /*expected*/>> templates
@@ -587,6 +589,12 @@ TEST_CASE(syncWinCommandTemplates)
             {"50% %item_name% 50%",                {"50%", name, "50%"}},
             {"%item_names%",                       {name, "second & last"}},
             {"a^&b %item_name%",                   {"a&b", name}}, //the template's own caret
+            {"%item_name%%item_path%",             {name + path}}, //quotes that touch each other
+            {"\"pre fix\"%item_name%",             {"pre fix" + name}},
+            {"%item_name%\".b ak\"",               {name + ".b ak"}},
+            {"\"%item_name%\"\"%item_path%\"",     {name + path}},
+            {"\"%item_names%\"",                   {name, "second & last"}},
+            {"--first %change_path% last",         {"--first", path, "last"}}, //from the environment, see below
         };
         for (const auto& [templ, expected] : templates)
         {
@@ -607,6 +615,32 @@ TEST_CASE(syncWinCommandTemplates)
     for (const Zstring templ : {"tool \"--file=%item_path%\"", "tool \"%item_path% x\"", "tool \"x %item_path%\"", "tool ^%item_path%", "tool \\\"%item_path%\\\"",
                                 "tool \"a\"\"%item_path% \"", "tool %change_path:~0,3%", "tool %CHANGE_PATH:a=b%"})
         CHECK_THROWS(SysError, expandCommandTemplate(templ, macros));
+
+    //a second shell reads the command once more
+    for (const Zstring templ : {"cmd /c %item_path%", "cmd /c \"%item_path%\"", "CMD.exe /S /C %item_path%", "cmd/c %item_path%", "cmd /c%item_path%", "%ComSpec% /c %item_path%",
+                                "\"%ComSpec%\" /d /k %item_path%", "\"C:\\Windows\\cmd.exe\" /c \"tool x\" %item_path%", "cmd /c\"tool\" %item_path%", "cmd /c ^\"tool\" %item_path%",
+                                "cmd /c echo ^\" %item_path%", "cmd >log.txt /c %item_path%", "cmd 2>&1 /c %item_path%", "start \"\" cmd /c %item_path%", "c^md /c %item_path%",
+                                "call cmd,/c,%item_path%", "echo a & cmd /r %item_path%", "cmd /c %change_path%",
+                                "start \"\" \"C:\\my scripts\\a.cmd\" %item_path%", "start \"title\" /wait /D C:\\x \"C:\\my scripts\\a\" x %item_path%",
+                                "for /f %i in ('\"tool\" %item_path%') do echo %i",
+                                "powershell -Command type %item_path%", "powershell type %item_path%", "powershell.exe -NoProfile -c %item_path%", "pwsh -c %item_path%"})
+        CHECK_THROWS(SysError, expandCommandTemplate(templ, macros));
+    CHECK(expandCommandTemplate("powershell -NoProfile -File a.ps1 %item_path%", macros) == "powershell -NoProfile -File a.ps1 \"C:\\a&calc&.txt\"");
+    CHECK(expandCommandTemplate("start cmd.exe /k cd /D %item_path%",            macros) == "start cmd.exe /k cd /D \"C:\\a&calc&.txt\"");
+
+    CHECK(expandCommandTemplate("start \"\" \"C:\\my tools\\a.exe\" %item_path%", macros) == "start \"\" \"C:\\my tools\\a.exe\" \"C:\\a&calc&.txt\"");
+    CHECK(expandCommandTemplate("start \"\" %item_path%",                       macros) == "start \"\" \"C:\\a&calc&.txt\"");
+
+    //a value that the user has quoted stays quoted
+    CHECK(expandCommandTemplate("if \"%change_action%\"==\"delete\" echo x", {{"%change_action%", {"delete"}}}) == "if \"delete\"==\"delete\" echo x");
+
+    CHECK_THROWS(SysError, expandCommandTemplate("robocopy C:\\x %csidl_Desktop%\\y", {})); //not supported yet
+
+    //macros in the value of a variable: cmd.exe must never see %change_path%
+    ::SetEnvironmentVariableW(L"FFS_TEST_VAR", L"echo %change_path%");
+    ZEN_ON_SCOPE_EXIT(::SetEnvironmentVariableW(L"FFS_TEST_VAR", nullptr));
+    CHECK_THROWS(SysError, expandCommandTemplate("%FFS_TEST_VAR%", macros));
+
     CHECK_THROWS(SysError, expandCommandTemplate("tool %item_path%", {{"%item_path%", {"a\"&calc&\"b"}}})); //a name on a server: see escapeCommandArg()
 
     CHECK_EQUAL(expandCommandTemplate("no macro \"here\" ^& %other%", macros), Zstring("no macro \"here\" ^& %other%"));

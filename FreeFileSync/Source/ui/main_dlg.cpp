@@ -2144,8 +2144,6 @@ void MainDialog::openExternalApplication(const Zstring& commandLinePhrase, bool 
             append(pathInfos, getItemPathInfo<SelectSide::right>(selectionR, tempFileBuf_));
 
 #if defined ZEN_WIN //a single pass, and macros are refused where cmd.exe could take a name as a command: see command_template_win.h
-            const Zstring cmdTemplate = expandMacros(commandLinePhrase);
-
             auto getValues = [&](const Zstring ItemPathInfo::*itemPath)
             {
                 std::vector<Zstring> values;
@@ -2162,7 +2160,7 @@ void MainDialog::openExternalApplication(const Zstring& commandLinePhrase, bool 
                 else
                     try
                     {
-                        cmdLines.push_back(expandCommandTemplate(cmdTemplate, //throw SysError
+                        cmdLines.push_back(expandCommandTemplate(commandLinePhrase, //throw SysError
                         {
                             {Zstring(macroNameItemPaths),   getValues(&ItemPathInfo::itemPath)},
                             {Zstring(macroNameLocalPaths),  getValues(&ItemPathInfo::localPath)},
@@ -2235,7 +2233,12 @@ void MainDialog::openExternalApplication(const Zstring& commandLinePhrase, bool 
             removeDuplicatesStable(cmdLines);
         }
         else
+#if defined ZEN_WIN
+            try { cmdLines.push_back(expandCommandTemplate(commandLinePhrase, {})); /*throw SysError*/ }
+            catch (const SysError& e) { throw FileError(replaceCpy(_("Command %x failed."), L"%x", fmtPath(commandLinePhrase)), e.toString()); }
+#else
             cmdLines.push_back(expandMacros(commandLinePhrase)); //add single entry (even if selection is empty!)
+#endif
 
         for (const Zstring& cmdLine : cmdLines)
             try
@@ -5170,13 +5173,20 @@ void MainDialog::onStartSync(wxCommandEvent& event)
     else
     {
         //--------------------- post sync command ----------------------
+#if defined ZEN_WIN //macros are expanded below, see command_template_win.h: RealTimeSync's %change_path% is the name of a file
+        if (Zstring cmdLine = trimCpy(guiCfg.mainCfg.postSyncCommand);
+#else
         if (const Zstring cmdLine = trimCpy(expandMacros(guiCfg.mainCfg.postSyncCommand));
+#endif
             !cmdLine.empty())
             if (guiCfg.mainCfg.postSyncCondition == PostSyncCondition::completion ||
                 (guiCfg.mainCfg.postSyncCondition == PostSyncCondition::errors) == (r.summary.result == TaskResult::cancelled ||
                                                                                     r.summary.result == TaskResult::error))
                 try
                 {
+#if defined ZEN_WIN
+                    cmdLine = expandCommandTemplate(cmdLine, {}); //throw SysError
+#endif
                     //give consoleExecute() some "time to fail", but not too long to hang our process
                     const int DEFAULT_APP_TIMEOUT_MS = 100;
 

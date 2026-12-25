@@ -19,9 +19,16 @@ struct CommandMacro
     std::vector<Zstring> values; //several: separated by blanks
 };
 
-/*  replaces the macros by their values, each as one argument (zen::escapeCommandArg()), in a single pass: a name like "%item_name%" is not
-    expanded again. Quotes around a macro ("%item_path%") are removed, as on Linux and macOS.
-    The command line is run by cmd.exe, so a macro is refused where its value could become part of a command: inside other quotes
-    ("--file=%item_path%"), after a caret, and with cmd.exe's own modifiers (%change_path:~0,3%)                                       */
+/*  Command line of the user => command line for zen::consoleExecute(), which cmd.exe runs. Don't call expandMacros() before: this function
+    expands environment variables and time macros, too, but only in the user's own text, never in the name of a file.
+    - macros: replaced by their values in a single pass, each value as one argument (zen::escapeCommandArg())
+    - RealTimeSync's %change_path% and %change_action%, which FreeFileSync finds in its environment when RealTimeSync has started it, are
+      always macros: cmd.exe would insert the name of the changed file as it is
+    - "%macro%" in quotes stays one quoted argument; quoted text that touches a macro becomes part of the same argument
+    Refused, because a name could become part of a command or arrive changed: a macro
+    - inside quotes with other text ("--file=%item_path%"), after a caret, or with cmd.exe's modifiers (%change_path:~0,3%)
+    - for another shell that reads its command line once more: cmd /c "..." (cmd.exe removes the outer quotes; "start" with a
+      script in quotes and "for /f" do the same internally), powershell without -File
+    and the special folder macros of the official version (%csidl_Desktop%), which this build doesn't support yet                      */
 Zstring expandCommandTemplate(const Zstring& cmdTemplate, const std::vector<CommandMacro>& macros); //throw SysError
 }
