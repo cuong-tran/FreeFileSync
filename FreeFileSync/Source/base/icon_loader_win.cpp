@@ -8,6 +8,7 @@
 //they are rendered on worker threads: FileIconHolder has the finished image (wx+/image_holder.h)
 
 #include "icon_loader.h"
+#include <algorithm>
 #include <cstring> //memcpy
 #include <zen/file_access.h>
 #include <zen/scope_guard.h>
@@ -15,7 +16,9 @@
 #include <zen/thread.h> //runningOnMainThread
 #include <zen/win.h>
 #include <objbase.h>  //CoInitializeEx
-#include <shellapi.h> //SHGetFileInfo
+#include <commctrl.h>
+#include <commoncontrols.h> //IImageList
+#include <shellapi.h> //SHGetFileInfo, SHGetImageList
 #include <shobjidl.h> //IShellItemImageFactory
 
 using namespace zen;
@@ -95,7 +98,7 @@ ImageHolder toImageHolder(HBITMAP hBitmap, bool premultipliedAlpha) //throw SysE
 }
 
 
-FileIconHolder toFileIconHolder(HICON hIcon, int maxSize) //throw SysError; takes ownership
+ImageHolder toImageHolder(HICON hIcon) //throw SysError; takes ownership
 {
     ZEN_ON_SCOPE_EXIT(::DestroyIcon(hIcon));
 
@@ -107,11 +110,66 @@ FileIconHolder toFileIconHolder(HICON hIcon, int maxSize) //throw SysError; take
     if (!iconInfo.hbmColor)
         throw SysError(_("Unsupported item type.") + L" [monochrome icon]");
 
-    return FileIconHolder(toImageHolder(iconInfo.hbmColor, false /*premultipliedAlpha*/), maxSize); //throw SysError
+    return toImageHolder(iconInfo.hbmColor, false /*premultipliedAlpha*/); //throw SysError
 }
 
 
-int getIconSizeFlag(int maxSize) { return maxSize <= 16 ? SHGFI_SMALLICON : SHGFI_LARGEICON; } //16, 32 pixels (at 100% scaling)
+bool fitsIntoCorner(ImageHolder& img, int cornerSize) //nothing visible outside of the upper left corner
+{
+    for (int y = 0; y < img.getHeight(); ++y)
+        for (int x = y < cornerSize ? cornerSize : 0; x < img.getWidth(); ++x)
+            if (img.getAlpha()[static_cast<size_t>(y) * img.getWidth() + x] != 0)
+                return false;
+    return true;
+}
+
+
+//an icon of the system image list in the size that is at least maxSize (extractWxImage() scales it down)
+FileIconHolder getSystemIcon(int iconIndex, int maxSize) //throw SysError
+{
+    int smallerListSize = 0;
+    for (const int listType : {SHIL_SMALL, SHIL_LARGE, SHIL_EXTRALARGE, SHIL_JUMBO}) //16, 32, 48 pixels at 100% scaling; 256
+    {
+        IImageList* imageList = nullptr; //owned by the system
+        if (const HRESULT hr = ::SHGetImageList(listType, IID_PPV_ARGS(&imageList));
+            FAILED(hr))
+            throw SysError(formatHResult("SHGetImageList", hr));
+        ZEN_ON_SCOPE_EXIT(imageList->Release());
+
+        int width = 0, height = 0;
+        if (const HRESULT hr = imageList->GetIconSize(&width, &height);
+            FAILED(hr))
+            throw SysError(formatHResult("IImageList::GetIconSize", hr));
+
+        if (std::min(width, height) < maxSize && listType != SHIL_JUMBO)
+        {
+            smallerListSize = std::max(width, height);
+            continue;
+        }
+        auto getImage = [&](IImageList& il) //throw SysError
+        {
+            HICON hIcon = nullptr;
+            if (const HRESULT hr = il.GetIcon(iconIndex, ILD_TRANSPARENT, &hIcon);
+                FAILED(hr) || !hIcon)
+                throw SysError(formatHResult("IImageList::GetIcon", hr));
+            return toImageHolder(hIcon); //throw SysError
+        };
+        ImageHolder img = getImage(*imageList); //throw SysError
+
+        //an icon without a version for 256 pixels: the list has the next smaller one in the upper left corner
+        if (listType == SHIL_JUMBO && fitsIntoCorner(img, smallerListSize))
+        {
+            IImageList* imageListXl = nullptr;
+            if (const HRESULT hr = ::SHGetImageList(SHIL_EXTRALARGE, IID_PPV_ARGS(&imageListXl));
+                FAILED(hr))
+                throw SysError(formatHResult("SHGetImageList", hr));
+            ZEN_ON_SCOPE_EXIT(imageListXl->Release());
+            img = getImage(*imageListXl); //throw SysError
+        }
+        return FileIconHolder(std::move(img), maxSize);
+    }
+    throw std::logic_error(std::string(__FILE__) + '[' + numberTo<std::string>(__LINE__) + "] Contract violation!");
+}
 
 
 //by name and type only, no access to a file
@@ -119,9 +177,9 @@ FileIconHolder getGenericIcon(const wchar_t* itemName, DWORD attributes, int max
 {
     const ComInitializer comInit;
     SHFILEINFOW fileInfo = {};
-    if (::SHGetFileInfoW(itemName, attributes, &fileInfo, sizeof(fileInfo), SHGFI_ICON | SHGFI_USEFILEATTRIBUTES | getIconSizeFlag(maxSize)) == 0 || !fileInfo.hIcon)
+    if (::SHGetFileInfoW(itemName, attributes, &fileInfo, sizeof(fileInfo), SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) == 0)
         throw SysError(formatSystemError("SHGetFileInfo", L"", L"Icon could not be retrieved."));
-    return toFileIconHolder(fileInfo.hIcon, maxSize); //throw SysError
+    return getSystemIcon(fileInfo.iIcon, maxSize); //throw SysError
 }
 
 
@@ -129,10 +187,10 @@ FileIconHolder getStockIcon(SHSTOCKICONID iconId, int maxSize) //throw SysError
 {
     const ComInitializer comInit;
     SHSTOCKICONINFO iconInfo = {.cbSize = sizeof(iconInfo)};
-    if (const HRESULT hr = ::SHGetStockIconInfo(iconId, SHGSI_ICON | (maxSize <= 16 ? SHGSI_SMALLICON : SHGSI_LARGEICON), &iconInfo);
+    if (const HRESULT hr = ::SHGetStockIconInfo(iconId, SHGSI_SYSICONINDEX, &iconInfo);
         FAILED(hr))
         throw SysError(formatHResult("SHGetStockIconInfo", hr));
-    return toFileIconHolder(iconInfo.hIcon, maxSize); //throw SysError
+    return getSystemIcon(iconInfo.iSysImageIndex, maxSize); //throw SysError
 }
 
 
@@ -209,6 +267,11 @@ wxImage fff::extractWxImage(zen::FileIconHolder&& fih)
 {
     assert(runningOnMainThread());
     wxImage img = extractWxImage(std::move(fih.image)); //already rendered on the worker thread
+    if (img.IsOk() && fih.maxSize > 0)
+        if (const int size = std::max(img.GetWidth(), img.GetHeight());
+            size > fih.maxSize)
+            img.Rescale(std::max(1, img.GetWidth () * fih.maxSize / size),
+                        std::max(1, img.GetHeight() * fih.maxSize / size), wxIMAGE_QUALITY_HIGH);
     fih = {};
     return img;
 }

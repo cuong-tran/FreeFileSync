@@ -188,6 +188,13 @@ RunResult runEngine(const SyncCfg& cfg, bool doSync)
 }
 
 
+void synctest::createTempFiles(TempFileBuffer& tempFiles, const std::set<FileDescriptor>& workLoad, RunResult& result)
+{
+    RecordingCallback callback(result, {});
+    tempFiles.createTempFiles(workLoad, callback);
+}
+
+
 RunResult synctest::compareOnly(const SyncCfg& cfg) { return runEngine(cfg, false); }
 RunResult synctest::runSync    (const SyncCfg& cfg) { return runEngine(cfg, true); }
 

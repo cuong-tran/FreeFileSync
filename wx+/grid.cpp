@@ -2074,7 +2074,7 @@ void Grid::showScrollBars(Grid::ScrollBarStatus horizontal, Grid::ScrollBarStatu
     ::gtk_scrolled_window_set_policy(scrollWin,
                                      mapStatus(horizontal),
                                      mapStatus(vertical));
-#elif defined ZEN_MAC //wxOSX: wxScrolledWindow uses the generic wxScrollHelper, which implements ShowScrollbars()
+#elif defined ZEN_MAC || defined ZEN_WIN //wxOSX, wxMSW: wxScrolledWindow uses the generic wxScrollHelper, which implements ShowScrollbars()
     auto mapStatus = [](ScrollBarStatus sbStatus)
     {
         switch (sbStatus)

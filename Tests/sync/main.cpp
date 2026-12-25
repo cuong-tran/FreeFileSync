@@ -3,7 +3,7 @@
 // apps do. No wxWidgets initialization: the engine needs no wxApp, translations are off (English texts).
 //
 // usage: sync_test [--root <folder>] [--list] [<test name>...]
-//        sync_test --write-batch <file.ffs_batch> <left folder> <right folder> <log folder>
+//        sync_test --write-batch <file.ffs_batch> <left folder> <right folder> <log folder> [<post-sync command>]
 //        sync_test --write-gui <file.ffs_gui> <left folder> <right folder>
 //        sync_test --write-global <GlobalSettings.xml>
 //        sync_test --write-global-unanswered <GlobalSettings.xml>
@@ -25,6 +25,7 @@
 
 #include <cstdlib>
 #include <ctime>
+#include <iostream>
 #include <random>
 #include <FreeFileSync/Source/afs/concrete.h>
 #include <FreeFileSync/Source/config.h>
@@ -41,7 +42,26 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
 {
     const size_t argc = argv.size();
 
-    if (argc == 6 && argv[1] == "--write-batch")
+    if (argc >= 2 && argv[1] == "--print-args") //for syncWinCommandTemplates: each argument as hex, so that no console or code page changes it
+    {
+        for (size_t i = 2; i < argc; ++i)
+        {
+            std::cout << "ARG ";
+            for (const unsigned char c : argv[i])
+                std::cout << "0123456789abcdef"[c >> 4] << "0123456789abcdef"[c & 15];
+            std::cout << '\n';
+        }
+        return 0;
+    }
+
+    if (argc == 2 && argv[1] == "--copy-input") //the same, as the right side of a pipe
+    {
+        for (std::string line; std::getline(std::cin, line);)
+            std::cout << line << '\n';
+        return 0;
+    }
+
+    if ((argc == 6 || argc == 7) && argv[1] == "--write-batch")
         try
         {
             fff::FfsBatchConfig cfg;
@@ -50,6 +70,8 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
             cfg.guiCfg.mainCfg.firstPair.folderPathPhraseLeft  = Zstring(argv[3]);
             cfg.guiCfg.mainCfg.firstPair.folderPathPhraseRight = Zstring(argv[4]);
             cfg.guiCfg.mainCfg.altLogFolderPathPhrase = Zstring(argv[5]);
+            if (argc == 7)
+                cfg.guiCfg.mainCfg.postSyncCommand = Zstring(argv[6]);
             cfg.batchExCfg.autoCloseSummary   = true;
             cfg.batchExCfg.batchErrorHandling = fff::BatchErrorHandling::cancel;
             fff::writeConfig(cfg, Zstring(argv[2])); //throw FileError
@@ -83,6 +105,7 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
             cfg.welcomeDialogLastVersion = fff::ffsVersion;
             cfg.lastUpdateCheck = std::time(nullptr);
             cfg.lastOnlineVersion = fff::ffsVersion;
+            cfg.confirmDlgs.confirmSyncStart = false; //check-windows-apps.sh starts a synchronization with a menu command
             if (argv[1] == "--write-global")
                 cfg.crashReports = false; //no first-start notice in a crash reporting build, and nothing sent
             fff::writeConfig(cfg, Zstring(argv[2])); //throw FileError

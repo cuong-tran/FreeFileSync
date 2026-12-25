@@ -845,7 +845,7 @@ private:
                     if (showPercentBar_)
                     {
                         wxRect areaPerc(rectTmp.x, rectTmp.y + dipToWxsize(2), percentageBarWidth_, rectTmp.height - dipToWxsize(4));
-#if defined ZEN_MAC
+#if defined ZEN_MAC || defined ZEN_WIN
                         /*  dark mode: a white box with pastel fill and black text in every row glares (docs/MAC_TEST_REPORT.md, F11): same
                             hues, dark, white text; the file grid has dark variants of its colors, too. Light mode: upstream's colors  */
                         const bool darkPercentBar = wxSystemSettings::GetAppearance().IsDark();

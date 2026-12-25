@@ -40,6 +40,13 @@ struct ExternalApp
 extern const ExternalApp extCommandFileManager;
 extern const ExternalApp extCommandOpenDefault;
 
+#if defined ZEN_WIN
+/*  The default commands of the official version for Windows, which uses the same settings file (over the versions), and those of the other platforms
+    (copied settings), also with other quotation marks or %item_path%: our own ones instead, which open the item without a command line.
+    By path, Windows would start "Photos.exe" next to the folder "Photos" (zen::openWithDefaultApp())                                 */
+Zstring mapDefaultCommand(const Zstring& cmdLine); //other commands: unchanged
+#endif
+
 //---------------------------------------------------------------------
 struct FfsGuiConfig
 {

@@ -44,12 +44,40 @@ const ExternalApp fff::extCommandOpenDefault
 {L"Open with default application", "open %local_path%"};
 #elif defined ZEN_WIN //consoleExecute() runs cmd.exe, "start" returns at once and without Explorer's exit code (1 on success)
 const ExternalApp fff::extCommandFileManager
-{L"Show in file manager", "start \"\" explorer /select,%local_path%"};
+{L"Show in file manager", "start \"\" explorer.exe /select,%local_path%"};
 
 const ExternalApp fff::extCommandOpenDefault
 {L"Open with default application", "start \"\" %local_path%"};
 #else
     #error "not implemented for this platform"
+#endif
+
+
+#if defined ZEN_WIN
+Zstring fff::mapDefaultCommand(const Zstring& cmdLine)
+{
+    Zstring cmdLineCmp; //without blanks and quotes, lower case; old macro names
+    for (const Zchar c : cmdLine)
+        if (!isWhiteSpace(c) && c != Zstr('"'))
+            cmdLineCmp += asciiToLower(c);
+    for (const char* macroName : {"%item_path%", "%name%", "%name"})
+        replace(cmdLineCmp, macroName, "%local_path%"); //for a file on a server: opens the temporary copy
+
+    auto isOneOf = [&](const std::initializer_list<const char*>& commands)
+    {
+        return std::any_of(commands.begin(), commands.end(), [&](const char* cmd) { return cmdLineCmp == cmd; });
+    };
+    if (isOneOf({"startexplorer.exe/select,%local_path%", "startexplorer/select,%local_path%",
+                 "explorer.exe/select,%local_path%", "explorer.exe/select,%local_path%&exit0",
+                 "explorer/select,%local_path%",     "explorer/select,%local_path%&exit0",
+                 "xdg-open$(dirname%local_path%)", "xdg-open%parent_path%", "xdg-open%folder_path%", "open-r%local_path%"}))
+        return extCommandFileManager.cmdLine;
+
+    if (isOneOf({"%local_path%", "start%local_path%", "cmd/cstart%local_path%", "cmd.exe/cstart%local_path%", "xdg-open%local_path%", "open%local_path%"}))
+        return extCommandOpenDefault.cmdLine;
+
+    return cmdLine;
+}
 #endif
 
 
@@ -1591,6 +1619,11 @@ void readConfig(const XmlIn& in, GlobalConfig& cfg, int formatVer)
             removeQuotes(Zstr("%parent_path2%"));
             removeQuotes(Zstr("%parent_paths%"));
         }
+
+#if defined ZEN_WIN
+    for (ExternalApp& item : cfg.externalApps)
+        item.cmdLine = mapDefaultCommand(item.cmdLine);
+#endif
 
     in["LastOnlineCheck"  ](cfg.lastUpdateCheck);
     in["LastOnlineVersion"](cfg.lastOnlineVersion);

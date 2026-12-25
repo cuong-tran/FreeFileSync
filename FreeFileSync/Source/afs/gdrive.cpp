@@ -603,7 +603,7 @@ GdriveAccessInfo gdriveAuthorizeAccess(const std::string& gdriveLoginHint, const
     });
     try
     {
-        openWithDefaultApp(utfTo<Zstring>(oauthUrl)); //throw FileError
+        openUrl(utfTo<Zstring>(oauthUrl)); //throw FileError
     }
     catch (const FileError& e) { throw SysError(replaceCpy(e.toString(), L"\n\n", L'\n')); } //errors should be further enriched by context info => SysError
 

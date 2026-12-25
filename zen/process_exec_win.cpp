@@ -6,6 +6,11 @@
 
 //Windows implementation of zen/process_exec.h (Linux and macOS: process_exec.cpp)
 #include "process_exec.h"
+#include <chrono>
+#include <future>
+#include <memory>
+#include <optional>
+#include <thread>
 #include "guid.h"
 #include "file_access.h"
 #include "build_info.h"
@@ -13,6 +18,7 @@
 #if defined ZEN_WIN
 #include "win.h"
 #include <shellapi.h> //ShellExecuteExW
+#include <shlobj.h>   //SHOpenFolderAndSelectItems
 
 using namespace zen;
 
@@ -268,22 +274,200 @@ std::pair<int /*exit code*/, Zstring> zen::consoleExecute(const Zstring& cmdLine
 }
 
 
+namespace
+{
+void shellExecuteImpl(const std::wstring& target, bool byItemId) //throw SysError
+{
+    SHELLEXECUTEINFOW execInfo = {};
+    execInfo.cbSize = sizeof(execInfo);
+    execInfo.fMask  = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI; //SEE_MASK_NOASYNC: needed by a thread that ends soon; no error dialogs
+    execInfo.lpVerb = nullptr; //the default verb ("open" if there is no other)
+    execInfo.nShow  = SW_SHOWNORMAL;
+
+    PIDLIST_ABSOLUTE itemId = nullptr;
+    ZEN_ON_SCOPE_EXIT(::CoTaskMemFree(itemId));
+    if (byItemId)
+    {
+        if (const HRESULT hr = ::SHParseDisplayName(target.c_str(), nullptr /*pbc*/, &itemId, 0 /*sfgaoIn*/, nullptr); //takes no "\\?\"
+            FAILED(hr))
+            throw SysError(formatHResult("SHParseDisplayName", hr));
+        execInfo.fMask |= SEE_MASK_IDLIST;
+        execInfo.lpIDList = itemId;
+    }
+    else
+        execInfo.lpFile = target.c_str();
+
+    if (!::ShellExecuteExW(&execInfo))
+        THROW_LAST_SYS_ERROR("ShellExecuteEx");
+}
+
+
+void shellExecute(const std::wstring& target, bool byItemId) //throw SysError
+{
+    /*  On a thread of its own: for a file type without program, ShellExecuteEx() may return only after the user has answered "How do you want to open
+        this file?" (always with SEE_MASK_NOASYNC, sometimes without), and our window would be frozen until then                           */
+    auto promise = std::make_shared<std::promise<std::optional<SysError>>>();
+    std::future<std::optional<SysError>> result = promise->get_future();
+
+    std::thread([target, byItemId, promise]
+    {
+        const HRESULT hrInit = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        ZEN_ON_SCOPE_EXIT(if (SUCCEEDED(hrInit)) ::CoUninitialize());
+        try
+        {
+            shellExecuteImpl(target, byItemId); //throw SysError
+            promise->set_value(std::nullopt);
+        }
+        catch (const SysError& e) { promise->set_value(e); }
+    }).detach();
+
+    if (result.wait_for(std::chrono::seconds(2)) == std::future_status::ready) //else: no error so far => probably fine
+        if (const std::optional<SysError> error = result.get())
+            throw *error;
+}
+}
+
+
 void zen::openWithDefaultApp(const Zstring& itemPath) //throw FileError
 {
     try
     {
-        //the program registered for the file type, or File Explorer for a folder; no "\\?\" path: the shell doesn't take them
-        const std::wstring itemPathW = utfTo<std::wstring>(itemPath);
+        /*  the program registered for the file type, or File Explorer for a folder
+            By item ID, not by path: for a path without extension ("C:\backup\Photos") the shell tries extensions first and would start a
+            program "Photos.exe" next to the folder "Photos", e.g. one that came from a server                                  */
+        shellExecute(utfTo<std::wstring>(itemPath), true /*byItemId*/); //throw SysError
+    }
+    catch (const SysError& e) { throw FileError(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(itemPath)), e.toString()); }
+}
 
-        SHELLEXECUTEINFOW execInfo = {};
-        execInfo.cbSize = sizeof(execInfo);
-        execInfo.fMask  = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI; //SEE_MASK_NOASYNC: we may return before an asynchronous DDE call ends; no error dialogs
-        execInfo.lpVerb = nullptr; //the default verb ("open" if there is no other)
-        execInfo.lpFile = itemPathW.c_str();
-        execInfo.nShow  = SW_SHOWNORMAL;
 
-        if (!::ShellExecuteExW(&execInfo))
-            THROW_LAST_SYS_ERROR("ShellExecuteEx");
+void zen::openUrl(const Zstring& url) //throw FileError
+{
+    try
+    {
+        //never a file: that is openWithDefaultApp()
+        const Zstring scheme = beforeFirst(url, "://", IfNotFoundReturn::none);
+        if (scheme.size() < 2 /*no drive letter*/ || !std::all_of(scheme.begin(), scheme.end(), [](const char c) { return isAsciiAlpha(c); }))
+            throw SysError(L"Not a URL.");
+        if (std::any_of(url.begin(), url.end(), [](const char c) { return static_cast<unsigned char>(c) < 0x20; }))
+            throw SysError(L"The URL contains a control character.");
+
+        //a quotation mark would become part of the command line of the registered program
+        shellExecute(utfTo<std::wstring>(replaceCpy(url, '"', "%22")), false /*byItemId*/); //throw SysError
+    }
+    catch (const SysError& e) { throw FileError(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(url)), e.toString()); }
+}
+
+
+void zen::setMarkOfTheWeb(const Zstring& filePath) //throw FileError
+{
+    WIN32_FILE_ATTRIBUTE_DATA fileInfo = {};
+    const bool haveFileInfo = ::GetFileAttributesExW(toWinApiPath(filePath).c_str(), GetFileExInfoStandard, &fileInfo);
+
+    const HANDLE hStream = ::CreateFileW((toWinApiPath(filePath) + L":Zone.Identifier").c_str(), GENERIC_WRITE, 0 /*dwShareMode*/, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hStream == INVALID_HANDLE_VALUE)
+    {
+        const DWORD ec = ::GetLastError();
+        if (ec == ERROR_INVALID_NAME || ec == ERROR_INVALID_PARAMETER) //FAT: no alternate data streams
+            return;
+        throw FileError(replaceCpy(_("Cannot write file %x."), L"%x", fmtPath(filePath)), formatSystemError("CreateFile(Zone.Identifier)", ec));
+    }
+    ZEN_ON_SCOPE_EXIT(::CloseHandle(hStream));
+
+    if (haveFileInfo) //the file keeps its time, e.g. for a diff tool: writes through this handle don't change it any more
+        ::SetFileTime(hStream, nullptr, nullptr, &fileInfo.ftLastWriteTime);
+
+    const std::string content = "[ZoneTransfer]\r\nZoneId=3\r\n"; //3: Internet
+    DWORD bytesWritten = 0;
+    if (!::WriteFile(hStream, content.data(), static_cast<DWORD>(content.size()), &bytesWritten, nullptr) || bytesWritten != content.size())
+        THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot write file %x."), L"%x", fmtPath(filePath)), "WriteFile(Zone.Identifier)");
+}
+
+
+bool zen::writeToRedirectedStdErr(const std::string& text)
+{
+    /*  Windows may give a GUI program the bare numbers of its parent's handles without the handles: such a number is invalid here, or one of
+        our own handles. An inherited handle has the inherit flag, which our own ones don't have                                     */
+    const HANDLE hStdErr = ::GetStdHandle(STD_ERROR_HANDLE);
+    DWORD flags = 0;
+    if (!hStdErr || hStdErr == INVALID_HANDLE_VALUE || !::GetHandleInformation(hStdErr, &flags) || (flags & HANDLE_FLAG_INHERIT) == 0)
+        return false;
+
+    if (const DWORD type = ::GetFileType(hStdErr);
+        type != FILE_TYPE_DISK && type != FILE_TYPE_PIPE)
+        return false; //e.g. NUL, or a console: takes another encoding
+
+    DWORD bytesWritten = 0;
+    return ::WriteFile(hStdErr, text.data(), static_cast<DWORD>(text.size()), &bytesWritten, nullptr) && bytesWritten == text.size();
+}
+
+
+void zen::startProcess(const Zstring& exePath, const std::vector<Zstring>& args) //throw SysError
+{
+    //only the program's C runtime parses this command line: https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments
+    auto quoteArg = [](const Zstring& arg)
+    {
+        Zstring output = Zstr("\"");
+        size_t backslashes = 0;
+        for (const char c : arg)
+        {
+            if (c == '\\')
+                ++backslashes;
+            else
+            {
+                if (c == '"') //double the backslashes before it, and one more to escape the quote
+                    output += Zstring(backslashes + 1, '\\');
+                backslashes = 0;
+            }
+            output += c;
+        }
+        return output + Zstring(backslashes, '\\') + '"';
+    };
+
+    std::wstring cmdLineW = utfTo<std::wstring>(quoteArg(exePath)); //argv[0]; CreateProcessW() may modify the buffer
+    for (const Zstring& arg : args)
+    {
+        if (contains(arg, '\0'))
+            throw SysError(formatSystemError("startProcess", L"", L"Null character in argument."));
+        cmdLineW += L' ' + utfTo<std::wstring>(quoteArg(arg));
+    }
+
+    STARTUPINFOW startupInfo = {};
+    startupInfo.cb = sizeof(startupInfo);
+    PROCESS_INFORMATION procInfo = {};
+    if (!::CreateProcessW(utfTo<std::wstring>(exePath).c_str(), //lpApplicationName: never searched for
+                          cmdLineW.data(),                      //lpCommandLine
+                          nullptr,                              //lpProcessAttributes
+                          nullptr,                              //lpThreadAttributes
+                          FALSE,                                //bInheritHandles
+                          CREATE_UNICODE_ENVIRONMENT,           //dwCreationFlags
+                          nullptr,                              //lpEnvironment: ours
+                          nullptr,                              //lpCurrentDirectory: ours
+                          &startupInfo,                         //lpStartupInfo
+                          &procInfo))                           //lpProcessInformation
+        THROW_LAST_SYS_ERROR("CreateProcess");
+    ::CloseHandle(procInfo.hThread);
+    ::CloseHandle(procInfo.hProcess);
+}
+
+
+void zen::showInFileManager(const Zstring& itemPath) //throw FileError
+{
+    try
+    {
+        //wxWidgets has initialized COM for the main thread already (S_FALSE)
+        const HRESULT hrInit = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        ZEN_ON_SCOPE_EXIT(if (SUCCEEDED(hrInit)) ::CoUninitialize());
+
+        PIDLIST_ABSOLUTE itemId = nullptr;
+        if (const HRESULT hr = ::SHParseDisplayName(utfTo<std::wstring>(itemPath).c_str(), nullptr /*pbc*/, &itemId, 0 /*sfgaoIn*/, nullptr); //takes no "\\?\"
+            FAILED(hr))
+            throw SysError(formatHResult("SHParseDisplayName", hr));
+        ZEN_ON_SCOPE_EXIT(::CoTaskMemFree(itemId));
+
+        if (const HRESULT hr = ::SHOpenFolderAndSelectItems(itemId, 0 /*cidl: none => itemId is the item to select*/, nullptr, 0);
+            FAILED(hr))
+            throw SysError(formatHResult("SHOpenFolderAndSelectItems", hr));
     }
     catch (const SysError& e) { throw FileError(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(itemPath)), e.toString()); }
 }

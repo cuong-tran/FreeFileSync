@@ -3,10 +3,17 @@
 #include <zen/build_info.h>
 #ifdef ZEN_WIN
 #include <zen/file_access.h>
+#include <zen/file_io.h>
 #include <zen/process_exec.h>
 #include <zen/scope_guard.h>
+#include <zen/sys_info.h>
 #include <zen/win.h>
+#include <FreeFileSync/Source/afs/concrete.h>
 #include <FreeFileSync/Source/afs/native.h>
+#include <FreeFileSync/Source/base/icon_loader.h>
+#include <FreeFileSync/Source/command_template_win.h>
+#include <FreeFileSync/Source/config.h>
+#include "memory_fs.h"
 #include "sync_test.h"
 
 using namespace zen;
@@ -524,6 +531,304 @@ TEST_CASE(syncWinIcons)
     writeFile(filePath, "x");
     CHECK_NO_THROW(CHECK(static_cast<bool>(AFS::getFileIcon(createItemPathNative(filePath), 32)))); //throw FileError
     CHECK_THROWS(FileError, AFS::getFileIcon(createItemPathNative(appendPath(testDir, "missing")), 32));
+
+    //with or without a version for 256 pixels: the icon fills its image, it is not a small one in a corner
+    for (const Zstring name : {"a.txt", "a.exe", "a.unknown-type", "a.zip", "a.dll"})
+        for (const int size : {16, 32, 48, 96, 256})
+        {
+            FileIconHolder icon = getIconByTemplatePath(name, size); //throw SysError
+            CHECK(static_cast<bool>(icon));
+            ImageHolder& img = icon.image;
+            int right = 0, bottom = 0;
+            for (int y = 0; y < img.getHeight(); ++y)
+                for (int x = 0; x < img.getWidth(); ++x)
+                    if (img.getAlpha()[y * img.getWidth() + x] != 0)
+                    {
+                        right  = std::max(right,  x + 1);
+                        bottom = std::max(bottom, y + 1);
+                    }
+            const bool filled = right * 10 >= img.getWidth() * 6 && bottom * 10 >= img.getHeight() * 6;
+            CHECK(filled);
+            if (!filled || size == 96)
+                std::cout << "   " << toPrintable(name) << ", " << size << ": image " << img.getWidth() << ", visible " << right << 'x' << bottom << std::endl;
+        }
     CHECK_THROWS(FileError, AFS::getThumbnailImage(createItemPathNative(appendPath(testDir, "missing")), 128));
+}
+
+
+//command lines of the user with names of files: what a program gets must be the name, whatever it is, and never a second command
+TEST_CASE(syncWinCommandTemplates)
+{
+    const Zstring exeDir = appendPath(testDir, "a & b");
+    makeFolder(exeDir, "");
+    const Zstring exePath = appendPath(exeDir, "print args.exe");
+    std::filesystem::copy_file(toPath(getProcessPath()), toPath(exePath)); //throw FileError
+    const Zstring run = escapeCommandArg(exePath) + " --print-args ";
+
+    auto getArgs = [](const Zstring& cmdLine) //throw SysError
+    {
+        const auto& [exitCode, output] = consoleExecute(cmdLine, std::nullopt /*timeoutMs*/); //throw SysError
+        CHECK_EQUAL(exitCode, 0);
+        std::vector<Zstring> args;
+        split(output, '\n', [&](ZstringView line)
+        {
+            line = trimCpy(line);
+            if (line.empty())
+                return;
+            if (!startsWith(line, "ARG "))
+                return args.push_back("OTHER OUTPUT: " + Zstring(line)); //another command was run
+            Zstring arg;
+            for (size_t i = 4; i + 1 < line.size(); i += 2)
+                arg += static_cast<char>(std::stoi(std::string(line.data() + i, 2), nullptr, 16));
+            args.push_back(arg);
+        });
+        return args;
+    };
+
+    const std::vector<Zstring> names
+    {
+        "simple.txt", "with blank.txt", "a&echo INJECTED&.txt", "a & echo INJECTED", "%item_name%", "%item_path%", "%PATH%", "100%", "%change_path%",
+        "a^b", "a^&echo INJECTED", "(a) | b", "!PATH!", "it's, a; b=c", "--option value", "Ünïcödé 名前", "ends with \\",
+    };
+    using Macros = std::vector<CommandMacro>;
+    ZEN_ON_SCOPE_EXIT(::SetEnvironmentVariableW(L"change_path", nullptr));
+    const bool skipPercent = wineLacks("arguments with % through cmd.exe (Wine's cmd.exe keeps ^ before %)");
+    for (const Zstring& name : names)
+    {
+        if (skipPercent && contains(name, '%'))
+            continue;
+        const Zstring path = "C:\\some folder\\" + name;
+        const Macros macros{{"%item_path%", {path}}, {"%item_name%", {name}}, {"%item_names%", {name, "second & last"}}};
+        CHECK(::SetEnvironmentVariableW(L"change_path", utfTo<std::wstring>(path).c_str())); //as RealTimeSync does for the programs it starts
+
+        using Args = std::vector<Zstring>;
+        const std::vector<std::pair<Zstring /*template*/, Args /*expected*/>> templates
+        {
+            {"%item_path%",                        {path}},
+            {"\"%item_path%\"",                    {path}},
+            {"%ITEM_Path%",                        {path}}, //cmd.exe ignores case, too
+            {"--file=%item_path%",                 {"--file=" + path}},
+            {"C:\\base\\%item_name%",              {"C:\\base\\" + name}}, //a backslash before the quote
+            {"\"in quotes\" %item_name% \"x y\"",  {"in quotes", name, "x y"}},
+            {"%item_path% \"%item_name%\" end",    {path, name, "end"}},
+            {"50% %item_name% 50%",                {"50%", name, "50%"}},
+            {"%item_names%",                       {name, "second & last"}},
+            {"a^&b %item_name%",                   {"a&b", name}}, //the template's own caret
+            {"%item_name%%item_path%",             {name + path}}, //quotes that touch each other
+            {"\"pre fix\"%item_name%",             {"pre fix" + name}},
+            {"%item_name%\".b ak\"",               {name + ".b ak"}},
+            {"\"%item_name%\"\"%item_path%\"",     {name + path}},
+            {"\"%item_names%\"",                   {name, "second & last"}},
+            {"--first %change_path% last",         {"--first", path, "last"}}, //from the environment, see below
+        };
+        for (const auto& [templ, expected] : templates)
+        {
+            const Args received = getArgs(expandCommandTemplate(run + templ, macros)); //throw SysError
+            CHECK(received == expected);
+            if (received != expected)
+            {
+                std::cerr << "      template: " << toPrintable(templ) << ", name: " << toPrintable(name) << "\n      received:";
+                for (const Zstring& arg : received)
+                    std::cerr << " [" << toPrintable(arg) << ']';
+                std::cerr << std::endl;
+            }
+        }
+    }
+
+    //cmd.exe starts a second cmd.exe for each side of a pipe: the name must survive that, too
+    for (const Zstring& name : names)
+        if (!skipPercent || !contains(name, '%'))
+        {
+            const Macros macros{{"%item_name%", {name}}};
+            for (const Zstring templ : {"echo %item_name%| " + escapeCommandArg(exePath) + " --copy-input", "(echo %item_name%)| " + escapeCommandArg(exePath) + " --copy-input"})
+            {
+                const auto& [exitCode, output] = consoleExecute(expandCommandTemplate(templ, macros), std::nullopt /*timeoutMs*/); //throw SysError
+                Zstring line = trimCpy(output);
+                CHECK(!contains(line, '\n')); //a second line: the output of another command
+                if (std::all_of(name.begin(), name.end(), [](const char c) { return static_cast<unsigned char>(c) < 128 && c != '%'; })) //else: code page; quotes around %
+                {
+                    trim(line, TrimSide::both, [](const char c) { return c == '"'; });
+                    Zstring nameCmp = name;
+                    trim(nameCmp, TrimSide::right, [](const char c) { return c == '\\'; });
+                    trim(line,    TrimSide::right, [](const char c) { return c == '\\'; });
+                    CHECK_EQUAL(line, nameCmp);
+                }
+            }
+        }
+
+    //refused: the name could become part of a command, or cmd.exe would insert it itself
+    const Macros macros{{"%item_path%", {"C:\\a&calc&.txt"}}, {"%change_path%", {"C:\\a&calc&.txt"}}};
+    for (const Zstring templ : {"tool \"--file=%item_path%\"", "tool \"%item_path% x\"", "tool \"x %item_path%\"", "tool ^%item_path%", "tool \\\"%item_path%\\\"",
+                                "tool \"a\"\"%item_path% \"", "tool %change_path:~0,3%", "tool %CHANGE_PATH:a=b%"})
+        CHECK_THROWS(SysError, expandCommandTemplate(templ, macros));
+
+    //a program that reads its command line as a command once more is refused, wherever it stands
+    const std::vector<Zstring> refused
+    {
+        "cmd /c %item_path%", "cmd /c \"%item_path%\"", "CMD.exe /S /C %item_path%", "cmd/c %item_path%", "cmd /c%item_path%", "%ComSpec% /c %item_path%", "%ComSpec:~0,-4% /c %item_path%",
+        "\"%ComSpec%\" /d /k %item_path%", "\"C:\\Windows\\cmd.exe\" /c \"tool x\" %item_path%", "cmd /c\"tool\" %item_path%", "cmd /c ^\"tool\" %item_path%",
+        "cmd /c echo ^\" %item_path%", "cmd >log.txt /c %item_path%", "cmd 2>&1 /c %item_path%", "start \"\" cmd /c %item_path%", "c^md /c %item_path%", "c\"m\"d /c %item_path%",
+        "call cmd,/c,%item_path%", "echo a & cmd /r %item_path%", "cmd /c %change_path%", "cmd /c type %item_path%", "@cmd /c %item_path%", "@@cmd /c %item_path%", "(cmd /c %item_path%)",
+        "cmd /c \"C:\\my tool.exe\" /opt=(x) %item_path%", "if exist x (cmd /c %item_path%)", "if exist x y else cmd /c %item_path%", "tool.exe \"cmd /c type\" %item_path%", "cmd. /c %item_path%",
+        "C:/Windows/System32/cmd.exe /c %item_path%", "a&cmd /c %item_path%", "a|cmd /c %item_path%", "a&&@cmd.exe/c %item_path%", "notepad %item_path% & cmd /c echo done",
+        "start cmd.exe /k cd /D %item_path%",
+
+        "powershell -Command type %item_path%", "powershell type %item_path%", "powershell.exe -NoProfile -c %item_path%", "pwsh -c %item_path%", "@powershell -c type %item_path%",
+        "powershell -Command (Get-Item %item_path%).Length", "powershell -Command Set-Clipboard (Split-Path %item_path%)", "powershell %item_path%",
+        "powershell -Command Get-ChildItem -Recurse -File %item_path%", "powershell Get-ChildItem -File %item_path%", "powershell -NoProfile (x) -File a.ps1 %item_path%",
+        "powershell -EncodedCommand AAAA -File a.ps1 %item_path%", "powershell -e AAAA -File a.ps1 %item_path%", "powershell -File - %item_path%", "powershell -File %item_path%",
+        "powershell -f a.ps1 %item_path%", "powershell -File;x a.ps1 %item_path%", "powershell -File & a.ps1 %item_path%", "powershell -ExecutionPolicy %item_name% -File a.ps1",
+        "powershell -WorkingDirectory C:\\ -c x -File a.ps1 %item_path%", "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -c %item_path%",
+
+        "start \"\" \"C:\\my scripts\\a.cmd\" %item_path%", "start \"title\" /wait /D C:\\x \"C:\\my scripts\\a\" x %item_path%", "start \"\" /b \"C:\\my scripts\\a.cmd\" (x) %item_path%",
+        "start /b \"C:\\my scripts\\a.cmd\" tool.exe %item_path%", "start tool %item_path%", "@start/b tool.bat %item_path%", "start \"\" /D %parent_path% a.cmd %item_path%",
+        "start \"\" %item_path% %item_path%", "start \"\" %item_path% x", "if exist x (start a.cmd %item_path%)",
+
+        "for /f %i in ('\"tool\" %item_path%') do echo %i", "if exist x (for /f %i in ('\"C:\\t\\tool.exe\" %item_path%') do echo %i)", "FOR /F \"tokens=1\" %i in ('type %item_path%') do echo %i",
+        "for %i in (%item_path%) do echo %~i| clip",
+
+        "call a.cmd %item_path%", "@call a.cmd %item_path%", "wscript a.vbs %item_path%", "cscript //nologo a.js %item_path%", "mshta %item_path%", "forfiles /p %parent_path%", "bash -c %item_path%",
+        "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c ls %item_path%", "C:\\tools\\sh.exe -c ls %item_path%", "wsl ls %item_path%", "ssh host ls %item_path%", "wt -d %parent_path%",
+        "runas /user:x tool.exe %item_path%", "schtasks /create /tr x %item_path%",
+    };
+    Macros macrosRef = macros;
+    macrosRef.push_back({"%parent_path%", {"C:\\a&calc&"}});
+    macrosRef.push_back({"%item_name%",   {"a&calc&.txt"}});
+    for (const Zstring& templ : refused)
+        for (const Zstring& value : {Zstring("C:\\a&calc&.txt"), Zstring("simple")}) //by the template alone: no surprise with a later file
+        {
+            for (CommandMacro& macro : macrosRef)
+                macro.values = {value};
+            bool accepted = true;
+            try { expandCommandTemplate(templ, macrosRef); /*throw SysError*/ }
+            catch (const SysError&) { accepted = false; }
+            CHECK(!accepted);
+            if (accepted)
+                std::cerr << "      not refused: " << toPrintable(templ) << std::endl;
+        }
+
+    //nothing of this kind: accepted, first all Windows examples of MANUAL.md
+    auto checkAccepted = [&](const Zstring& templ, const Zstring& expected, const Zstring& value = "C:\\a&b\\cmd")
+    {
+        const Zstring quoted = "\"" + value + "\"";
+        const Macros m{{"%item_path%", {value}}, {"%local_path%", {value}}, {"%local_path2%", {value}}, {"%local_paths%", {value, value}}, {"%parent_path%", {value}},
+                       {"%change_path%", {value}}, {"%change_action%", {"create"}}};
+        try
+        {
+            const Zstring received = expandCommandTemplate(templ, m); //throw SysError
+            CHECK_EQUAL(received, replaceCpy(expected, "@@", quoted));
+        }
+        catch (const SysError& e)
+        {
+            CHECK(!"accepted");
+            std::cerr << "      refused: " << toPrintable(templ) << ": " << utfTo<std::string>(e.toString()) << std::endl;
+        }
+    };
+    checkAccepted("\"C:\\Program Files (x86)\\WinMerge\\WinMergeU.exe\" %local_path% %local_path2%", "\"C:\\Program Files (x86)\\WinMerge\\WinMergeU.exe\" @@ @@");
+    checkAccepted("explorer.exe /select, %local_path% & exit 0", "explorer.exe /select, @@ & exit 0");
+    checkAccepted("start \"\" /D %parent_path%",                 "start \"\" /D @@");
+    checkAccepted("echo %item_path%| clip",                      "echo @@| clip");
+    checkAccepted("echo %item_path% >> \"C:\\Users\\x\\Desktop\\file_list.txt\"", "echo @@ >> \"C:\\Users\\x\\Desktop\\file_list.txt\"");
+    checkAccepted("C:\\my-script.cmd %local_paths%",             "C:\\my-script.cmd @@ @@");
+    checkAccepted("powershell -File C:\\my-script.ps1 %item_path%", "powershell -File C:\\my-script.ps1 @@");
+    checkAccepted("echo %change_action% %change_path% >> \"C:\\log.txt\"", "echo create @@ >> \"C:\\log.txt\"");
+    checkAccepted(extCommandOpenDefault.cmdLine,                 "start \"\" @@");
+    checkAccepted(extCommandFileManager.cmdLine,                 "start \"\" explorer.exe /select,@@");
+
+    checkAccepted("cmdline.exe %item_path%",                     "cmdline.exe @@"); //near misses
+    checkAccepted("C:\\cmd\\tool.exe %item_path%",               "C:\\cmd\\tool.exe @@");
+    checkAccepted("\"C:\\my cmd\\start\\tool.exe\" %item_path%", "\"C:\\my cmd\\start\\tool.exe\" @@");
+    checkAccepted("C:\\bash\\sh-tool.exe /cmd /start %item_path%", "C:\\bash\\sh-tool.exe /cmd /start @@");
+    checkAccepted("my-cmd.exe --cmd %item_path%",                "my-cmd.exe --cmd @@");
+    checkAccepted("tool.exe %item_path%",                        "tool.exe @@", "C:\\x & cmd /c calc\\call start.cmd");
+    checkAccepted("start \"\" \"C:\\my tools\\a.exe\" %item_path%",   "start \"\" \"C:\\my tools\\a.exe\" @@");
+    checkAccepted("start \"title\" /wait /D \"C:\\my x\" a.exe %item_path%", "start \"title\" /wait /D \"C:\\my x\" a.exe @@");
+    checkAccepted("start \"\" /max %item_path%",                 "start \"\" /max @@");
+    checkAccepted("PowerShell.exe -NoProfile -ExecutionPolicy Bypass -file \"C:\\my scripts\\a.ps1\" -Path %item_path%", "PowerShell.exe -NoProfile -ExecutionPolicy Bypass -file \"C:\\my scripts\\a.ps1\" -Path @@");
+    CHECK(expandCommandTemplate("cmd /c echo no macro", macros) == "cmd /c echo no macro"); //post-sync command without the name of a file
+
+    //a value that the user has quoted stays quoted
+    CHECK(expandCommandTemplate("if \"%change_action%\"==\"delete\" echo x", {{"%change_action%", {"delete"}}}) == "if \"delete\"==\"delete\" echo x");
+
+    CHECK_THROWS(SysError, expandCommandTemplate("robocopy C:\\x %csidl_Desktop%\\y", {})); //not supported yet
+
+    //macros in the value of a variable: cmd.exe must never see %change_path%
+    ::SetEnvironmentVariableW(L"FFS_TEST_VAR", L"echo %change_path%");
+    ZEN_ON_SCOPE_EXIT(::SetEnvironmentVariableW(L"FFS_TEST_VAR", nullptr));
+    CHECK_THROWS(SysError, expandCommandTemplate("%FFS_TEST_VAR%", macros));
+    CHECK_THROWS(SysError, expandCommandTemplate("%FFS_TEST_VAR%", {})); //%change_path% is in the environment
+    ::SetEnvironmentVariableW(L"FFS_TEST_VAR", L"%ComSpec%");
+    CHECK_THROWS(SysError, expandCommandTemplate("%FFS_TEST_VAR% /c %item_path%", macros));
+
+    CHECK_THROWS(SysError, expandCommandTemplate("tool %item_path%", {{"%item_path%", {"a\"&calc&\"b"}}})); //a name on a server: see escapeCommandArg()
+
+    CHECK_EQUAL(expandCommandTemplate("no macro \"here\" ^& %other%", macros), Zstring("no macro \"here\" ^& %other%"));
+    CHECK_EQUAL(expandCommandTemplate("", macros), Zstring());
+}
+
+
+//default commands of other versions and platforms: this build's own ones
+TEST_CASE(syncWinDefaultCommands)
+{
+    for (const Zstring cmd : {"explorer /select, \"%name\"", "explorer /select, %name", "explorer /select, \"%local_path%\"", "explorer.exe /select, %local_path% & exit 0", "explorer.exe /select, \"%item_path%\" & exit 0",
+                              "start \"\" explorer /select,%local_path%", "xdg-open \"$(dirname \"%local_path%\")\"", "xdg-open \"$(dirname %local_path%)\"", "xdg-open \"%parent_path%\"", "open -R %local_path%"})
+        CHECK_EQUAL(mapDefaultCommand(cmd), extCommandFileManager.cmdLine);
+    for (const Zstring cmd : {"cmd /c start \"\" \"%name\"", "\"%local_path%\"", "%item_path%", "start \"\" \"%local_path%\"", "start \"\" %item_path%", "START  \"\" \"%Item_Path%\"", "xdg-open \"%local_path%\"", "open %local_path%"})
+        CHECK_EQUAL(mapDefaultCommand(cmd), extCommandOpenDefault.cmdLine);
+    for (const Zstring cmd : {"", "notepad.exe %local_path%", "start \"\" notepad.exe %local_path%", "%local_path% %local_path2%", "explorer.exe %parent_path%"})
+        CHECK_EQUAL(mapDefaultCommand(cmd), cmd);
+
+    CHECK_EQUAL(mapDefaultCommand(extCommandFileManager.cmdLine), extCommandFileManager.cmdLine);
+    CHECK_EQUAL(mapDefaultCommand(extCommandOpenDefault.cmdLine), extCommandOpenDefault.cmdLine);
+}
+
+
+//a file from a server that is about to be opened: Windows has to know that it was downloaded
+TEST_CASE(syncWinTempFiles)
+{
+    const auto server = getMemServer("tempfiles");
+    server->makeFile({"folder", "setup.exe"}, "a program", t0);
+
+    const FileDescriptor descr{createAbstractPath("mem:tempfiles/folder/setup.exe"), {.modTime = t0, .fileSize = 9}};
+    TempFileBuffer tempFiles;
+    RunResult res;
+    createTempFiles(tempFiles, {descr}, res);
+    CHECK_NO_ERRORS(res);
+
+    const Zstring tempPath = tempFiles.getTempPath(descr);
+    CHECK(!tempPath.empty());
+    CHECK_EQUAL(getFileContent(tempPath, nullptr), std::string("a program")); //throw FileError
+    CHECK_EQUAL(getModTime(tempPath), t0);
+    if (!wineLacks("alternate data streams"))
+        CHECK_EQUAL(getFileContent(tempPath + ":Zone.Identifier", nullptr), std::string("[ZoneTransfer]\r\nZoneId=3\r\n"));
+}
+
+
+//path phrases of the official version that this build doesn't support: an error, never a folder with that name below the current one
+TEST_CASE(syncWinUnsupportedPathPhrases)
+{
+    const Zstring left = appendPath(testDir, "left");
+    makeFile(left, "file.txt", "x", t0);
+
+    const std::filesystem::path oldFolder = std::filesystem::current_path();
+    const Zstring currentFolder = appendPath(testDir, "current");
+    makeFolder(currentFolder, "");
+    std::filesystem::current_path(std::filesystem::path(utfTo<std::wstring>(currentFolder)));
+    ZEN_ON_SCOPE_EXIT(std::filesystem::current_path(oldFolder));
+
+    for (const Zstring phrase : {"%csidl_Desktop%\\backup", "%CSIDL_mydocuments%", "[Backup]\\folder", "[Backup]:\\folder", "[Backup]", "[Backup]/folder"})
+    {
+        const RunResult res = runSync({.left = left, .right = phrase});
+        CHECK(!res.errors.empty() || !res.warnings.empty());
+        CHECK(countMessages(res.errors, "not supported by this Windows build") > 0);
+        CHECK(readTree(currentFolder).empty());
+        CHECK_THROWS(FileError, AFS::createFolderIfMissingRecursion(createAbstractPath(phrase)));
+        CHECK(readTree(currentFolder).empty());
+        if (countMessages(res.errors, "not supported by this Windows build") == 0)
+            std::cerr << "      " << toPrintable(phrase) << '\n' << res.toString();
+    }
+    //an ordinary folder name with such characters is no problem
+    makeFolder(testDir, "[brackets] %csidl_x%");
+    CHECK_NO_ERRORS(runSync({.left = left, .right = appendPath(testDir, "[brackets] %csidl_x%")}));
 }
 #endif

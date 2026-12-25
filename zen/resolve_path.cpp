@@ -182,8 +182,16 @@ Zstring tryExpandVolumeName(Zstring pathPhrase)  // [volname]:\folder    [volnam
 
     if (startsWith(pathPhrase, Zstr('[')))
     {
+#if defined ZEN_WIN
+        return "?:\\" + pathPhrase; //like FreeFileSync 7.6 for a volume it doesn't find: every access fails, instead of a folder "[volname]" below the current one
+#else
         return "/.../" + pathPhrase;
+#endif
     }
+#if defined ZEN_WIN
+    if (startsWithAsciiNoCase(pathPhrase, "%csidl_")) //special folder macros, e.g. %csidl_Desktop% in settings of the official version: the same
+        return "?:\\" + pathPhrase;
+#endif
     return pathPhrase;
 }
 }
@@ -251,6 +259,11 @@ Zstring zen::getResolvedFilePath(const Zstring& pathPhrase) //noexcept
               - file icon buffer (at least for extensions that are actually read from disk, like "exe")
              WINDOWS/LINUX:
               - detection of dependent directories, e.g. "\" and "C:\test"                       */
+#if defined ZEN_WIN
+        if (startsWith(path, "?:\\")) //GetFullPathNameW() would take it for a relative path
+            replace(path, Zstr('/'), FILE_NAME_SEPARATOR);
+        else
+#endif
         path = resolveRelativePath(path);
     }
 

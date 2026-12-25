@@ -33,6 +33,12 @@
     #include <gtk/gtk.h>
 #elif defined ZEN_MAC
     #include <signal.h> //signal(): on Linux it comes with <gtk/gtk.h>
+#elif defined ZEN_WIN
+    #include <iostream>
+    #include <signal.h>
+    #include <zen/win.h>
+    #include "command_template_win.h"
+    #include "startup_error_win.h"
 #endif
 
 using namespace zen;
@@ -116,9 +122,15 @@ void showSyntaxHelp()
 }
 
 
-void notifyAppError(const std::wstring& msg)
+bool notifyAppError(const std::wstring& msg) //false: nobody could be told (Windows only)
 {
-        std::cerr << utfTo<std::string>(_("Error") + L": " + msg) << '\n';
+    //error handling strategy unknown and no sync log output available at this point!
+#if defined ZEN_WIN //a GUI program has no stderr of its own
+    return showStartupError(msg, L"FreeFileSync");
+#else
+    std::cerr << utfTo<std::string>(_("Error") + L": " + msg) << '\n';
+    return true;
+#endif
     //alternative0: std::wcerr: cannot display non-ASCII at all, so why does it exist???
     //alternative1: wxSafeShowMessage => NO console output on Debian x86, WTF!
     //alternative2: wxMessageBox() => works, but we probably shouldn't block during command line usage
@@ -130,6 +142,10 @@ void notifyAppError(const std::wstring& msg)
 bool Application::OnInit()
 {
     //do not call wxApp::OnInit() to avoid using wxWidgets command line parser
+
+#if defined ZEN_WIN //no system dialogs such as "There is no disk in the drive", which could hang the app: errors are reported to the caller
+    ::SetErrorMode(SEM_FAILCRITICALERRORS);
+#endif
 
     const auto now = std::chrono::system_clock::now(); //e.g. "ErrorLog 2023-07-05 105207.073.xml"
     initExtraLog([logFilePath = appendPath(getConfigDirPath(), Zstr("ErrorLog ") +
@@ -205,12 +221,14 @@ bool Application::OnInit()
 #endif
 
 
+#if !defined ZEN_WIN //no signals for this
     /* prevent process termination on broken sockets/pipes and have send()/write() return EPIPE instead.
        => global alternative to ::send(..., MSG_NOSIGNAL) on Linux and ::setsockopt(SO_NOSIGPIPE) on macOS */
     if (auto oldHandler = ::signal(SIGPIPE, SIG_IGN);
         oldHandler == SIG_ERR)
         logExtraError(_("Error during process initialization.") + L"\n\n" + formatSystemError("signal(SIGPIPE)", getLastError()));
     else assert(!oldHandler);
+#endif
 
     //Windows User Experience Interaction Guidelines: tool tips should have 5s timeout, info tips no timeout => compromise:
     wxToolTip::Enable(true); //wxWidgets screw-up: wxToolTip::SetAutoPop is no-op if global tooltip window is not yet constructed: wxToolTip::Enable creates it
@@ -360,7 +378,7 @@ void Application::MacOpenFiles(const wxArrayString& fileNames)
 
 void Application::onEnterEventLoop()
 {
-#if defined ZEN_LINUX
+#if defined ZEN_LINUX || defined ZEN_WIN
     const std::vector<Zstring>& commandArgs = getCommandlineArgs(*this);
 #elif defined ZEN_MAC //plus the files Finder asked to open at launch: see MacOpenFiles()
     std::vector<Zstring> commandArgs = getCommandlineArgs(*this);
@@ -593,7 +611,13 @@ void Application::onEnterEventLoop()
     catch (const FileError& e)
     {
         raiseExitCode(exitCode_, FfsExitCode::exception);
+
+#if defined ZEN_WIN
+        if (!notifyAppError(e.toString()))
+            logExtraError(e.toString()); //=> "ErrorLog <time>.xml" in the configuration folder, see initExtraLog()
+#else
         notifyAppError(e.toString());
+#endif
     }
 }
 
@@ -699,13 +723,20 @@ void Application::runBatchMode(const FfsBatchConfig& batchCfg, const Zstring& cf
     else
     {
         //--------------------- post sync command ----------------------
+#if defined ZEN_WIN //macros are expanded below, see command_template_win.h: RealTimeSync's %change_path% is the name of a file
+        if (Zstring cmdLine = trimCpy(batchCfg.guiCfg.mainCfg.postSyncCommand);
+#else
         if (const Zstring cmdLine = trimCpy(expandMacros(batchCfg.guiCfg.mainCfg.postSyncCommand));
+#endif
             !cmdLine.empty())
             if (batchCfg.guiCfg.mainCfg.postSyncCondition == PostSyncCondition::completion ||
                 (batchCfg.guiCfg.mainCfg.postSyncCondition == PostSyncCondition::errors) == (r.summary.result == TaskResult::cancelled ||
                     r.summary.result == TaskResult::error))
                 try
                 {
+#if defined ZEN_WIN
+                    cmdLine = expandCommandTemplate(cmdLine, {}); //throw SysError
+#endif
                     //give consoleExecute() some "time to fail", but not too long to hang our process
                     const int DEFAULT_APP_TIMEOUT_MS = 100;
 

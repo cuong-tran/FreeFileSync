@@ -1,17 +1,19 @@
 # Windows CI (M4 of docs/PORTING_PLAN.md): Windows x64 (UCRT) is cross-compiled on Linux with llvm-mingw (clang, lld, libc++),
-# tested under Wine on Linux and natively on GitHub's Windows runner. The apps do not build for Windows yet (M4 step 5);
-# this workflow builds the libraries, zen/ and the engine library. The engine's tests are in sync-tests.yml and zip-sync.yml.
+# tested under Wine on Linux and natively on GitHub's Windows runner. This workflow builds the libraries, zen/, the engine
+# library and both apps; the engine's tests are in sync-tests.yml and zip-sync.yml. There is no package yet (M4 step 5b).
 #
 # - "Libraries": fetches the pinned llvm-mingw (.github/build/fetch-llvm-mingw.sh, checksummed) and builds zlib, OpenSSL,
 #   libssh2, libidn2, libcurl and wxWidgets (wxMSW) as static libraries with the .github/build scripts (FFS_TARGET=win-x86_64),
 #   cached like the Linux and macOS libraries; checks that every library holds x86-64 COFF objects only and no path of the
 #   build machine, and uploads the build log with a manifest. Then the informational toolchain report, a compile of every
-#   zen/ source for Windows, the engine library, the toolchain check program (.github/build/windows-check.cpp, all libraries
+#   zen/ source for Windows, the engine library, both apps, the toolchain check program (.github/build/windows-check.cpp, all libraries
 #   linked statically) and the network check program (.github/build/windows-net-check.cpp: zen's sockets, HTTP and OpenSSL code).
 # - "Wine": runs the check programs under Ubuntu's Wine (.github/build/run-windows-check.sh), including an HTTPS request whose
 #   certificate must verify against the Windows certificate store (Wine's comes from the host's CA certificates) and one to a
 #   local TLS server with a self-signed certificate, which must be refused.
 # - "Windows": the same on windows-2025, natively.
+# - "Apps (Wine)", "Apps (Windows)": both apps start and show their main window, FreeFileSync runs a batch job (check-windows-apps.sh);
+#   the screenshots are artifacts.
 name: Windows build
 
 on:
@@ -51,13 +53,16 @@ jobs:
         shell: bash # pipefail, so that tee doesn't hide a failed build
     env:
       FFS_TARGET: win-x86_64
+      FFS_CXX_LAUNCHER: ccache # used by the makefiles for TARGET_OS=win
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 500M
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends make cmake pkg-config perl patch curl xz-utils bzip2
+          sudo apt-get install -y --no-install-recommends make cmake pkg-config perl patch curl xz-utils bzip2 ccache
 
       # the pinned llvm-mingw release, checked against its checksum in common.sh; needed on a cache hit too (checks, probe)
       - name: Fetch llvm-mingw
@@ -168,13 +173,33 @@ jobs:
           archive: false
           if-no-files-found: ignore
 
-      # the engine library (comparison, synchronization, file systems, configuration, zen/), as Tests/sync links it
-      - name: Build the engine
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-apps-win-x86_64-${{ github.sha }}
+          restore-keys: ccache-apps-win-x86_64-
+
+      # both apps, from the same objects as the engine library (make engine), which Tests/sync links
+      - name: Build the engine and the apps
         if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
         run: |
-          make -C FreeFileSync/Source -k -j "$(nproc)" TARGET_OS=win engine > engine.log 2>&1 || { grep -E 'error:|Error [0-9]' engine.log || cat engine.log; exit 1; }
-          grep 'warning:' engine.log | sort | uniq -c || true
-          ls -l FreeFileSync/Build/Obj/FreeFileSync_x64/libffs_engine.a
+          result=0
+          for args in "FreeFileSync/Source engine" "FreeFileSync/Source all" "FreeFileSync/Source/RealTimeSync all"; do
+            read -r dir target <<< "$args"
+            echo "== $dir: $target"
+            make -C "$dir" -k -j "$(nproc)" TARGET_OS=win "$target" > make.log 2>&1 || { result=1; grep -E 'error:|undefined symbol|Error [0-9]' make.log || cat make.log; }
+            grep 'warning:' make.log | sort | uniq -c || true
+          done
+          ls -l FreeFileSync/Build/Bin FreeFileSync/Build/Obj/FreeFileSync_x64/libffs_engine.a
+          exit $result
+
+      - name: Save ccache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-apps-win-x86_64-${{ github.sha }}
 
       # a console program linking all libraries statically, run by the next two jobs
       - name: Build the toolchain check program
@@ -185,6 +210,35 @@ jobs:
       - name: Build the network check program
         if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
         run: .github/build/windows-report.sh net-check-exe "$PWD/.build/deps/win-x86_64" windows-net-check.exe
+
+      # what the next jobs start: both apps in the folder layout of the official package, with only DLLs of Windows as imports, the program that
+      # starts and checks them, and Tests/sync's program, which writes their settings
+      - name: Collect the apps
+        id: apps
+        if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
+        run: |
+          .github/build/windows-report.sh start-check-exe "$PWD/.build/deps/win-x86_64" windows-start-check.exe
+          SYNC_TEST_RUNNER='' SYNC_TEST_OBJ="$PWD/FreeFileSync/Build/Obj/FreeFileSync_x64" SYNC_TEST_BIN="$PWD/sync-test-bin" bash Tests/sync/run.sh
+          mkdir -p apps/Bin
+          for app in FreeFileSync RealTimeSync; do
+            echo "== $app"
+            cp "FreeFileSync/Build/Bin/${app}_x64.exe" apps/Bin/
+            .github/build/windows-report.sh check-imports "apps/Bin/${app}_x64.exe"
+            # of our checkout; other paths are those of the machine that built llvm-mingw's own libraries
+            grep -aoE '/(home|Users)/[A-Za-z0-9_./+-]{3,}' "apps/Bin/${app}_x64.exe" | sort | uniq -c | sort -rn | sed -n '1,10p' || true
+            if grep -qaF -e "$GITHUB_WORKSPACE" "apps/Bin/${app}_x64.exe"; then echo "::error::$app contains a path of the build machine"; exit 1; fi
+          done
+          cp -r FreeFileSync/Build/Resources apps/
+          [ -f apps/Resources/Animal.dat ] || cp .github/build/resources/Animal.dat apps/Resources/ # missing in upstream's source package: see its README
+          cp windows-start-check.exe sync-test-bin/sync_test.exe apps/
+
+      - name: Upload the apps
+        if: ${{ !cancelled() && steps.apps.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-apps-x86_64
+          path: apps
+          if-no-files-found: error
 
       - name: Upload the check programs
         uses: actions/upload-artifact@v7
@@ -226,6 +280,67 @@ jobs:
 
       - name: Run the check programs
         run: .github/build/run-windows-check.sh ./windows-check.exe ./windows-net-check.exe wine
+
+  # both apps start, and FreeFileSync runs a batch job (.github/build/check-windows-apps.sh); screenshots as artifacts
+  apps-wine:
+    name: Apps (Wine)
+    needs: libraries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      WINEPREFIX: ${{ github.workspace }}/.wine
+      WINEARCH: win64
+      WINEDEBUG: -all
+      WINEDLLOVERRIDES: mscoree,mshtml= # no Mono or Gecko installer prompts
+    steps:
+      - name: Install Wine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine wine64 xvfb xauth openbox
+          wine --version
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-apps-x86_64
+          path: apps
+      - name: Prepare the Wine prefix
+        run: wineboot --init && wineserver --wait
+      - name: Check the apps
+        run: xvfb-run -a -s "-screen 0 2560x1600x24" bash -c 'openbox & sleep 1; exec .github/build/check-windows-apps.sh apps screenshots wine'
+      - name: Upload the screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-apps-screenshots-wine
+          path: screenshots
+          if-no-files-found: warn
+
+  apps-windows:
+    name: Apps (Windows)
+    needs: libraries
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-apps-x86_64
+          path: apps
+      - name: Check the apps
+        run: .github/build/check-windows-apps.sh apps screenshots
+      - name: Upload the screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-apps-screenshots-windows
+          path: screenshots
+          if-no-files-found: warn
 
   windows:
     name: Windows

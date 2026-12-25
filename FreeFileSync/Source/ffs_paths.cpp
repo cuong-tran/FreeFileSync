@@ -150,7 +150,12 @@ Zstring fff::getFreeFileSyncLauncherPath() //throw FileError
         }
     return appendPath(installDirPath, Zstr("FreeFileSync")); //unbundled: as on Linux
 #elif defined ZEN_WIN
-    return appendPath(getInstallDirPath(), Zstr("FreeFileSync.exe"));
+    const Zstring launcherPath = appendPath(getInstallDirPath(), Zstr("FreeFileSync.exe"));
+    //a build without the package's launcher: the program itself, next to this one
+    if (const Zstring exePath = appendPath(appendPath(getInstallDirPath(), Zstr("Bin")), Zstr("FreeFileSync_x64.exe"));
+        !itemExists(launcherPath) && itemExists(exePath)) //throw FileError
+        return exePath;
+    return launcherPath;
 #else
     return appendPath(getInstallDirPath(), Zstr("FreeFileSync"));
 #endif
