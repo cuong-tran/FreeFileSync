@@ -6,6 +6,9 @@
 
 #include <zen/build_info.h>
 #ifdef ZEN_WIN
+#include <atomic>
+#include <cstdlib>
+#include <thread>
 #include <zen/file_access.h>
 #include <zen/file_io.h>
 #include <zen/file_traverser.h>
@@ -18,6 +21,7 @@
 #include <zen/symlink_target.h>
 #include <zen/sys_info.h>
 #include <zen/win.h>
+#include <shellapi.h> //ShellExecuteEx
 #include <objbase.h> //CoInitializeEx, CoGetApartmentType
 #include <shlobj.h>  //SHGetKnownFolderPath
 #include "test.h"
@@ -1457,6 +1461,108 @@ TEST_CASE(windowsShowInFileManager)
         writeFile(appendPath(folderPath, name), "x");
         CHECK_NO_THROW(showInFileManager(appendPath(folderPath, name))); //throw FileError
     }
+}
+
+
+//a program "Photos.exe" next to the folder "Photos": opening the folder must not start the program
+TEST_CASE(windowsOpenItem)
+{
+    CHECK_THROWS(FileError, openWithDefaultApp(appendPath(testDir, "missing")));
+    for (const char* url : {"", "C:\\Windows", "C:/Windows", "C://Windows", "\\\\server\\share", "calc.exe", "folder\\a://b", "https://host/a\nb"})
+        CHECK_THROWS(FileError, openUrl(url));
+
+    if (wineLacks("opening items with the shell (ShellExecuteEx)"))
+        return;
+    if (const char* allowed = std::getenv("ZEN_TEST_VHD"); !allowed || std::string(allowed) != "1")
+    {
+        std::cout << "   SKIPPED: opens File Explorer windows (ZEN_TEST_VHD=1 is not set)" << std::endl;
+        return;
+    }
+    const Zstring rootPath = appendPath(getTempFolderPath(), Zstr("zen test open")); //not in testDir: File Explorer keeps it open
+    createDirectoryIfMissingRecursion(appendPath(rootPath, "Photos")); //throw FileError
+    writeFile(appendPath(rootPath, "report"), "no program");
+    for (const char* name : {"Photos.exe", "report.exe"})
+        fs::copy_file(toPath(getProcessPath()), toPath(appendPath(rootPath, name)), fs::copy_options::overwrite_existing);
+
+    const Zstring markerPath = appendPath(testDir, "marker.txt");
+    CHECK(::SetEnvironmentVariableW(L"ZEN_TEST_MARKER", utfTo<std::wstring>(markerPath).c_str()));
+    ZEN_ON_SCOPE_EXIT(::SetEnvironmentVariableW(L"ZEN_TEST_MARKER", nullptr));
+
+    auto programStarted = [&](int waitMs)
+    {
+        for (int i = 0; i < waitMs / 50 && !pathExists(markerPath); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const bool started = pathExists(markerPath);
+        if (started)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500)); //let the program close the file
+            fs::remove(toPath(markerPath));
+        }
+        return started;
+    };
+    auto openByPath = [](const Zstring& itemPath) //what openWithDefaultApp() must not do
+    {
+        const std::wstring itemPathW = utfTo<std::wstring>(itemPath);
+        SHELLEXECUTEINFOW execInfo = {};
+        execInfo.cbSize = sizeof(execInfo);
+        execInfo.fMask  = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        execInfo.lpFile = itemPathW.c_str();
+        execInfo.nShow  = SW_SHOWNORMAL;
+        ::ShellExecuteExW(&execInfo);
+    };
+    //the test sees a started program, and the shell does start the wrong one
+    openWithDefaultApp(appendPath(rootPath, "Photos.exe")); //throw FileError
+    CHECK(programStarted(10'000));
+    for (const char* name : {"Photos", "report"})
+    {
+        openByPath(appendPath(rootPath, name));
+        const bool started = programStarted(5000);
+        std::cout << "   by path, \"" << name << "\": " << (started ? "the program next to it was started" : "no program started") << std::endl;
+        if (std::string(name) == "Photos")
+            CHECK(started);
+    }
+
+    //like the main thread of the apps: wxWidgets initializes COM until the end of the program
+    CHECK(SUCCEEDED(::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)));
+
+    //our window is frozen as long as the call takes
+    auto openByItemId = [&](const char* name) //throw FileError
+    {
+        std::atomic<bool> returned = false;
+        std::thread watchdog([&]
+        {
+            for (int i = 0; i < 300 && !returned; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!returned)
+            {
+                std::cerr << "FAILED: openWithDefaultApp(\"" << name << "\") does not return" << std::endl;
+                std::_Exit(1);
+            }
+        });
+        ZEN_ON_SCOPE_EXIT(returned = true; watchdog.join());
+        openWithDefaultApp(appendPath(rootPath, name)); //throw FileError
+    };
+    CHECK_NO_THROW(openByItemId("Photos")); //throw FileError
+    CHECK(!programStarted(5000));
+    try { openByItemId("report"); /*throw FileError*/ } //no program for files without extension: an error, or Windows asks
+    catch (const FileError& e) { std::cout << "   " << utfTo<std::string>(e.toString()) << std::endl; }
+    CHECK(!programStarted(5000));
+}
+
+
+TEST_CASE(windowsMarkOfTheWeb)
+{
+    const Zstring filePath = appendPath(testDir, "a & b.exe");
+    writeFile(filePath, "content");
+    setFileTime(filePath, 1'600'000'000, ProcSymlink::follow); //throw FileError
+
+    if (wineLacks("alternate data streams"))
+        return;
+    setMarkOfTheWeb(filePath); //throw FileError
+    CHECK_EQUAL(readFile(filePath + ":Zone.Identifier"), std::string("[ZoneTransfer]\r\nZoneId=3\r\n"));
+    CHECK_EQUAL(readFile(filePath), std::string("content"));
+    CHECK_EQUAL(getModTime(filePath), time_t(1'600'000'000));
+    CHECK_THROWS(FileError, setMarkOfTheWeb(appendPath(testDir, "missing folder\\file")));
 }
 
 

@@ -2067,7 +2067,7 @@ void MainDialog::openExternalApplication(const Zstring& commandLinePhrase, bool 
             //itemPath != base folder in this context
             if (const Zstring& gdriveUrl = getGoogleDriveFolderUrl(*AFS::getParentPath(itemPath)); //throw FileError
                 !gdriveUrl.empty())
-                return openWithDefaultApp(gdriveUrl); //throw FileError
+                return openUrl(gdriveUrl); //throw FileError
         }
 
         std::vector<Zstring> cmdLines;

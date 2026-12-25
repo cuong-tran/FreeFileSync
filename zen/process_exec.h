@@ -24,9 +24,13 @@ DEFINE_NEW_SYS_ERROR(SysErrorTimeOut)
             - no support for UNC path and Unicode on Win7; apparently no issue on Win10!
    Linux/macOS: SysErrorTimeOut leaves zombie process behind if timeoutMs is used             */
 
-void openWithDefaultApp(const Zstring& itemPath); //throw FileError
+void openWithDefaultApp(const Zstring& itemPath); //throw FileError; an existing file or folder
+void openUrl(const Zstring& url); //throw FileError; "https://...", also "sftp://..." if a program is registered for it
 
 #if defined ZEN_WIN
+//marks a file as downloaded (Mark of the Web, stream "Zone.Identifier"): Windows warns before it runs such a program (SmartScreen)
+void setMarkOfTheWeb(const Zstring& filePath); //throw FileError
+
 //starts a program without cmd.exe (e.g. FreeFileSync itself, to restart it) and doesn't wait for it; the arguments arrive as they are
 void startProcess(const Zstring& exePath, const std::vector<Zstring>& args); //throw SysError
 

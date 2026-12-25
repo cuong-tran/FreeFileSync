@@ -305,7 +305,10 @@ void fff::openFolderInFileBrowser(const AbstractPath& folderPath) //throw FileEr
 {
         if (const Zstring& gdriveUrl = getGoogleDriveFolderUrl(folderPath); //throw FileError
             !gdriveUrl.empty())
-            return openWithDefaultApp(gdriveUrl); //throw FileError
+            return openUrl(gdriveUrl); //throw FileError
+        else if (const Zstring& nativePath = getNativeItemPath(folderPath);
+                 !nativePath.empty())
+            openWithDefaultApp(nativePath); //throw FileError
         else
-            openWithDefaultApp(utfTo<Zstring>(AFS::getDisplayPath(folderPath))); //throw FileError
+            openUrl(utfTo<Zstring>(AFS::getDisplayPath(folderPath))); //throw FileError
 }

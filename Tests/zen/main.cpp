@@ -41,6 +41,12 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
 {
     const size_t argc = argv.size();
 
+    if (const char* markerPath = std::getenv("ZEN_TEST_MARKER")) //for windowsOpenItem: a program that only shows that it was started
+    {
+        std::ofstream(toPath(Zstring(markerPath))) << "started";
+        return 0;
+    }
+
     if (argc >= 2 && argv[1] == "--print-args")
         return printArgs({argv.begin() + 2, argv.end()});
 

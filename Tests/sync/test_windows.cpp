@@ -3,6 +3,7 @@
 #include <zen/build_info.h>
 #ifdef ZEN_WIN
 #include <zen/file_access.h>
+#include <zen/file_io.h>
 #include <zen/process_exec.h>
 #include <zen/scope_guard.h>
 #include <zen/sys_info.h>
@@ -10,6 +11,7 @@
 #include <FreeFileSync/Source/afs/concrete.h>
 #include <FreeFileSync/Source/afs/native.h>
 #include <FreeFileSync/Source/command_template_win.h>
+#include "memory_fs.h"
 #include "sync_test.h"
 
 using namespace zen;
@@ -645,6 +647,27 @@ TEST_CASE(syncWinCommandTemplates)
 
     CHECK_EQUAL(expandCommandTemplate("no macro \"here\" ^& %other%", macros), Zstring("no macro \"here\" ^& %other%"));
     CHECK_EQUAL(expandCommandTemplate("", macros), Zstring());
+}
+
+
+//a file from a server that is about to be opened: Windows has to know that it was downloaded
+TEST_CASE(syncWinTempFiles)
+{
+    const auto server = getMemServer("tempfiles");
+    server->makeFile({"folder", "setup.exe"}, "a program", t0);
+
+    const FileDescriptor descr{createAbstractPath("mem:tempfiles/folder/setup.exe"), {.modTime = t0, .fileSize = 9}};
+    TempFileBuffer tempFiles;
+    RunResult res;
+    createTempFiles(tempFiles, {descr}, res);
+    CHECK_NO_ERRORS(res);
+
+    const Zstring tempPath = tempFiles.getTempPath(descr);
+    CHECK(!tempPath.empty());
+    CHECK_EQUAL(getFileContent(tempPath, nullptr), std::string("a program")); //throw FileError
+    CHECK_EQUAL(getModTime(tempPath), t0);
+    if (!wineLacks("alternate data streams"))
+        CHECK_EQUAL(getFileContent(tempPath + ":Zone.Identifier", nullptr), std::string("[ZoneTransfer]\r\nZoneId=3\r\n"));
 }
 
 
