@@ -98,7 +98,7 @@ ImageHolder toImageHolder(HBITMAP hBitmap, bool premultipliedAlpha) //throw SysE
 }
 
 
-FileIconHolder toFileIconHolder(HICON hIcon, int maxSize) //throw SysError; takes ownership
+ImageHolder toImageHolder(HICON hIcon) //throw SysError; takes ownership
 {
     ZEN_ON_SCOPE_EXIT(::DestroyIcon(hIcon));
 
@@ -110,28 +110,65 @@ FileIconHolder toFileIconHolder(HICON hIcon, int maxSize) //throw SysError; take
     if (!iconInfo.hbmColor)
         throw SysError(_("Unsupported item type.") + L" [monochrome icon]");
 
-    return FileIconHolder(toImageHolder(iconInfo.hbmColor, false /*premultipliedAlpha*/), maxSize); //throw SysError
+    return toImageHolder(iconInfo.hbmColor, false /*premultipliedAlpha*/); //throw SysError
+}
+
+
+bool fitsIntoCorner(ImageHolder& img, int cornerSize) //nothing visible outside of the upper left corner
+{
+    for (int y = 0; y < img.getHeight(); ++y)
+        for (int x = y < cornerSize ? cornerSize : 0; x < img.getWidth(); ++x)
+            if (img.getAlpha()[static_cast<size_t>(y) * img.getWidth() + x] != 0)
+                return false;
+    return true;
 }
 
 
 //an icon of the system image list in the size that is at least maxSize (extractWxImage() scales it down)
 FileIconHolder getSystemIcon(int iconIndex, int maxSize) //throw SysError
 {
-    const int listSize = maxSize <= ::GetSystemMetrics(SM_CXSMICON) ? SHIL_SMALL : //16 pixels at 100% scaling
-                         maxSize <= ::GetSystemMetrics(SM_CXICON)   ? SHIL_LARGE : //32
-                         maxSize <= 48                              ? SHIL_EXTRALARGE :
-                         SHIL_JUMBO; //256
-    IImageList* imageList = nullptr; //owned by the system
-    if (const HRESULT hr = ::SHGetImageList(listSize, IID_PPV_ARGS(&imageList));
-        FAILED(hr))
-        throw SysError(formatHResult("SHGetImageList", hr));
-    ZEN_ON_SCOPE_EXIT(imageList->Release());
+    int smallerListSize = 0;
+    for (const int listType : {SHIL_SMALL, SHIL_LARGE, SHIL_EXTRALARGE, SHIL_JUMBO}) //16, 32, 48 pixels at 100% scaling; 256
+    {
+        IImageList* imageList = nullptr; //owned by the system
+        if (const HRESULT hr = ::SHGetImageList(listType, IID_PPV_ARGS(&imageList));
+            FAILED(hr))
+            throw SysError(formatHResult("SHGetImageList", hr));
+        ZEN_ON_SCOPE_EXIT(imageList->Release());
 
-    HICON hIcon = nullptr;
-    if (const HRESULT hr = imageList->GetIcon(iconIndex, ILD_TRANSPARENT, &hIcon);
-        FAILED(hr) || !hIcon)
-        throw SysError(formatHResult("IImageList::GetIcon", hr));
-    return toFileIconHolder(hIcon, maxSize); //throw SysError
+        int width = 0, height = 0;
+        if (const HRESULT hr = imageList->GetIconSize(&width, &height);
+            FAILED(hr))
+            throw SysError(formatHResult("IImageList::GetIconSize", hr));
+
+        if (std::min(width, height) < maxSize && listType != SHIL_JUMBO)
+        {
+            smallerListSize = std::max(width, height);
+            continue;
+        }
+        auto getImage = [&](IImageList& il) //throw SysError
+        {
+            HICON hIcon = nullptr;
+            if (const HRESULT hr = il.GetIcon(iconIndex, ILD_TRANSPARENT, &hIcon);
+                FAILED(hr) || !hIcon)
+                throw SysError(formatHResult("IImageList::GetIcon", hr));
+            return toImageHolder(hIcon); //throw SysError
+        };
+        ImageHolder img = getImage(*imageList); //throw SysError
+
+        //an icon without a version for 256 pixels: the list has the next smaller one in the upper left corner
+        if (listType == SHIL_JUMBO && fitsIntoCorner(img, smallerListSize))
+        {
+            IImageList* imageListXl = nullptr;
+            if (const HRESULT hr = ::SHGetImageList(SHIL_EXTRALARGE, IID_PPV_ARGS(&imageListXl));
+                FAILED(hr))
+                throw SysError(formatHResult("SHGetImageList", hr));
+            ZEN_ON_SCOPE_EXIT(imageListXl->Release());
+            img = getImage(*imageListXl); //throw SysError
+        }
+        return FileIconHolder(std::move(img), maxSize);
+    }
+    throw std::logic_error(std::string(__FILE__) + '[' + numberTo<std::string>(__LINE__) + "] Contract violation!");
 }
 
 

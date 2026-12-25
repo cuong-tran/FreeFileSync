@@ -10,6 +10,7 @@
 #include <zen/win.h>
 #include <FreeFileSync/Source/afs/concrete.h>
 #include <FreeFileSync/Source/afs/native.h>
+#include <FreeFileSync/Source/base/icon_loader.h>
 #include <FreeFileSync/Source/command_template_win.h>
 #include "memory_fs.h"
 #include "sync_test.h"
@@ -529,6 +530,27 @@ TEST_CASE(syncWinIcons)
     writeFile(filePath, "x");
     CHECK_NO_THROW(CHECK(static_cast<bool>(AFS::getFileIcon(createItemPathNative(filePath), 32)))); //throw FileError
     CHECK_THROWS(FileError, AFS::getFileIcon(createItemPathNative(appendPath(testDir, "missing")), 32));
+
+    //with or without a version for 256 pixels: the icon fills its image, it is not a small one in a corner
+    for (const Zstring name : {"a.txt", "a.exe", "a.unknown-type", "a.zip", "a.dll"})
+        for (const int size : {16, 32, 48, 96, 256})
+        {
+            FileIconHolder icon = getIconByTemplatePath(name, size); //throw SysError
+            CHECK(static_cast<bool>(icon));
+            ImageHolder& img = icon.image;
+            int right = 0, bottom = 0;
+            for (int y = 0; y < img.getHeight(); ++y)
+                for (int x = 0; x < img.getWidth(); ++x)
+                    if (img.getAlpha()[y * img.getWidth() + x] != 0)
+                    {
+                        right  = std::max(right,  x + 1);
+                        bottom = std::max(bottom, y + 1);
+                    }
+            const bool filled = right * 10 >= img.getWidth() * 6 && bottom * 10 >= img.getHeight() * 6;
+            CHECK(filled);
+            if (!filled || size == 96)
+                std::cout << "   " << toPrintable(name) << ", " << size << ": image " << img.getWidth() << ", visible " << right << 'x' << bottom << std::endl;
+        }
     CHECK_THROWS(FileError, AFS::getThumbnailImage(createItemPathNative(appendPath(testDir, "missing")), 128));
 }
 
