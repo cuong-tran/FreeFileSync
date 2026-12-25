@@ -312,10 +312,20 @@ net_check_exe() {
     check_imports "$out"
 }
 
+start_check_exe() {
+    local prefix="${1:?usage: windows-report.sh start-check-exe <deps prefix> <output.exe>}" out="${2:?usage: windows-report.sh start-check-exe <deps prefix> <output.exe>}"
+    "$CXX" "${WIN_TARGET_FLAGS[@]}" "$(std_flag)" -O1 -Wall -static -municode -I"$prefix/include" "$ROOT/.github/build/windows-start-check.cpp" -o "$out" \
+        -L"$prefix/lib" -lz -lgdi32 -luser32 || return 1
+    "$HOST-strip" "$out"
+    check_imports "$out"
+}
+
 case "${1:-}" in
+    start-check-exe) shift; start_check_exe "$@"; exit ;;
+    check-imports)   shift; check_imports "${1:?usage: windows-report.sh check-imports <exe>}"; exit ;;
     toolchain)   toolchain_report; exit 0 ;;
     zen-compile) shift; zen_compile "$@"; exit ;;
     check-exe)   shift; check_exe "$@"; exit ;;
     net-check-exe) shift; net_check_exe "$@"; exit ;;
-    *)           echo "usage: windows-report.sh toolchain | zen-compile <deps prefix> | check-exe <deps prefix> <output.exe> | net-check-exe <deps prefix> <output.exe>" >&2; exit 2 ;;
+    *)           echo "usage: windows-report.sh toolchain | zen-compile <deps prefix> | check-exe <deps prefix> <output.exe> | net-check-exe <deps prefix> <output.exe> | start-check-exe <deps prefix> <output.exe> | check-imports <exe>" >&2; exit 2 ;;
 esac
