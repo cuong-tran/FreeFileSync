@@ -1089,13 +1089,13 @@ void beginFilterClashingFolders(const std::vector<FolderPair*>& clashingFolders)
 }
 
 
-void endFilterClashingFolders(ContainerObject& conObj, const std::vector<FolderPair*>& clashingFolders)
+void endFilterClashingFolders(ContainerObject& conObj, const std::unordered_set<const FolderPair*>& clashingFolders)
 {
     if (clashingFolders.empty())
         return;
 
     for (FolderPair& folder : conObj.subfolders())
-        if (std::find(clashingFolders.begin(), clashingFolders.end(), &folder) != clashingFolders.end()) //compare addresses only: filtering may have deleted folders
+        if (clashingFolders.contains(&folder)) //compare addresses only: filtering may have deleted folders
         {
             bool haveActiveItem = false;
             visitFSObjectRecursively(static_cast<FileSystemObject&>(folder),
@@ -1217,7 +1217,7 @@ SharedRef<BaseFolderPair> ComparisonBuffer::performComparison(const ResolvedFold
     //apply soft filtering (hard filter already applied during traversal!)
     addSoftFiltering(output.ref(), fpCfg.filter.timeSizeFilter);
 
-    endFilterClashingFolders(output.ref(), clashingFolders);
+    endFilterClashingFolders(output.ref(), {clashingFolders.begin(), clashingFolders.end()});
 
     //##################################################################################
     return output;

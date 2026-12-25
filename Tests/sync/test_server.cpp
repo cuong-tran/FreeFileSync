@@ -283,6 +283,27 @@ TEST_CASE(syncServerCaseTwinsAndFilter)
 }
 
 
+//another kind of conflict, in a job with custom directions and nothing else to do: reported, too, if one side is a local folder on Windows or macOS
+TEST_CASE(syncOtherConflictNothingElseToDo)
+{
+    const Zstring left  = appendPath(testDir, "left");
+    const Zstring right = appendPath(testDir, "right");
+    makeFile(left,  "same date.txt", "short",             t0);
+    makeFile(right, "same date.txt", "a different size", t0);
+    makeFile(left,  "equal.txt", "equal", t0);
+    makeFile(right, "equal.txt", "equal", t0);
+
+    const RunResult res = runSync({.left = left, .right = right, .syncVar = SyncVariant::custom});
+    CHECK_NO_ERRORS(res);
+    CHECK_EQUAL(res.conflicts, 1);
+    CHECK_EQUAL(res.warnings.size(), static_cast<size_t>(caseTwinsClash ? 1 : 0)); //the same condition; Linux: upstream's rule
+    if (caseTwinsClash && !res.warnings.empty())
+        CHECK(contains(res.warnings[0], "unresolved conflicts") && contains(res.warnings[0], "same date.txt"));
+    CHECK_EQUAL(readFile(appendPath(left,  "same date.txt")), std::string("short"));
+    CHECK_EQUAL(readFile(appendPath(right, "same date.txt")), std::string("a different size"));
+}
+
+
 //a match with different case would be renamed on the server, to the name of an item of another type
 TEST_CASE(syncServerRenameOntoCaseTwin)
 {
@@ -298,15 +319,20 @@ TEST_CASE(syncServerRenameOntoCaseTwin)
     makeFile(local, "a.txt",  "content", t0);
     makeFile(local, "data/x", "x", t0);
     const Tree localBefore = readTree(local);
-    for (const SyncVariant variant : {SyncVariant::mirror, SyncVariant::twoWay})
-    {
-        const RunResult res = runSync({.left = local, .right = "mem:twinRenameType", .handleSymlinks = SymLinkHandling::asLink, .syncVar = variant});
-        CHECK_NO_ERRORS(res);
-        CHECK_EQUAL(res.conflicts, 4);
-        CHECK_EQUAL(res.opCount(SO_RENAME_RIGHT) + res.opCount(SO_RENAME_LEFT), 0);
-        CHECK_SERVER(server, serverBefore);
-        CHECK_TREES_EQUAL(readTree(local), localBefore);
-    }
+    for (const bool serverLeft : {false, true})
+        for (const SyncVariant variant : {SyncVariant::mirror, SyncVariant::twoWay})
+        {
+            SyncCfg cfg{.left = local, .right = "mem:twinRenameType", .handleSymlinks = SymLinkHandling::asLink, .syncVar = variant};
+            if (serverLeft)
+                std::swap(cfg.left, cfg.right);
+            const RunResult res = runSync(cfg);
+            CHECK_NO_ERRORS(res);
+            //the matched items keep both names (left first), the others are named as on the server
+            CHECK_TWINS_REPORTED(res, {serverLeft ? "A.txt" : "a.txt", "a.txt", serverLeft ? "Data" : "data", "data"});
+            CHECK_EQUAL(res.opCount(SO_RENAME_RIGHT) + res.opCount(SO_RENAME_LEFT), 0);
+            CHECK_SERVER(server, serverBefore);
+            CHECK_TREES_EQUAL(readTree(local), localBefore);
+        }
 }
 
 
