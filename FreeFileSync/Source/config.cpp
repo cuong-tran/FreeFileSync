@@ -1592,6 +1592,28 @@ void readConfig(const XmlIn& in, GlobalConfig& cfg, int formatVer)
             removeQuotes(Zstr("%parent_paths%"));
         }
 
+#if defined ZEN_WIN
+    /*  the default commands of the official version for Windows, which uses the same settings, and those of the other platforms (copied settings):
+        our own ones instead, which open the item without a command line. Compared without blanks and quotes                  */
+    for (ExternalApp& item : cfg.externalApps)
+    {
+        Zstring cmdLine;
+        for (const Zchar ch : item.cmdLine)
+            if (!isWhiteSpace(ch) && ch != Zstr('"'))
+                cmdLine += asciiToLower(ch);
+
+        auto isOneOf = [&](const std::initializer_list<const char*>& commands)
+        {
+            return std::any_of(commands.begin(), commands.end(), [&](const char* cmd) { return cmdLine == cmd; });
+        };
+        if (isOneOf({"explorer.exe/select,%local_path%&exit0", "explorer/select,%local_path%&exit0", "explorer/select,%local_path%", "explorer.exe/select,%local_path%",
+                     "explorer/select,%item_path%", "xdg-open$(dirname%local_path%)", "open-r%local_path%"}))
+            item.cmdLine = extCommandFileManager.cmdLine;
+        else if (isOneOf({"%local_path%", "xdg-open%local_path%", "open%local_path%"}))
+            item.cmdLine = extCommandOpenDefault.cmdLine;
+    }
+#endif
+
     in["LastOnlineCheck"  ](cfg.lastUpdateCheck);
     in["LastOnlineVersion"](cfg.lastOnlineVersion);
 
