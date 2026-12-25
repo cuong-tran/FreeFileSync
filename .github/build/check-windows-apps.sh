@@ -100,6 +100,8 @@ unattended "RealTimeSync in an invisible session" RealTimeSync broken.ffs_real
 real() { printf '<?xml version="1.0" encoding="utf-8"?>\n<FreeFileSync XmlType="REAL" XmlFormat="2">\n<Directories><Item>%s</Item></Directories>\n<Delay>1</Delay>\n<Commandline>%s</Commandline>\n</FreeFileSync>\n' "$1" "$2"; }
 real ""       "echo x" > "$work/no-folder.ffs_real"
 real "C:\\" ""       > "$work/no-command.ffs_real"
+real "C:\\" "cmd /c echo %change_path%" > "$work/refused.ffs_real"
+unattended "RealTimeSync with a refused command" RealTimeSync refused.ffs_real
 unattended "RealTimeSync without a folder"  RealTimeSync no-folder.ffs_real
 unattended "RealTimeSync without a command" RealTimeSync no-command.ffs_real
 

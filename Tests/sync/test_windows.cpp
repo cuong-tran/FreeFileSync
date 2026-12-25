@@ -588,7 +588,7 @@ TEST_CASE(syncWinCommandTemplates)
     const std::vector<Zstring> names
     {
         "simple.txt", "with blank.txt", "a&echo INJECTED&.txt", "a & echo INJECTED", "%item_name%", "%item_path%", "%PATH%", "100%", "%change_path%",
-        "a^b", "a^&echo INJECTED", "(a) | b", "!PATH!", "it's, a; b=c", "--option value", "Ünïcödé 名前", "ends with \\",
+        "a^b", "a^&echo INJECTED", "(a) | b", "!PATH!", "it's, a; b=c", "--option value", "Ünïcödé 名前", "ends with \\", "C:\\", "a%", "x%&echo INJECTED&%y", "%&echo INJECTED",
     };
     using Macros = std::vector<CommandMacro>;
     ZEN_ON_SCOPE_EXIT(::SetEnvironmentVariableW(L"change_path", nullptr));
@@ -634,6 +634,35 @@ TEST_CASE(syncWinCommandTemplates)
             }
         }
     }
+
+    { //TEMPORARY PROBE
+        makeFile(testDir, "t.cmd", "@echo ran> \"%~dp0ran.txt\"\r\n@exit\r\n", t0);
+        const Zstring script = appendPath(testDir, "t.cmd"), ran = appendPath(testDir, "ran.txt");
+        for (const Zstring cmd : {"start /wait \"x.exe\" " + script, "start /b /wait \"x.exe\" " + script, "start \"\" /wait \"x.exe\" " + script, "start \"x.exe\" /wait " + script})
+        {
+            Zstring out = "timeout";
+            try { const auto& [ec, o] = consoleExecute(cmd, 8000); out = numberTo<Zstring>(ec) + " " + o; } catch (const SysErrorTimeOut&) {} catch (const SysError& e) { out = utfTo<Zstring>(e.toString()); }
+            std::cout << "   PROBE " << toPrintable(cmd) << ": script ran=" << std::filesystem::exists(toPath(ran)) << " " << toPrintable(out) << std::endl;
+            std::filesystem::remove(toPath(ran));
+        }
+    }
+    //a batch file that passes its argument on, as %1 and as MANUAL.md shows it: "%~1"
+    const Zstring batchPath = appendPath(exeDir, "pass on.cmd");
+    makeFile(exeDir, "pass on.cmd", "@\"%~dp0print args.exe\" --print-args %1 \"%~1\"\r\n", t0);
+    for (const Zstring& name : names)
+        if (!skipPercent || !contains(name, '%'))
+        {
+            const std::vector<Zstring> received = getArgs(expandCommandTemplate(escapeCommandArg(batchPath) + " %item_name%", {{"%item_name%", {name}}})); //throw SysError
+            const std::vector<Zstring> expected{name, name};
+            CHECK(received == expected);
+            if (received != expected)
+            {
+                std::cerr << "      batch file, name: " << toPrintable(name) << "\n      received:";
+                for (const Zstring& arg : received)
+                    std::cerr << " [" << toPrintable(arg) << ']';
+                std::cerr << std::endl;
+            }
+        }
 
     //cmd.exe starts a second cmd.exe for each side of a pipe: the name must survive that, too
     for (const Zstring& name : names)
@@ -690,10 +719,27 @@ TEST_CASE(syncWinCommandTemplates)
         "call a.cmd %item_path%", "@call a.cmd %item_path%", "wscript a.vbs %item_path%", "cscript //nologo a.js %item_path%", "mshta %item_path%", "forfiles /p %parent_path%", "bash -c %item_path%",
         "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c ls %item_path%", "C:\\tools\\sh.exe -c ls %item_path%", "wsl ls %item_path%", "ssh host ls %item_path%", "wt -d %parent_path%",
         "runas /user:x tool.exe %item_path%", "schtasks /create /tr x %item_path%",
+
+        "\"C:/Program Files/Git/bin/bash.exe\" -c %item_path%", "\"C:/Program Files/PowerShell/7/pwsh.exe\" -Command Get-Item %item_path%", //paths with slashes
+        "C:\\cygwin64\\bin\\mintty.exe /bin/bash -lc %item_path%", "C:\\cygwin64\\bin\\env.exe /usr/bin/bash -c %item_path%", "tool.exe /usr/bin/bash -c %item_path%",
+        "\"/Windows/System32/cmd.exe\" /c type %item_path%",
+        "powershell/c -File a.ps1 %item_path%", "\"powershell -c\" -File a.ps1 %item_path%", "POWERS~1.EXE -c %item_path%",
+
+        "echo %CMDCMDLINE% %item_path%", "echo %cmdcmdline:~0,1% %item_path%", "%__APPDIR__%cmd.exe /c type %item_path%", "%__APPDIR__%tool.exe %item_path%", //only cmd.exe knows them
+        "set x=%item_path%& echo a| (echo %x:~1,20%)", "echo %undefined:a=b% %item_path%", "echo %PATH:~0,3% %item_path%",
+
+        "start \"\" %item_paths%", "start \"\" /max %local_paths%", "start \"%item_paths%\"", "start \"\" /D %parent_paths%", "start %item_names%", //the second item would be an argument of the first
+        "start /wait \"x.exe\" a.cmd %item_path%", "start /b \"title\" tool.exe %item_path%", //title or program?
+
+        "pwsh-preview -c %item_path%", "git-bash -c %item_path%", "fish -c %item_path%", "csh -c %item_path%", "tcsh -c %item_path%", "zsh -c %item_path%", "ubuntu run %item_path%",
+        "ubuntu2404.exe run %item_path%", "debian run %item_path%", "kali run %item_path%", "opensuse-leap-15.6 run %item_path%", "adb shell %item_path%", "sudo tool %item_path%", "gsudo tool %item_path%",
+        "mintty -e %item_path%", "env tool %item_path%", "busybox sh %item_path%", "conhost tool %item_path%", "psexec tool %item_path%", "psexec64.exe tool %item_path%",
+        "echo backup for %item_path%", //harmless, but refused as well: MANUAL.md
     };
     Macros macrosRef = macros;
     macrosRef.push_back({"%parent_path%", {"C:\\a&calc&"}});
-    macrosRef.push_back({"%item_name%",   {"a&calc&.txt"}});
+    for (const char* macroName : {"%item_name%", "%item_paths%", "%local_paths%", "%item_names%", "%parent_paths%"})
+        macrosRef.push_back({macroName, {}});
     for (const Zstring& templ : refused)
         for (const Zstring& value : {Zstring("C:\\a&calc&.txt"), Zstring("simple")}) //by the template alone: no surprise with a later file
         {
@@ -744,6 +790,11 @@ TEST_CASE(syncWinCommandTemplates)
     checkAccepted("start \"\" \"C:\\my tools\\a.exe\" %item_path%",   "start \"\" \"C:\\my tools\\a.exe\" @@");
     checkAccepted("start \"title\" /wait /D \"C:\\my x\" a.exe %item_path%", "start \"title\" /wait /D \"C:\\my x\" a.exe @@");
     checkAccepted("start \"\" /max %item_path%",                 "start \"\" /max @@");
+    checkAccepted("start \"\" /b tool.exe %local_paths%",        "start \"\" /b tool.exe @@ @@");
+    checkAccepted("\"C:/Program Files/x/tool.exe\" /bin %item_path%", "\"C:/Program Files/x/tool.exe\" /bin @@");
+    checkAccepted("7z.exe a C:\\ubuntu-24.04.iso.7z %item_path%", "7z.exe a C:\\ubuntu-24.04.iso.7z @@");
+    checkAccepted("echo 100% C:\\folder %item_path%",            "echo 100% C:\\folder @@");
+    checkAccepted("echo backup of %change_path%",                "echo backup of @@");
     checkAccepted("PowerShell.exe -NoProfile -ExecutionPolicy Bypass -file \"C:\\my scripts\\a.ps1\" -Path %item_path%", "PowerShell.exe -NoProfile -ExecutionPolicy Bypass -file \"C:\\my scripts\\a.ps1\" -Path @@");
     CHECK(expandCommandTemplate("cmd /c echo no macro", macros) == "cmd /c echo no macro"); //post-sync command without the name of a file
 

@@ -4,6 +4,17 @@
 // * Copyright (C) Zenju (zenju AT freefilesync DOT org) - All Rights Reserved *
 // *****************************************************************************
 
+/*  What this code guarantees, and what it doesn't:
+
+    Guaranteed (Tests/sync/test_windows.cpp, with real cmd.exe): the value of a macro arrives as exactly one argument, byte for byte, at the program
+    that the user's template starts through cmd.exe, and no part of it runs as a command there. A batch file gets one argument, too (%1), and a program
+    to which it passes %1 or "%~1" on gets the value unchanged. This is for programs that take their arguments in the usual way (C runtime).
+
+    Best effort only: templates that hand a value to a program which takes its arguments for code (shells, PowerShell -Command, script hosts, programs
+    that start one of these) are refused, see checkSecondInterpreter(). That finds the well-known ones, in the spellings we know. Whoever passes the name
+    of a file to another one ("python -c", a tool's own "--exec") is responsible for it: MANUAL.md says so and names the safe alternatives.
+    => a program missing in the list is worth adding, but it is no hole in the guarantee                                                     */
+
 #include "command_template_win.h"
 #include <algorithm>
 #include <optional>
@@ -48,7 +59,10 @@ bool containsAsciiNoCase(const Zstring& text, const Zstring& phrase)
 }
 
 
-constexpr Zchar macroMark = Zstr('\1'); //stands for a macro in the text of the template
+constexpr Zchar macroMark     = Zstr('\1'); //stands for a macro in the text of the template
+constexpr Zchar macroMarkList = Zstr('\2'); //the same for one with several values: %item_paths%, %local_paths%, ...
+
+bool haveMacro(const Zstring& word) { return contains(word, macroMark) || contains(word, macroMarkList); }
 
 struct Word //of the command template, as cmd.exe sees it
 {
@@ -102,28 +116,48 @@ std::vector<Word> getWords(const Zstring& cmdLine)
 //programs that take a part of their command line for a command, or start one through another shell
 const char* const commandInterpreters[]
 {
-    "cmd", "powershell", "pwsh", "powershell_ise", "wscript", "cscript", "mshta", "forfiles", "wt", "runas", "schtasks", "wmic", "winrs",
-    "bash", "sh", "dash", "zsh", "ksh", "wsl", "busybox", "ssh", "plink",
+    "cmd", "powershell", "powershell_ise", "pwsh", "pwsh-preview", "wscript", "cscript", "mshta", "forfiles", "schtasks", "wmic",
+    "wt", "conhost", "mintty", "runas", "sudo", "gsudo", "psexec", "psexec64", "winrs", "ssh", "plink", "adb",
+    "bash", "git-bash", "sh", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox", "env", "wsl", "debian",
 };
+const char* const linuxLaunchers[] {"ubuntu", "kali", "opensuse", "opensuse-leap", "opensuse-tumbleweed", "sles", "suse-linux-enterprise", "fedora", "fedoraremix", "almalinux", "oraclelinux"}; //also with a version: ubuntu2404.exe
+
+
+Zstring getProgramName(Zstring name) //without extension
+{
+    trim(name, TrimSide::right, [](Zchar c) { return c == Zstr('.') || c == Zstr('\'') || c == Zstr('`') || c == Zstr(' '); });
+    for (const char* ext : {".exe", ".com"})
+        if (endsWithAsciiNoCase(name, ext))
+            return Zstring(name.begin(), name.end() - 4);
+    return name;
+}
+
 
 //"C:\Windows\System32\CMD.exe", "@cmd", "cmd/c", "'cmd": "cmd"
-const char* getCommandInterpreter(Zstring word) //nullptr if it is none
+std::optional<Zstring> getCommandInterpreter(Zstring word) //no value if it is none
 {
     trim(word, TrimSide::left, [](Zchar c) { return c == Zstr('@') || c == Zstr('\'') || c == Zstr('`') || c == Zstr(' ') || c == Zstr('\t'); });
-    if (startsWith(word, Zstr('/'))) //an option
-        return nullptr;
 
-    auto find = [](Zstring name) -> const char*
+    const bool isPath = std::any_of(word.begin() + (word.empty() ? 0 : 1), word.end(), [](Zchar c) { return c == Zstr('/') || c == Zstr('\\'); });
+    if (startsWith(word, Zstr('/')) && !isPath) //an option, unlike "/bin/bash"
+        return std::nullopt;
+
+    auto find = [](const Zstring& component) -> std::optional<Zstring>
     {
-        trim(name, TrimSide::right, [](Zchar c) { return c == Zstr('.') || c == Zstr('\'') || c == Zstr('`') || c == Zstr(' '); });
-        for (const char* ext : {".exe", ".com"})
-            if (endsWithAsciiNoCase(name, ext))
-                name = Zstring(name.begin(), name.end() - 4);
-
-        for (const char* interpreter : commandInterpreters)
+        const Zstring name = getProgramName(component);
+        for (const Zstring interpreter : commandInterpreters)
             if (equalAsciiNoCase(name, interpreter))
                 return interpreter;
-        return nullptr;
+
+        for (const Zstring launcher : linuxLaunchers)
+            if (startsWithAsciiNoCase(name, launcher) &&
+                std::all_of(name.begin() + launcher.size(), name.end(), [](Zchar c) { return isDigit(c) || contains(".-_", c); }))
+                return launcher;
+
+        for (const Zstring shortName : {"powers~", "pwsh-p~"}) //8.3 names of the long ones
+            if (startsWithAsciiNoCase(name, shortName))
+                return name;
+        return std::nullopt;
     };
     Zstring name;
     for (const Zchar c : word)
@@ -131,12 +165,11 @@ const char* getCommandInterpreter(Zstring word) //nullptr if it is none
             name.clear();
         else if (c == Zstr('/') || c == Zstr(' ') || c == Zstr('\t')) //also "cmd /c type" in quotation marks, for a program that starts it
         {
-            if (const char* interpreter = find(name))
+            if (const std::optional<Zstring> interpreter = find(name))
                 return interpreter;
             name.clear();
-            if (c != Zstr('/')) //the rest of a quoted text: only its first word may be a program
-                if (!contains(word, Zstr('\\')))
-                    return nullptr;
+            if (c != Zstr('/') && !isPath) //the rest of a quoted text: only its first word may be a program
+                return std::nullopt;
         }
         else
             name += c;
@@ -161,7 +194,7 @@ bool runsScriptFile(std::vector<Word>::const_iterator it, std::vector<Word>::con
         return std::any_of(names.begin(), names.end(), [&](const char* name) { return equalAsciiNoCase(word, name); });
     };
     //a word that PowerShell sees in the same way
-    auto isPlainWord = [&] { return it != itEnd && it->afterBlanks() && !it->text.empty() && !contains(it->text, macroMark); };
+    auto isPlainWord = [&] { return it != itEnd && it->afterBlanks() && !it->text.empty() && !haveMacro(it->text); };
 
     for (; isPlainWord(); ++it)
         if (isOneOf(it->text, {"-File"}))
@@ -183,13 +216,18 @@ bool runsScriptFile(std::vector<Word>::const_iterator it, std::vector<Word>::con
 
 /*  start ["title"] [/option...] <program> [<argument>...]
     A script is run by "cmd /k", which removes quotation marks from the command line => only programs, and the item alone (opens it),
-    or nothing: opens a console, e.g. in the folder of /D                                                                  */
-bool startsProgram(std::vector<Word>::const_iterator it, std::vector<Word>::const_iterator itEnd)
+    or nothing: opens a console, e.g. in the folder of /D. Not with several items: the second one would be an argument of the first */
+bool startsProgram(const std::vector<Word>::const_iterator itFirst, const std::vector<Word>::const_iterator itEnd)
 {
-    auto atEnd = [&] { return it == itEnd || it->isNewCommand(); };
+    auto it = itFirst;
+    auto atEnd     = [&] { return it == itEnd || it->isNewCommand(); };
+    auto isProgram = [&] { return endsWithAsciiNoCase(it->text, ".exe") || endsWithAsciiNoCase(it->text, ".com"); };
 
-    for (bool first = true; !atEnd(); first = false, ++it)
-        if (startsWith(it->text, Zstr('/')))
+    bool haveTitle = false;
+    for (; !atEnd(); ++it)
+        if (contains(it->text, macroMarkList))
+            return false;
+        else if (startsWith(it->text, Zstr('/')))
         {
             for (const char* option : {"/d", "/affinity", "/node", "/machine"}) //have a value
                 if (equalAsciiNoCase(it->text, option))
@@ -197,18 +235,24 @@ bool startsProgram(std::vector<Word>::const_iterator it, std::vector<Word>::cons
                     ++it;
                     if (atEnd())
                         return true;
+                    if (contains(it->text, macroMarkList))
+                        return false;
                     break;
                 }
         }
-        else if (it->quoted && (first || it->text.empty()))
-            ; //title
+        else if (it->quoted && !haveTitle) //the title; after an option we don't rely on that: has to be good as a program, too
+        {
+            if (it != itFirst && !it->text.empty() && !isProgram())
+                return false;
+            haveTitle = true;
+        }
         else if (it->text == Zstring(1, macroMark))
         {
             ++it;
             return atEnd();
         }
         else
-            return endsWithAsciiNoCase(it->text, ".exe") || endsWithAsciiNoCase(it->text, ".com");
+            return isProgram();
     return true;
 }
 
@@ -230,11 +274,13 @@ void checkSecondInterpreter(const Zstring& markedTemplate, const Zstring& macroN
     const std::vector<Word> words = getWords(markedTemplate);
     for (auto it = words.begin(); it != words.end(); ++it)
     {
-        if (const char* interpreter = getCommandInterpreter(it->text))
+        if (const std::optional<Zstring> interpreter = getCommandInterpreter(it->text))
         {
-            const Zstring name = interpreter;
-            if ((name != "powershell" && name != "pwsh") || !runsScriptFile(it + 1, words.end()))
-                refuseProgram(utfTo<std::wstring>(name));
+            Zstring programName = getProgramName(afterLast(afterLast(it->text, Zstr('\\'), IfNotFoundReturn::all), Zstr('/'), IfNotFoundReturn::all));
+            trim(programName, TrimSide::left, [](Zchar c) { return c == Zstr('@'); });
+            const bool isPowerShell = (*interpreter == "powershell" || *interpreter == "pwsh") && equalAsciiNoCase(programName, *interpreter); //not "powershell/c"
+            if (!isPowerShell || !runsScriptFile(it + 1, words.end()))
+                refuseProgram(utfTo<std::wstring>(*interpreter));
         }
         if (isBuiltIn(it->text, "call"))
             refuseProgram(L"call");
@@ -246,17 +292,21 @@ void checkSecondInterpreter(const Zstring& markedTemplate, const Zstring& macroN
 }
 
 
-//cmd.exe would replace %name:~0,3% and %name:a=b%: we couldn't check the result
-void checkVariableModifiers(const Zstring& text) //throw SysError
+/*  variables that only cmd.exe replaces, when it is too late to check the result:
+    - %name:~0,3% and %name:a=b%, also of a variable that the command itself sets
+    - %CMDCMDLINE%: the command line with the name of the file; %__APPDIR__%: the folder of cmd.exe                                      */
+void checkVariablesOfCmdExe(const Zstring& markedTemplate, const Zstring& macroName) //throw SysError
 {
-    for (auto it = text.begin(); it != text.end(); ++it)
-        if (*it == Zstr('%'))
+    for (const Zstring name : {"%cmdcmdline", "%__"})
+        if (containsAsciiNoCase(markedTemplate, name))
+            refuse(L"The macro %x cannot be used in a Windows command together with the variables %CMDCMDLINE% and %__APPDIR__%.", macroName);
+
+    for (auto it = markedTemplate.begin(); it != markedTemplate.end(); ++it)
+        if (*it == Zstr('%') && it + 1 != markedTemplate.end() && *(it + 1) != Zstr(' ')) //"100% C:\folder" is no variable
         {
-            const auto itColon = std::find_if(it + 1, text.end(), [](Zchar c) { return c == Zstr(':') || c == Zstr('%'); });
-            if (itColon != text.end() && *itColon == Zstr(':') && itColon != it + 1)
-                if (const Zstring name(it + 1, itColon);
-                    getRawEnvironmentVar(utfTo<std::wstring>(name).c_str()))
-                    refuse(L"The variable %x cannot be used with a modifier (\":\") in a Windows command together with the name of a file.", Zstr('%') + name + Zstr('%'));
+            const auto itColon = std::find_if(it + 1, markedTemplate.end(), [](Zchar c) { return c == Zstr(':') || c == Zstr('%'); });
+            if (itColon != markedTemplate.end() && *itColon == Zstr(':') && itColon != it + 1)
+                refuse(L"The macro %x cannot be used in a Windows command together with a variable that has a modifier (\":\").", macroName);
         }
 }
 }
@@ -324,10 +374,10 @@ Zstring fff::expandCommandTemplate(const Zstring& cmdTemplate, const std::vector
     {
         Zstring markedTemplate = texts[0];
         for (size_t i = 1; i < texts.size(); ++i)
-            markedTemplate += Zstring(1, macroMark) + texts[i];
+            markedTemplate += Zstring(1, endsWithAsciiNoCase(usedMacros[i - 1]->name, "s%") ? macroMarkList : macroMark) + texts[i];
 
         checkSecondInterpreter(markedTemplate, usedMacros[0]->name); //throw SysError
-        checkVariableModifiers(markedTemplate); //
+        checkVariablesOfCmdExe(markedTemplate, usedMacros[0]->name); //
     }
 
     //------------ 2. put together, each argument with a macro escaped as a whole --------------------

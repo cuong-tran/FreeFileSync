@@ -15,6 +15,7 @@
 #include <wx+/darkmode.h>
 #include <wx+/image_resources.h>
 #include "config.h"
+#include "tray_menu.h"
 #include "../crash_report_init.h"
 #include "../localization.h"
 #include "../ffs_paths.h"
@@ -321,11 +322,7 @@ void Application::onEnterEventLoop()
             if (!warningMsg.empty())
                 throw FileError(warningMsg);
 
-            //the same checks as in runFolderMonitor()
-            if (std::all_of(cfg.directories.begin(), cfg.directories.end(), [](const Zstring& str) { return trimCpy(str).empty(); }))
-                throw FileError(_("A folder input field is empty."), fmtPath(cfgFilePath));
-            if (trimCpy(cfg.commandline).empty())
-                throw FileError(replaceCpy(_("Command %x failed."), L"%x", fmtPath(Zstring())), fmtPath(cfgFilePath));
+            checkMonitorConfig(cfg); //throw FileError
         }
 #endif
         MainDialog::create(cfgFilePath);
