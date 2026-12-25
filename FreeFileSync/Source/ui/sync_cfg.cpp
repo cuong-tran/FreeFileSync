@@ -670,6 +670,8 @@ globalLogFolderPhrase_(globalLogFolderPhrase)
 
 #if defined ZEN_MAC //(docs/MAC_TEST_REPORT.md, F8)
     m_comboBoxPostSyncCommand->SetHint(_("Example:") + L" osascript -e 'tell app \"System Events\" to shut down'");
+#elif defined ZEN_WIN
+    m_comboBoxPostSyncCommand->SetHint(_("Example:") + L" shutdown /s /t 60");
 #else
     m_comboBoxPostSyncCommand->SetHint(_("Example:") + L" systemctl poweroff");
 #endif

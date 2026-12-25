@@ -84,9 +84,15 @@ void zen::colorThemeInit(wxApp& app, ColorTheme colTheme) //throw FileError
                       globalGrayTextColor = wxSystemSettings::GetColour(wxSYS_COLOUR_GRAYTEXT));
 
     //caveat: on macOS there are more themes than light/dark: https://developer.apple.com/documentation/appkit/nsappearance/name-swift.struct
+#if defined ZEN_WIN //wxMSW: light, unless asked for something else, and only before the first window is created
+    if (const wxApp::AppearanceResult rv = app.SetAppearance(colTheme);
+        rv == wxApp::AppearanceResult::Failure && colTheme != ColorTheme::System) //System: no dark mode support, e.g. Wine => light is fine
+        throw FileError(_("Failed to update the color theme."), formatSystemError("wxApp::SetAppearance", L"", L"" /*errorMsg*/));
+#else
     if (colTheme != ColorTheme::System && //"System" is already the default for macOS/Linux(GTK3)
         darkModeAvailable())
         changeColorTheme(colTheme); //throw (ErrorRestartRequired), FileError
+#endif
 }
 
 
@@ -150,6 +156,9 @@ void zen::changeColorTheme(ColorTheme colTheme) //throw ErrorRestartRequired, Fi
         refGlobalColorHook() = std::make_unique<SysColorsHook>();
         return;
     }
+#endif
+#if defined ZEN_WIN //the windows keep the theme they were created with
+    throw ErrorRestartRequired(_("Failed to update the color theme."));
 #endif
     if (colTheme == ColorTheme::System) //SetAppearance(System) isn't working reliably! surprise!?
         colTheme = *globalDefaultThemeIsDark ? ColorTheme::Dark : ColorTheme::Light;

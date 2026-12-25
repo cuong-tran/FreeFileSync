@@ -204,7 +204,7 @@ public:
             groupingDigits += part;
 
         fmt_.NumDigits     = 0;
-        fmt_.LeadingZero   = 0;
+        fmt_.LeadingZero   = 1; //without it, Wine formats 0 as an empty string
         fmt_.Grouping      = stringTo<UINT>(groupingDigits);
         fmt_.lpDecimalSep  = decimalSep_.data();
         fmt_.lpThousandSep = thousandSep_.data();

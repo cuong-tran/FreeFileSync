@@ -33,6 +33,10 @@
     #include <gtk/gtk.h>
 #elif defined ZEN_MAC
     #include <signal.h> //signal(): on Linux it comes with <gtk/gtk.h>
+#elif defined ZEN_WIN
+    #include <iostream>
+    #include <signal.h>
+    #include <zen/win.h>
 #endif
 
 using namespace zen;
@@ -118,7 +122,24 @@ void showSyntaxHelp()
 
 void notifyAppError(const std::wstring& msg)
 {
+#if defined ZEN_WIN //a GUI program has no console, unless it is started from one: write there, else the message would be lost
+    if (::AttachConsole(ATTACH_PARENT_PROCESS))
+    {
+        ZEN_ON_SCOPE_EXIT(::FreeConsole());
+        const std::wstring text = L"\r\n" + _("Error") + L": " + replaceCpy<std::wstring>(msg, L"\n", L"\r\n") + L"\r\n";
+        if (const HANDLE hConsole = ::CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            hConsole != INVALID_HANDLE_VALUE)
+        {
+            ZEN_ON_SCOPE_EXIT(::CloseHandle(hConsole));
+            DWORD charsWritten = 0;
+            ::WriteConsoleW(hConsole, text.c_str(), static_cast<DWORD>(text.size()), &charsWritten, nullptr);
+        }
+    }
+    else
+        ::MessageBoxW(nullptr, msg.c_str(), (std::wstring(L"FreeFileSync") + SPACED_DASH + _("Error")).c_str(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+#else
         std::cerr << utfTo<std::string>(_("Error") + L": " + msg) << '\n';
+#endif
     //alternative0: std::wcerr: cannot display non-ASCII at all, so why does it exist???
     //alternative1: wxSafeShowMessage => NO console output on Debian x86, WTF!
     //alternative2: wxMessageBox() => works, but we probably shouldn't block during command line usage
@@ -205,12 +226,14 @@ bool Application::OnInit()
 #endif
 
 
+#if !defined ZEN_WIN //no signals for this
     /* prevent process termination on broken sockets/pipes and have send()/write() return EPIPE instead.
        => global alternative to ::send(..., MSG_NOSIGNAL) on Linux and ::setsockopt(SO_NOSIGPIPE) on macOS */
     if (auto oldHandler = ::signal(SIGPIPE, SIG_IGN);
         oldHandler == SIG_ERR)
         logExtraError(_("Error during process initialization.") + L"\n\n" + formatSystemError("signal(SIGPIPE)", getLastError()));
     else assert(!oldHandler);
+#endif
 
     //Windows User Experience Interaction Guidelines: tool tips should have 5s timeout, info tips no timeout => compromise:
     wxToolTip::Enable(true); //wxWidgets screw-up: wxToolTip::SetAutoPop is no-op if global tooltip window is not yet constructed: wxToolTip::Enable creates it
@@ -360,7 +383,7 @@ void Application::MacOpenFiles(const wxArrayString& fileNames)
 
 void Application::onEnterEventLoop()
 {
-#if defined ZEN_LINUX
+#if defined ZEN_LINUX || defined ZEN_WIN
     const std::vector<Zstring>& commandArgs = getCommandlineArgs(*this);
 #elif defined ZEN_MAC //plus the files Finder asked to open at launch: see MacOpenFiles()
     std::vector<Zstring> commandArgs = getCommandlineArgs(*this);

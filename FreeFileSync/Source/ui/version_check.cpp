@@ -50,7 +50,7 @@ void openBrowserForDownload(wxWindow* parent)
 
 bool fff::automaticUpdateCheckDue(time_t lastUpdateCheck)
 {
-#if defined ZEN_MAC //this fork's macOS builds: no online update check, see checkForUpdateNow()
+#if defined ZEN_MAC || defined ZEN_WIN //this fork's macOS and Windows builds: no online update check, see checkForUpdateNow()
     return false;
 #endif
     const time_t now = std::time(nullptr);
@@ -109,6 +109,8 @@ std::vector<std::pair<std::string, std::string>> geHttpPostParameters() //throw 
     params.emplace_back("os_name", "Linux");
 #elif defined ZEN_MAC
     params.emplace_back("os_name", "macOS");
+#elif defined ZEN_WIN
+    params.emplace_back("os_name", "Windows");
 #else
     #error "not implemented for this platform"
 #endif
@@ -194,7 +196,7 @@ std::string getUnknownVersionTag()
 
 bool fff::haveNewerVersionOnline(const std::string& onlineVersion)
 {
-#if defined ZEN_MAC //no reminder of upstream's version (e.g. from settings copied from another system): see checkForUpdateNow()
+#if defined ZEN_MAC || defined ZEN_WIN //no reminder of upstream's version (e.g. from settings copied from another system): see checkForUpdateNow()
     return false;
 #endif
     auto parseVersion = [](const std::string_view version)
@@ -217,14 +219,19 @@ bool fff::haveNewerVersionOnline(const std::string& onlineVersion)
 
 void fff::checkForUpdateNow(wxWindow& parent, std::string& lastOnlineVersion)
 {
+#if defined ZEN_MAC || defined ZEN_WIN
 #if defined ZEN_MAC
-    /* the macOS builds come from https://github.com/cuong-tran/FreeFileSync, not freefilesync.org: upstream's update server knows
+    const std::wstring platformName = L"macOS";
+#else
+    const std::wstring platformName = L"Windows";
+#endif
+    /* the macOS and Windows builds come from https://github.com/cuong-tran/FreeFileSync, not freefilesync.org: upstream's update server knows
        neither them nor "macOS"/"arm64" as values, and a newer version there would point to upstream's package => no online check */
     showNotificationDialog(&parent, DialogInfoType::info, PopupDialogCfg().
                            setIcon(loadImage("update_check")).
                            setTitle(_("Check for Software Updates")).
-                           setMainInstructions(L"FreeFileSync " + utfTo<std::wstring>(ffsVersion) + L" (macOS)").
-                           setDetailInstructions(L"This macOS build does not check online for updates. "
+                           setMainInstructions(L"FreeFileSync " + utfTo<std::wstring>(ffsVersion) + L" (" + platformName + L")").
+                           setDetailInstructions(L"This " + platformName + L" build does not check online for updates. "
                                                  L"New builds are published at https://github.com/cuong-tran/FreeFileSync/releases"));
     return;
 #endif
