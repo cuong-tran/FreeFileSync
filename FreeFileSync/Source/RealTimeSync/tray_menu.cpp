@@ -18,6 +18,9 @@
 #include <wx+/popup_dlg.h>
 #include <wx+/image_resources.h>
 #include "monitor.h"
+#if defined ZEN_WIN
+    #include "../command_template_win.h"
+#endif
 
 using namespace zen;
 using namespace rts;
@@ -248,9 +251,30 @@ rts::CancelReason rts::runFolderMonitor(const FfsRealConfig& config, const wxStr
 
     auto executeExternalCommand = [&](const Zstring& changedItemPath, const std::wstring& actionName) //throw FileError
     {
+#if defined ZEN_WIN
+        /*  cmd.exe would replace %change_path% as it is, and a changed file named "a&calc&.txt" would run a command => pass the name as one
+            escaped argument. Other macros first, while the variables of an earlier change are not set. A script that is started still finds
+            the variables in its environment                                                                                     */
+        ::wxUnsetEnv(L"change_path");
+        ::wxUnsetEnv(L"change_action");
+        Zstring cmdLineExp;
+        try
+        {
+            cmdLineExp = fff::expandCommandTemplate(expandMacros(cmdLine), //throw SysError
+            {
+                {Zstr("%change_path%"),   {changedItemPath}},
+                {Zstr("%change_action%"), {utfTo<Zstring>(actionName)}},
+            });
+        }
+        catch (const SysError& e) { throw FileError(replaceCpy(_("Command %x failed."), L"%x", fmtPath(cmdLine)), e.toString()); }
+
+        ::wxSetEnv(L"change_path", utfTo<wxString>(changedItemPath));
+        ::wxSetEnv(L"change_action", actionName);
+#else
         ::wxSetEnv(L"change_path", utfTo<wxString>(changedItemPath)); //crude way to report changed file
         ::wxSetEnv(L"change_action", actionName);                     //
         auto cmdLineExp = expandMacros(cmdLine);
+#endif
 
         try
         {

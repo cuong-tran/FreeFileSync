@@ -212,7 +212,7 @@ To set it up, start RealTimeSync and either pick the folders by hand or open or 
 
 ![Monitor a USB stick](docs/images/manual/realtimesync-monitor-usb.png)
 
-The command can read `%change_path%` and `%change_action%` (create/update/delete) for the last change, e.g. `echo %change_action% %change_path% >> %csidl_Desktop%\log.txt` on Windows, or `echo $change_action $change_path >> ~/Desktop/log.txt` on Linux/macOS. It has some limitations:
+The command can read `%change_path%` and `%change_action%` (create/update/delete) for the last change, e.g. `echo %change_action% %change_path% >> "%UserProfile%\Desktop\log.txt"` on Windows (put no quotation marks around `%change_path%`: the path is quoted automatically, and inside other quotation marks it is refused, because a file name could then run a command), or `echo $change_action $change_path >> ~/Desktop/log.txt` on Linux/macOS. It has some limitations:
 
 - only the first path is reported when several changes happen at once
 - monitoring pauses while the command runs, so FreeFileSync's own writes don't retrigger it

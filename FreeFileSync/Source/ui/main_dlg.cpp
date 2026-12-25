@@ -53,6 +53,9 @@
 #include "../localization.h"
 #include "../version/version.h"
 #include "../afs/gdrive.h"
+#if defined ZEN_WIN
+    #include "../command_template_win.h"
+#endif
 #if defined ZEN_MAC
     #include <wx/dialog.h> //wxDialog::OSXHasModalDialogsOpen()
     #include <wx/utils.h>  //wxBell()
@@ -798,7 +801,7 @@ imgFileManagerSmall_([]
 
     setLastOperationLog(ProcessSummary(), nullptr /*errorLog*/);
 
-#if defined ZEN_LINUX
+#if defined ZEN_LINUX || defined ZEN_WIN
     //we have to use the OS X naming convention by default, because wxMac permanently populates the display menu when the wxMenuItem is created for the first time!
     //=> other wx ports are not that badly programmed; therefore revert:
     assert(m_menuItemOptions->GetItemLabel() == _("&Preferences") + L"\tCtrl+,"); //"Ctrl" is automatically mapped to command button!
@@ -1337,9 +1340,9 @@ void MainDialog::setGlobalCfgOnInit(const GlobalConfig& globalCfg)
     //caveat: set/get language asymmmetry! setLanguage(globalCfg.programLanguage); //throw FileError
     //we need to set language before creating this class!
 
-#if defined ZEN_MAC
+#if defined ZEN_MAC || defined ZEN_WIN
     /*  macOS' fonts and controls take more points than GTK's take pixels: at 900 x 600 the folder path boxes are about 150 points
-        wide and paths are cut (docs/MAC_TEST_REPORT.md, F10). Larger default, up to 90% of the screen; centered, as before  */
+        wide and paths are cut (docs/MAC_TEST_REPORT.md, F10); the same on Windows. Larger default, up to 90% of the screen; centered, as before  */
     const wxRect workArea = wxDisplay(this).GetClientArea();
     const wxSize defaultSize(std::min(dipToWxsize(1400), workArea.width  * 9 / 10),
                              std::min(dipToWxsize(880),  workArea.height * 9 / 10));
@@ -2140,6 +2143,43 @@ void MainDialog::openExternalApplication(const Zstring& commandLinePhrase, bool 
             append(pathInfos, getItemPathInfo<SelectSide::left >(selectionL, tempFileBuf_));
             append(pathInfos, getItemPathInfo<SelectSide::right>(selectionR, tempFileBuf_));
 
+#if defined ZEN_WIN //a single pass, and macros are refused where cmd.exe could take a name as a command: see command_template_win.h
+            const Zstring cmdTemplate = expandMacros(commandLinePhrase);
+
+            auto getValues = [&](const Zstring ItemPathInfo::*itemPath)
+            {
+                std::vector<Zstring> values;
+                for (const ItemPathInfo& pathInfo : pathInfos)
+                    values.push_back(pathInfo.*itemPath);
+                return values;
+            };
+
+            for (const ItemPathInfo& pathInfo : pathInfos)
+                if (commandLinePhrase == extCommandOpenDefault.cmdLine)
+                    openWithDefaultApp(pathInfo.localPath); //throw FileError
+                else if (commandLinePhrase == extCommandFileManager.cmdLine)
+                    showInFileManager(pathInfo.localPath); //throw FileError
+                else
+                    try
+                    {
+                        cmdLines.push_back(expandCommandTemplate(cmdTemplate, //throw SysError
+                        {
+                            {Zstring(macroNameItemPaths),   getValues(&ItemPathInfo::itemPath)},
+                            {Zstring(macroNameLocalPaths),  getValues(&ItemPathInfo::localPath)},
+                            {Zstring(macroNameItemNames),   getValues(&ItemPathInfo::itemName)},
+                            {Zstring(macroNameParentPaths), getValues(&ItemPathInfo::parentPath)},
+                            {Zstring(macroNameItemPath),    {pathInfo.itemPath}},
+                            {Zstring(macroNameItemPath2),   {pathInfo.itemPath2}},
+                            {Zstring(macroNameLocalPath),   {pathInfo.localPath}},
+                            {Zstring(macroNameLocalPath2),  {pathInfo.localPath2}},
+                            {Zstring(macroNameItemName),    {pathInfo.itemName}},
+                            {Zstring(macroNameItemName2),   {pathInfo.itemName2}},
+                            {Zstring(macroNameParentPath),  {pathInfo.parentPath}},
+                            {Zstring(macroNameParentPath2), {pathInfo.parentPath2}},
+                        }));
+                    }
+                    catch (const SysError& e) { throw FileError(replaceCpy(_("Command %x failed."), L"%x", fmtPath(commandLinePhrase)), e.toString()); }
+#else
             Zstring cmdLineTmp = expandMacros(commandLinePhrase);
 
             //support path lists for a single command line: https://freefilesync.org/forum/viewtopic.php?t=10328#p39305
@@ -2191,6 +2231,7 @@ void MainDialog::openExternalApplication(const Zstring& commandLinePhrase, bool 
                     cmdLines.push_back(std::move(cmdLineItem));
                 }
 
+#endif
             removeDuplicatesStable(cmdLines);
         }
         else
@@ -3556,7 +3597,11 @@ void MainDialog::updateUnsavedCfgStatus()
     try
     {
         if (runningElevated()) //throw FileError
+#if defined ZEN_WIN
+            title += L" (administrator)";
+#else
             title += L" (root)";
+#endif
     }
     catch ([[maybe_unused]] const FileError& e) { assert(false); }
 
@@ -4213,6 +4258,14 @@ void MainDialog::onCfgGridContext(GridContextMenuEvent& event)
         if (!selectedRows.empty())
             if (const ConfigView::Details* cfg = cfggrid::getDataView(*m_gridCfgHistory).getItem(selectedRows[0]))
             {
+#if defined ZEN_WIN //no command line
+                try
+                {
+                    zen::showInFileManager(cfg->cfgItem.cfgFilePath); //throw FileError
+                }
+                catch (const FileError& e) { showNotificationDialog(this, DialogInfoType::error, PopupDialogCfg().setDetailInstructions(e.toString())); }
+                return;
+#else
                 const Zstring cmdLine = replaceCpy(expandMacros(extCommandFileManager.cmdLine), Zstr("%local_path%"), escapeCommandArg(cfg->cfgItem.cfgFilePath));
                 try
                 {
@@ -4228,6 +4281,7 @@ void MainDialog::onCfgGridContext(GridContextMenuEvent& event)
                     showNotificationDialog(this, DialogInfoType::error, PopupDialogCfg().setDetailInstructions(errorMsg));
                 }
                 return;
+#endif
             }
         assert(false);
     };
@@ -6434,10 +6488,14 @@ void MainDialog::onMenuOptions(wxCommandEvent& event)
                 const Zstring ffsLaunchPath = getProcessPath(); //throw FileError
                 try
                 {
+#if defined ZEN_WIN //not through cmd.exe
+                    startProcess(ffsLaunchPath, {}); //throw SysError
+#else
                     //run async, but give consoleExecute() some "time to fail"
                     const auto& [exitCode, output] = consoleExecute(ffsLaunchPath, 100 /*timeoutMs*/); //throw SysError, SysErrorTimeOut
                     if (exitCode != 0)
                         throw SysError(formatSystemError("", replaceCpy(_("Exit code %x"), L"%x", numberTo<std::wstring>(exitCode)), utfTo<std::wstring>(output)));
+#endif
                 }
                 catch (SysErrorTimeOut&) {}
                 catch (const SysError& e) { throw FileError(replaceCpy(_("Command %x failed."), L"%x", fmtPath(ffsLaunchPath)), e.toString()); }

@@ -5,6 +5,7 @@
 // *****************************************************************************
 #pragma once
 
+#include <vector>
 #include "file_error.h"
 #if defined ZEN_MAC || defined ZEN_WIN
     #include <mutex>
@@ -24,6 +25,14 @@ DEFINE_NEW_SYS_ERROR(SysErrorTimeOut)
    Linux/macOS: SysErrorTimeOut leaves zombie process behind if timeoutMs is used             */
 
 void openWithDefaultApp(const Zstring& itemPath); //throw FileError
+
+#if defined ZEN_WIN
+//starts a program without cmd.exe (e.g. FreeFileSync itself, to restart it) and doesn't wait for it; the arguments arrive as they are
+void startProcess(const Zstring& exePath, const std::vector<Zstring>& args); //throw SysError
+
+//opens the parent folder in File Explorer and selects the item. No command line: names with a comma, % or & are no problem, unlike for "explorer /select,"
+void showInFileManager(const Zstring& itemPath); //throw FileError
+#endif
 
 #if defined ZEN_MAC
 /*  macOS has no pipe2(), SOCK_CLOEXEC or accept4(): a file descriptor created without an atomic close-on-exec flag leaks into a

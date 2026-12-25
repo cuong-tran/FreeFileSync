@@ -13,6 +13,7 @@
 #if defined ZEN_WIN
 #include "win.h"
 #include <shellapi.h> //ShellExecuteExW
+#include <shlobj.h>   //SHOpenFolderAndSelectItems
 
 using namespace zen;
 
@@ -284,6 +285,77 @@ void zen::openWithDefaultApp(const Zstring& itemPath) //throw FileError
 
         if (!::ShellExecuteExW(&execInfo))
             THROW_LAST_SYS_ERROR("ShellExecuteEx");
+    }
+    catch (const SysError& e) { throw FileError(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(itemPath)), e.toString()); }
+}
+
+
+void zen::startProcess(const Zstring& exePath, const std::vector<Zstring>& args) //throw SysError
+{
+    //only the program's C runtime parses this command line: https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments
+    auto quoteArg = [](const Zstring& arg)
+    {
+        Zstring output = Zstr("\"");
+        size_t backslashes = 0;
+        for (const char c : arg)
+        {
+            if (c == '\\')
+                ++backslashes;
+            else
+            {
+                if (c == '"') //double the backslashes before it, and one more to escape the quote
+                    output += Zstring(backslashes + 1, '\\');
+                backslashes = 0;
+            }
+            output += c;
+        }
+        return output + Zstring(backslashes, '\\') + '"';
+    };
+
+    std::wstring cmdLineW = utfTo<std::wstring>(quoteArg(exePath)); //argv[0]; CreateProcessW() may modify the buffer
+    for (const Zstring& arg : args)
+    {
+        if (contains(arg, '\0'))
+            throw SysError(formatSystemError("startProcess", L"", L"Null character in argument."));
+        cmdLineW += L' ' + utfTo<std::wstring>(quoteArg(arg));
+    }
+
+    STARTUPINFOW startupInfo = {};
+    startupInfo.cb = sizeof(startupInfo);
+    PROCESS_INFORMATION procInfo = {};
+    if (!::CreateProcessW(utfTo<std::wstring>(exePath).c_str(), //lpApplicationName: never searched for
+                          cmdLineW.data(),                      //lpCommandLine
+                          nullptr,                              //lpProcessAttributes
+                          nullptr,                              //lpThreadAttributes
+                          FALSE,                                //bInheritHandles
+                          CREATE_UNICODE_ENVIRONMENT,           //dwCreationFlags
+                          nullptr,                              //lpEnvironment: ours
+                          nullptr,                              //lpCurrentDirectory: ours
+                          &startupInfo,                         //lpStartupInfo
+                          &procInfo))                           //lpProcessInformation
+        THROW_LAST_SYS_ERROR("CreateProcess");
+    ::CloseHandle(procInfo.hThread);
+    ::CloseHandle(procInfo.hProcess);
+}
+
+
+void zen::showInFileManager(const Zstring& itemPath) //throw FileError
+{
+    try
+    {
+        //wxWidgets has initialized COM for the main thread already (S_FALSE)
+        const HRESULT hrInit = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        ZEN_ON_SCOPE_EXIT(if (SUCCEEDED(hrInit)) ::CoUninitialize());
+
+        PIDLIST_ABSOLUTE itemId = nullptr;
+        if (const HRESULT hr = ::SHParseDisplayName(utfTo<std::wstring>(itemPath).c_str(), nullptr /*pbc*/, &itemId, 0 /*sfgaoIn*/, nullptr); //takes no "\\?\"
+            FAILED(hr))
+            throw SysError(formatHResult("SHParseDisplayName", hr));
+        ZEN_ON_SCOPE_EXIT(::CoTaskMemFree(itemId));
+
+        if (const HRESULT hr = ::SHOpenFolderAndSelectItems(itemId, 0 /*cidl: none => itemId is the item to select*/, nullptr, 0);
+            FAILED(hr))
+            throw SysError(formatHResult("SHOpenFolderAndSelectItems", hr));
     }
     catch (const SysError& e) { throw FileError(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(itemPath)), e.toString()); }
 }

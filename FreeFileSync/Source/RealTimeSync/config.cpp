@@ -174,12 +174,20 @@ std::pair<FfsRealConfig, std::wstring /*warningMsg*/> rts::readRealOrBatchConfig
             }
         }();
 
+#if defined ZEN_WIN //names with quotation marks or characters that look like them can't be passed on
+        try
+        {
+#endif
         FfsRealConfig cfg
         {
             .directories = {uniqueFolders.begin(), uniqueFolders.end()},
             .commandline = escapeCommandArg(ffsLaunchPath) + Zstr(' ') + escapeCommandArg(filePath),
         };
         return {cfg, warningMsg};
+#if defined ZEN_WIN
+        }
+        catch (const SysError& e) { throw FileError(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(filePath)), e.toString()); }
+#endif
     }
     else
         return readConfig(filePath); //throw FileError
