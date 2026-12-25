@@ -68,7 +68,24 @@ private:
 };
 
 
-Taskbar::Taskbar(wxWindow* window) : pimpl_(std::make_unique<Impl>(window ? static_cast<HWND>(window->GetHWND()) : nullptr)) {} //throw TaskbarNotAvailable
+namespace
+{
+//only the window that owns the taskbar button can show progress: not a panel, and not a dialog that belongs to the main window
+HWND getTaskbarButtonWindow(wxWindow* window)
+{
+    const wxWindow* topWin = wxGetTopLevelParent(window);
+    if (!topWin)
+        return nullptr;
+
+    HWND hwnd = static_cast<HWND>(topWin->GetHWND());
+    while (const HWND owner = ::GetWindow(hwnd, GW_OWNER))
+        hwnd = owner;
+    return hwnd;
+}
+}
+
+
+Taskbar::Taskbar(wxWindow* window) : pimpl_(std::make_unique<Impl>(getTaskbarButtonWindow(window))) {} //throw TaskbarNotAvailable
 Taskbar::~Taskbar() {}
 
 void Taskbar::setStatus(Status status) { pimpl_->setStatus(status); }
