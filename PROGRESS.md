@@ -28,7 +28,7 @@ Running log for the multi-platform port. The plan is in [`docs/PORTING_PLAN.md`]
 | M4 Windows | 3. `zen` features: watcher, recycle bin, shutdown, sockets | done, merged into `dev` from [#21](https://github.com/cuong-tran/FreeFileSync/pull/21) (`c044416`) after all checks passed; windows-2025 zen tests 48 cases, 2434 checks, 0 failures, watcher tests 20 of 20; sync engine 160 checks on Ubuntu | `dev..ab7d99e`, review fixes up to `f90adba` | five reviews (Opus, high), 26 findings: 22 fixed, 2 optional nits and 2 limits recorded |
 | M4 Windows | 4. `afs/native`, `base/`, paths, engine and `Tests/sync` | done, merged into `dev` from [#22](https://github.com/cuong-tran/FreeFileSync/pull/22) (`acbc09f`) after all checks passed; sync tests: windows-2025 49 cases, 588 checks; Wine 518 checks, 10 parts skipped; macOS 40 cases, 488 checks; Ubuntu 37 cases, 306 checks; 0 failures; ZIP tests pass on all | `dev..d28d2df`, review fixes up to `5d51d27` | four reviews (Opus, high), 19 findings: 17 fixed, 2 open nits |
 | CI | Sentry test stops the apps with SIGKILL only (flaky `c-setting-RealTimeSync` on macOS) | done, merged into `dev` as [#23](https://github.com/cuong-tran/FreeFileSync/pull/23) (squash) after all checks passed | `6610377` | one review (Opus, high): no findings, 1 older nit noted |
-| M4 Windows | 5a. `wx+/`, `ui/`, both apps build and start, UI security items | in review: [#24](https://github.com/cuong-tran/FreeFileSync/pull/24) (draft into `dev`, branch `claude/m4-windows-apps`); both apps start on windows-2025 and close cleanly, the batch mirror job passes, screenshots in the run's artifacts; sync tests there 52 cases, 986 checks, zen tests 50 cases, 2443 checks (runs before the PR) | | two reviewers in parallel (Opus, high): commands and process starts; build, UI port and other platforms |
+| M4 Windows | 5a. `wx+/`, `ui/`, both apps build and start, UI security items | in review: [#24](https://github.com/cuong-tran/FreeFileSync/pull/24) (draft into `dev`, branch `claude/m4-windows-apps`); both apps start on windows-2025 and close cleanly, the batch mirror job passes, screenshots in the run's artifacts; sync tests there 52 cases, 986 checks, zen tests 50 cases, 2443 checks (runs before the PR) | | first review by two reviewers in parallel (Opus, high): 17 findings, 7 important; fixes in progress |
 | M4 Windows | 5b. zip package with launcher, Sentry with PDB upload, device tryout | not started | | |
 | M3 macOS | Leftovers: RealTimeSync dependency files, rebuild-everything fix in the Makefile, icon prerequisite, CONTRIBUTING.md | done, merged as [#19](https://github.com/cuong-tran/FreeFileSync/pull/19) (squash, `7f7f832`) with the owner's OK; all checks green except the Linux "Sentry build" job (red on every branch) | `bdfb1bc..98052f0` | two reviews (Opus, high), 3 nits fixed, 2 kept |
 | CI | Linux "Sentry build": options-dialog scenarios blocked by upstream's 14.14 update dialog | done, merged into `dev` as [#20](https://github.com/cuong-tran/FreeFileSync/pull/20) (squash) after all checks passed | `86f0ac7`, `90ade20`, `8ea1a84` | two reviews (Opus, high): 3 nits fixed |
@@ -493,3 +493,28 @@ Result of the step so far: `make TARGET_OS=win engine` cross-builds the engine; 
 | 14 | Third review: a matched pair differing in case can be renamed on the server onto a symlink or folder of that name | nit | fixed in `3a9dffc`: a conflict |
 | 15 | Third review: twins raise the conflict count, so a first sync can get the "significantly different" warning falsely | nit | open |
 | 16 | Fourth review: no blocker. Nits: comment at `synchronization.cpp:2576` should name all conflict kinds; no test for a non-twin conflict in an in-sync custom job; the rename test checks no warning text; `endFilterClashingFolders()` is linear per folder; the GUI (upstream) says "No files to synchronize" when only conflicts remain | nit | open: follow-up in step 5 |
+
+### M4 step 5a ([#24](https://github.com/cuong-tran/FreeFileSync/pull/24), two Opus reviewers in parallel, high effort)
+
+Result of the step so far: `FreeFileSync_x64.exe` and `RealTimeSync_x64.exe` link on Linux with llvm-mingw (icon, version info, manifest; imports only Windows system DLLs), start on windows-2025 and close cleanly; a batch mirror job passes; screenshots are artifacts of the Windows build run (`windows-apps-screenshots-windows`, `-wine`). External command templates are expanded in one pass on Windows with each value as one escaped argument; the apps start programs without cmd.exe. Linux and macOS: `make -n -B` identical (verified by the reviewer), sources unchanged.
+
+| # | Finding | Severity | Outcome |
+|---|---|---|---|
+| A1 | `openWithDefaultApp()` gives the shell a bare folder path: with `Photos` and `Photos.exe` side by side a double-click can start the exe | important, security | open |
+| A2 | RealTimeSync's raw `%change_path%` reaches cmd.exe through the inherited environment and FreeFileSync's post-sync command | important, security | open |
+| A3 | `cmd /c %item_path%` (and `powershell -Command`) reparse the name: still injectable | important, security | open |
+| A4 | Adjacent quoted pieces corrupt the argument (`"a b""c d"`) | nit | open |
+| A5 | Removing the user's quotes breaks `if "%change_action%"=="delete"` | nit | open |
+| A6 | Startup errors are lost when RealTimeSync starts FreeFileSync through a hidden cmd.exe | nit | open |
+| A7 | `%csidl_…%` is refused in path phrases but not in commands; two manual lines still recommend it | nit | open |
+| A8 | "Show in file manager" settings of an official install or of another platform are not mapped | nit | open |
+| A9 | Design: a server file opened with the default application runs from `%TEMP%` without Mark of the Web | hardening | open: `Zone.Identifier` on temp copies if small |
+| B1 | Taskbar progress goes to a child panel or an owned dialog, so only batch mode shows it | important | open |
+| B2 | An unattended run (Task Scheduler, no visible session) can hang on a message box for a startup error | important | open |
+| B3 | Switching Windows between light and dark while the app runs mixes the colors (the live handling is macOS only) | important | open |
+| B4 | Minimizing the sync dialog does not minimize the main window | important | open |
+| B5 | No `SetErrorMode(SEM_FAILCRITICALERRORS)` at startup | nit | open |
+| B6 | "Dark" is offered below build 18362, where every start logs an error that fails batch exit codes | nit | open |
+| B7 | Large icons can come out tiny (`SHIL_JUMBO` without a 256 px version) | nit | open |
+| B8 | `private LDFLAGS :=` is expanded before `crash_report.mk` is included: the Sentry libraries would be missing from the Windows link (step 5b) | nit | open |
+| B9 | Wine skips of the app checks are not counted | nit | open |
