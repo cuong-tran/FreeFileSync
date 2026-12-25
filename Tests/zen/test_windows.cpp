@@ -9,6 +9,7 @@
 #include <zen/file_access.h>
 #include <zen/file_io.h>
 #include <zen/file_traverser.h>
+#include <zen/format_unit.h>
 #include <zen/extra_log.h>
 #include <zen/process_exec.h>
 #include <zen/recycler.h>
@@ -1412,5 +1413,57 @@ TEST_CASE(windowsEscapeCommandArg)
         const auto [exitCodeLong, outputLong] = getOutput(runBatchLong, {longArg}); //throw SysError
         CHECK(exitCodeLong != 0 && !contains(outputLong, "ARG"));
     }
+}
+
+
+//a program started without cmd.exe gets its arguments as they are
+TEST_CASE(windowsStartProcess)
+{
+    const Zstring resultPath = appendPath(testDir, "result & more.txt");
+    const std::vector<Zstring> args{"simple", "with blank", "", "a\"b", "a\\\"b", "ends with \\", "\\\\server\\share\\", "a&echo x", "%PATH%", "^|<>", "Ünïcödé 名前", "two\nlines"};
+    std::vector<Zstring> argsAll{"--write-args", resultPath};
+    argsAll.insert(argsAll.end(), args.begin(), args.end());
+
+    startProcess(getProcessPath(), argsAll); //throw FileError, SysError
+    for (int i = 0; i < 200 && !pathExists(resultPath); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    CHECK(pathExists(resultPath));
+    std::string expected;
+    for (const Zstring& arg : args)
+        expected += std::string(arg.begin(), arg.end()) + '\0';
+    CHECK_EQUAL(readFile(resultPath), expected);
+
+    CHECK_THROWS(SysError, startProcess(appendPath(testDir, "missing.exe"), {}));
+    CHECK_THROWS(SysError, startProcess(getProcessPath(), {Zstring("a\0b", 3)}));
+}
+
+
+TEST_CASE(windowsShowInFileManager)
+{
+    CHECK_THROWS(FileError, showInFileManager(appendPath(testDir, "missing")));
+
+    if (wineLacks("File Explorer (SHOpenFolderAndSelectItems)"))
+        return;
+    if (const char* allowed = std::getenv("ZEN_TEST_VHD"); !allowed || std::string(allowed) != "1")
+    {
+        std::cout << "   SKIPPED: opens File Explorer windows (ZEN_TEST_VHD=1 is not set)" << std::endl;
+        return;
+    }
+    const Zstring folderPath = appendPath(getTempFolderPath(), Zstr("zen test, 100% & more")); //not in testDir: File Explorer keeps it open
+    createDirectoryIfMissingRecursion(folderPath); //throw FileError
+    for (const char* name : {"a,b.txt", "100%PATH%.txt", "a&echo x&.txt", "a b.txt"})
+    {
+        writeFile(appendPath(folderPath, name), "x");
+        CHECK_NO_THROW(showInFileManager(appendPath(folderPath, name))); //throw FileError
+    }
+}
+
+
+TEST_CASE(windowsFormatNumber)
+{
+    CHECK_EQUAL(utfTo<std::string>(formatNumber(0)),  std::string("0")); //Wine made it an empty string
+    CHECK_EQUAL(utfTo<std::string>(formatNumber(7)),  std::string("7"));
+    CHECK(!contains(formatNumber(1234567), L'.') || !contains(formatNumber(1234567), L',')); //thousands separators at most, no decimal places
 }
 #endif

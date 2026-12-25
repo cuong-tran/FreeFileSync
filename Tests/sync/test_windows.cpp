@@ -5,8 +5,11 @@
 #include <zen/file_access.h>
 #include <zen/process_exec.h>
 #include <zen/scope_guard.h>
+#include <zen/sys_info.h>
 #include <zen/win.h>
+#include <FreeFileSync/Source/afs/concrete.h>
 #include <FreeFileSync/Source/afs/native.h>
+#include <FreeFileSync/Source/command_template_win.h>
 #include "sync_test.h"
 
 using namespace zen;
@@ -525,5 +528,117 @@ TEST_CASE(syncWinIcons)
     CHECK_NO_THROW(CHECK(static_cast<bool>(AFS::getFileIcon(createItemPathNative(filePath), 32)))); //throw FileError
     CHECK_THROWS(FileError, AFS::getFileIcon(createItemPathNative(appendPath(testDir, "missing")), 32));
     CHECK_THROWS(FileError, AFS::getThumbnailImage(createItemPathNative(appendPath(testDir, "missing")), 128));
+}
+
+
+//command lines of the user with names of files: what a program gets must be the name, whatever it is, and never a second command
+TEST_CASE(syncWinCommandTemplates)
+{
+    const Zstring exeDir = appendPath(testDir, "a & b");
+    makeFolder(exeDir, "");
+    const Zstring exePath = appendPath(exeDir, "print args.exe");
+    std::filesystem::copy_file(toPath(getProcessPath()), toPath(exePath)); //throw FileError
+    const Zstring run = escapeCommandArg(exePath) + " --print-args ";
+
+    auto getArgs = [](const Zstring& cmdLine) //throw SysError
+    {
+        const auto& [exitCode, output] = consoleExecute(cmdLine, std::nullopt /*timeoutMs*/); //throw SysError
+        CHECK_EQUAL(exitCode, 0);
+        std::vector<Zstring> args;
+        split(output, '\n', [&](ZstringView line)
+        {
+            line = trimCpy(line);
+            if (line.empty())
+                return;
+            if (!startsWith(line, "ARG "))
+                return args.push_back("OTHER OUTPUT: " + Zstring(line)); //another command was run
+            Zstring arg;
+            for (size_t i = 4; i + 1 < line.size(); i += 2)
+                arg += static_cast<char>(std::stoi(std::string(line.data() + i, 2), nullptr, 16));
+            args.push_back(arg);
+        });
+        return args;
+    };
+
+    const std::vector<Zstring> names
+    {
+        "simple.txt", "with blank.txt", "a&echo INJECTED&.txt", "a & echo INJECTED", "%item_name%", "%item_path%", "%PATH%", "100%", "%change_path%",
+        "a^b", "a^&echo INJECTED", "(a) | b", "!PATH!", "it's, a; b=c", "--option value", "Ünïcödé 名前", "ends with \\",
+    };
+    using Macros = std::vector<CommandMacro>;
+    const bool skipPercent = wineLacks("arguments with % through cmd.exe (Wine's cmd.exe keeps ^ before %)");
+    for (const Zstring& name : names)
+    {
+        if (skipPercent && contains(name, '%'))
+            continue;
+        const Zstring path = "C:\\some folder\\" + name;
+        const Macros macros{{"%item_path%", {path}}, {"%item_name%", {name}}, {"%item_names%", {name, "second & last"}}};
+
+        using Args = std::vector<Zstring>;
+        const std::vector<std::pair<Zstring /*template*/, Args /*expected*/>> templates
+        {
+            {"%item_path%",                        {path}},
+            {"\"%item_path%\"",                    {path}},
+            {"%ITEM_Path%",                        {path}}, //cmd.exe ignores case, too
+            {"--file=%item_path%",                 {"--file=" + path}},
+            {"C:\\base\\%item_name%",              {"C:\\base\\" + name}}, //a backslash before the quote
+            {"\"in quotes\" %item_name% \"x y\"",  {"in quotes", name, "x y"}},
+            {"%item_path% \"%item_name%\" end",    {path, name, "end"}},
+            {"50% %item_name% 50%",                {"50%", name, "50%"}},
+            {"%item_names%",                       {name, "second & last"}},
+            {"a^&b %item_name%",                   {"a&b", name}}, //the template's own caret
+        };
+        for (const auto& [templ, expected] : templates)
+        {
+            const Args received = getArgs(expandCommandTemplate(run + templ, macros)); //throw SysError
+            CHECK(received == expected);
+            if (received != expected)
+            {
+                std::cerr << "      template: " << toPrintable(templ) << ", name: " << toPrintable(name) << "\n      received:";
+                for (const Zstring& arg : received)
+                    std::cerr << " [" << toPrintable(arg) << ']';
+                std::cerr << std::endl;
+            }
+        }
+    }
+
+    //refused: the name could become part of a command, or cmd.exe would insert it itself
+    const Macros macros{{"%item_path%", {"C:\\a&calc&.txt"}}, {"%change_path%", {"C:\\a&calc&.txt"}}};
+    for (const Zstring templ : {"tool \"--file=%item_path%\"", "tool \"%item_path% x\"", "tool \"x %item_path%\"", "tool ^%item_path%", "tool \\\"%item_path%\\\"",
+                                "tool \"a\"\"%item_path% \"", "tool %change_path:~0,3%", "tool %CHANGE_PATH:a=b%"})
+        CHECK_THROWS(SysError, expandCommandTemplate(templ, macros));
+    CHECK_THROWS(SysError, expandCommandTemplate("tool %item_path%", {{"%item_path%", {"a\"&calc&\"b"}}})); //a name on a server: see escapeCommandArg()
+
+    CHECK_EQUAL(expandCommandTemplate("no macro \"here\" ^& %other%", macros), Zstring("no macro \"here\" ^& %other%"));
+    CHECK_EQUAL(expandCommandTemplate("", macros), Zstring());
+}
+
+
+//path phrases of the official version that this build doesn't support: an error, never a folder with that name below the current one
+TEST_CASE(syncWinUnsupportedPathPhrases)
+{
+    const Zstring left = appendPath(testDir, "left");
+    makeFile(left, "file.txt", "x", t0);
+
+    const std::filesystem::path oldFolder = std::filesystem::current_path();
+    const Zstring currentFolder = appendPath(testDir, "current");
+    makeFolder(currentFolder, "");
+    std::filesystem::current_path(std::filesystem::path(utfTo<std::wstring>(currentFolder)));
+    ZEN_ON_SCOPE_EXIT(std::filesystem::current_path(oldFolder));
+
+    for (const Zstring phrase : {"%csidl_Desktop%\\backup", "%CSIDL_mydocuments%", "[Backup]\\folder", "[Backup]:\\folder", "[Backup]", "[Backup]/folder"})
+    {
+        const RunResult res = runSync({.left = left, .right = phrase});
+        CHECK(!res.errors.empty() || !res.warnings.empty());
+        CHECK(countMessages(res.errors, "not supported by this Windows build") > 0);
+        CHECK(readTree(currentFolder).empty());
+        CHECK_THROWS(FileError, AFS::createFolderIfMissingRecursion(createAbstractPath(phrase)));
+        CHECK(readTree(currentFolder).empty());
+        if (countMessages(res.errors, "not supported by this Windows build") == 0)
+            std::cerr << "      " << toPrintable(phrase) << '\n' << res.toString();
+    }
+    //an ordinary folder name with such characters is no problem
+    makeFolder(testDir, "[brackets] %csidl_x%");
+    CHECK_NO_ERRORS(runSync({.left = left, .right = appendPath(testDir, "[brackets] %csidl_x%")}));
 }
 #endif

@@ -44,6 +44,18 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
     if (argc >= 2 && argv[1] == "--print-args")
         return printArgs({argv.begin() + 2, argv.end()});
 
+    if (argc >= 3 && argv[1] == "--write-args") //the same for startProcess(): into a file, complete once it has its final name
+    {
+        const fs::path filePath = toPath(Zstring(argv[2]));
+        {
+            std::ofstream file(fs::path(filePath) += ".tmp", std::ios::binary);
+            for (size_t i = 3; i < argc; ++i)
+                file << argv[i] << '\0';
+        }
+        fs::rename(fs::path(filePath) += ".tmp", filePath);
+        return 0;
+    }
+
     fs::path rootPath = fs::temp_directory_path();
     std::vector<std::string> selected;
     bool listOnly = false;

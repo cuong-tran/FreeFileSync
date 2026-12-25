@@ -41,6 +41,18 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
 {
     const size_t argc = argv.size();
 
+    if (argc >= 2 && argv[1] == "--print-args") //for syncWinCommandTemplates: each argument as hex, so that no console or code page changes it
+    {
+        for (size_t i = 2; i < argc; ++i)
+        {
+            std::cout << "ARG ";
+            for (const unsigned char c : argv[i])
+                std::cout << "0123456789abcdef"[c >> 4] << "0123456789abcdef"[c & 15];
+            std::cout << '\n';
+        }
+        return 0;
+    }
+
     if (argc == 6 && argv[1] == "--write-batch")
         try
         {
