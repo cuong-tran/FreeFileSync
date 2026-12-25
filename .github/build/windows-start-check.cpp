@@ -462,6 +462,20 @@ int wmain(int argc, wchar_t* argv[])
             if (!waitForIconic(false))
                 return fail("the main window is not restored with the dialog");
             std::printf("   minimized and restored with the dialog\n");
+
+            //the taskbar button belongs to the main window: a click on it restores that one, and a dialog that stays minimized would leave it disabled
+            ::PostMessageW(dialog, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+            if (!waitForIconic(true))
+                return fail("the main window is not minimized with the dialog, second time");
+            ::Sleep(500);
+            ::PostMessageW(mainWindow, WM_SYSCOMMAND, SC_RESTORE, 0);
+            if (!waitForIconic(false))
+                return fail("the main window can't be restored");
+            for (int poll = 0; poll < 20 && (::IsIconic(dialog) || !::IsWindowVisible(dialog)); ++poll)
+                ::Sleep(250);
+            std::printf("   main window restored: dialog %s, %s\n", ::IsWindowVisible(dialog) ? "visible" : "hidden", ::IsIconic(dialog) ? "minimized" : "not minimized");
+            if (::IsIconic(dialog) || !::IsWindowVisible(dialog))
+                return fail("the dialog is not restored with the main window");
             ::Sleep(1000);
             windows = getWindows(process.dwProcessId);
         }
