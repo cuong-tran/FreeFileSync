@@ -6,10 +6,14 @@
 
 //Windows implementation of zen/process_exec.h (Linux and macOS: process_exec.cpp)
 #include "process_exec.h"
+#include <chrono>
+#include <future>
+#include <memory>
+#include <optional>
+#include <thread>
 #include "guid.h"
 #include "file_access.h"
 #include "build_info.h"
-#include "thread.h" //runningOnMainThread
 
 #if defined ZEN_WIN
 #include "win.h"
@@ -272,19 +276,54 @@ std::pair<int /*exit code*/, Zstring> zen::consoleExecute(const Zstring& cmdLine
 
 namespace
 {
-void shellExecute(SHELLEXECUTEINFOW& execInfo) //throw SysError
+void shellExecuteImpl(const std::wstring& target, bool byItemId) //throw SysError
 {
+    SHELLEXECUTEINFOW execInfo = {};
     execInfo.cbSize = sizeof(execInfo);
-    execInfo.fMask |= SEE_MASK_FLAG_NO_UI; //no error dialogs
-    /*  SEE_MASK_NOASYNC: needed by a thread without message loop, or one that ends soon. Not on the main thread: for a file type without program
-        the call would return only after the user has answered "How do you want to open this file?", and our window would be frozen until then */
-    if (!runningOnMainThread())
-        execInfo.fMask |= SEE_MASK_NOASYNC;
+    execInfo.fMask  = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI; //SEE_MASK_NOASYNC: needed by a thread that ends soon; no error dialogs
     execInfo.lpVerb = nullptr; //the default verb ("open" if there is no other)
     execInfo.nShow  = SW_SHOWNORMAL;
 
+    PIDLIST_ABSOLUTE itemId = nullptr;
+    ZEN_ON_SCOPE_EXIT(::CoTaskMemFree(itemId));
+    if (byItemId)
+    {
+        if (const HRESULT hr = ::SHParseDisplayName(target.c_str(), nullptr /*pbc*/, &itemId, 0 /*sfgaoIn*/, nullptr); //takes no "\\?\"
+            FAILED(hr))
+            throw SysError(formatHResult("SHParseDisplayName", hr));
+        execInfo.fMask |= SEE_MASK_IDLIST;
+        execInfo.lpIDList = itemId;
+    }
+    else
+        execInfo.lpFile = target.c_str();
+
     if (!::ShellExecuteExW(&execInfo))
         THROW_LAST_SYS_ERROR("ShellExecuteEx");
+}
+
+
+void shellExecute(const std::wstring& target, bool byItemId) //throw SysError
+{
+    /*  On a thread of its own: for a file type without program, ShellExecuteEx() may return only after the user has answered "How do you want to open
+        this file?" (always with SEE_MASK_NOASYNC, sometimes without), and our window would be frozen until then                           */
+    auto promise = std::make_shared<std::promise<std::optional<SysError>>>();
+    std::future<std::optional<SysError>> result = promise->get_future();
+
+    std::thread([target, byItemId, promise]
+    {
+        const HRESULT hrInit = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        ZEN_ON_SCOPE_EXIT(if (SUCCEEDED(hrInit)) ::CoUninitialize());
+        try
+        {
+            shellExecuteImpl(target, byItemId); //throw SysError
+            promise->set_value(std::nullopt);
+        }
+        catch (const SysError& e) { promise->set_value(e); }
+    }).detach();
+
+    if (result.wait_for(std::chrono::seconds(2)) == std::future_status::ready) //else: no error so far => probably fine
+        if (const std::optional<SysError> error = result.get())
+            throw *error;
 }
 }
 
@@ -293,22 +332,10 @@ void zen::openWithDefaultApp(const Zstring& itemPath) //throw FileError
 {
     try
     {
-        const HRESULT hrInit = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        ZEN_ON_SCOPE_EXIT(if (SUCCEEDED(hrInit)) ::CoUninitialize());
-
         /*  the program registered for the file type, or File Explorer for a folder
             By item ID, not by path: for a path without extension ("C:\backup\Photos") the shell tries extensions first and would start a
             program "Photos.exe" next to the folder "Photos", e.g. one that came from a server                                  */
-        PIDLIST_ABSOLUTE itemId = nullptr;
-        if (const HRESULT hr = ::SHParseDisplayName(utfTo<std::wstring>(itemPath).c_str(), nullptr /*pbc*/, &itemId, 0 /*sfgaoIn*/, nullptr); //takes no "\\?\"
-            FAILED(hr))
-            throw SysError(formatHResult("SHParseDisplayName", hr));
-        ZEN_ON_SCOPE_EXIT(::CoTaskMemFree(itemId));
-
-        SHELLEXECUTEINFOW execInfo = {};
-        execInfo.fMask    = SEE_MASK_IDLIST;
-        execInfo.lpIDList = itemId;
-        shellExecute(execInfo); //throw SysError
+        shellExecute(utfTo<std::wstring>(itemPath), true /*byItemId*/); //throw SysError
     }
     catch (const SysError& e) { throw FileError(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(itemPath)), e.toString()); }
 }
@@ -325,10 +352,8 @@ void zen::openUrl(const Zstring& url) //throw FileError
         if (std::any_of(url.begin(), url.end(), [](const char c) { return static_cast<unsigned char>(c) < 0x20; }))
             throw SysError(L"The URL contains a control character.");
 
-        const std::wstring urlW = utfTo<std::wstring>(replaceCpy(url, '"', "%22")); //it becomes part of the command line of the registered program
-        SHELLEXECUTEINFOW execInfo = {};
-        execInfo.lpFile = urlW.c_str();
-        shellExecute(execInfo); //throw SysError
+        //a quotation mark would become part of the command line of the registered program
+        shellExecute(utfTo<std::wstring>(replaceCpy(url, '"', "%22")), false /*byItemId*/); //throw SysError
     }
     catch (const SysError& e) { throw FileError(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(url)), e.toString()); }
 }

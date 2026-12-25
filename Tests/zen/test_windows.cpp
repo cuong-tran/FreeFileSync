@@ -1522,9 +1522,6 @@ TEST_CASE(windowsOpenItem)
             CHECK(started);
     }
 
-    //like the main thread of the apps: wxWidgets initializes COM until the end of the program
-    CHECK(SUCCEEDED(::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)));
-
     //our window is frozen as long as the call takes
     auto openByItemId = [&](const char* name) //throw FileError
     {
