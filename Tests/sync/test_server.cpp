@@ -50,13 +50,9 @@ void checkTwinsReported(const char* file, int line, const RunResult& res, const 
         if (contains(msg, "unresolved conflicts"))
             conflictWarnings.push_back(msg);
 
-    //upstream's rule for all conflicts: a folder pair with nothing else to do is skipped without this warning, except if it saves a database (two-way, update)
-    const bool otherItemsToSync = std::any_of(res.ops.begin(), res.ops.end(), [](const auto& op) { return op.first != SO_UNRESOLVED_CONFLICT && op.first != SO_DO_NOTHING && op.first != SO_EQUAL; });
-    const bool warningExpected = !twins.empty() && (otherItemsToSync || res.syncVar != SyncVariant::mirror);
-
-    bool success = res.conflicts == static_cast<int>(twins.size()) && conflictWarnings.size() == (warningExpected ? 1 : 0);
+    bool success = res.conflicts == static_cast<int>(twins.size()) && conflictWarnings.size() == (twins.empty() ? 0 : 1);
     for (const std::string& name : twins)
-        if (success && warningExpected)
+        if (success)
             success = contains(conflictWarnings[0], "The name \"" + name + "\" is used by more than one item in the folder.");
     if (!success)
         reportFailure(file, line, "case twins not reported as expected, conflicts: " + std::to_string(res.conflicts) + '\n' + res.toString());
@@ -248,6 +244,68 @@ TEST_CASE(syncServerCaseTwinsBelowNewFolder) //on one side only: another code pa
         }
         CHECK_TREES_EQUAL(readTree(local), expected);
         CHECK_SERVER(server, serverBefore);
+    }
+}
+
+
+//a filter that deactivates folders must not hide the conflict, unless nothing in the folder matches
+TEST_CASE(syncServerCaseTwinsAndFilter)
+{
+    const auto server = getMemServer("twinFilter");
+    server->makeFile({"Docs", "1.txt"},          "1", t0);
+    server->makeFile({"docs", "sub", "2.txt"},   "2", t0);
+    server->makeFile({"Other", "1.bin"},         "large content", t0); //excluded by both filters
+    server->makeFile({"other", "2.bin"},         "large content", t0);
+    server->makeFile({"X.txt"},                  "x", t0);
+    server->makeFile({"x.txt"},                  "large content", t0); //excluded by size only
+    const ServerItems serverBefore = server->list();
+
+    const FilterConfig nameFilter{.includeFilter = Zstr("*.txt")};
+    const FilterConfig sizeFilter{.sizeMax = 5, .unitSizeMax = UnitSize::byte};
+    for (const bool byName : {true, false})
+        for (const SyncVariant variant : {SyncVariant::mirror, SyncVariant::twoWay})
+        {
+            const Zstring local = appendPath(testDir, byName ? "name" : "size") + (variant == SyncVariant::mirror ? "Mirror" : "TwoWay");
+            makeFolder(local, "");
+            for (int i = 0; i < 2; ++i)
+            {
+                const RunResult res = runSync({.left = "mem:twinFilter", .right = local, .syncVar = variant, .filter = byName ? nameFilter : sizeFilter});
+                CHECK_NO_ERRORS(res);
+                if (byName)
+                    CHECK_TWINS_REPORTED(res, {"Docs", "docs", "X.txt", "x.txt"});
+                else
+                    CHECK_TWINS_REPORTED(res, {"Docs", "docs", "X.txt"});
+                if (caseTwinsClash)
+                    CHECK(readTree(local).empty());
+                CHECK_SERVER(server, serverBefore);
+            }
+        }
+}
+
+
+//a match with different case would be renamed on the server, to the name of an item of another type
+TEST_CASE(syncServerRenameOntoCaseTwin)
+{
+    if (!caseTwinsClash)
+        return; //links can't be copied from this server
+    const auto server = getMemServer("twinRenameType");
+    server->makeFile   ({"A.txt"}, "content", t0);
+    server->makeSymlink({"a.txt"}, "target", t0);
+    server->makeFile   ({"Data", "x"}, "x", t0);
+    server->makeFile   ({"data"}, "a file", t0);
+    const ServerItems serverBefore = server->list();
+    const Zstring local = appendPath(testDir, "local");
+    makeFile(local, "a.txt",  "content", t0);
+    makeFile(local, "data/x", "x", t0);
+    const Tree localBefore = readTree(local);
+    for (const SyncVariant variant : {SyncVariant::mirror, SyncVariant::twoWay})
+    {
+        const RunResult res = runSync({.left = local, .right = "mem:twinRenameType", .handleSymlinks = SymLinkHandling::asLink, .syncVar = variant});
+        CHECK_NO_ERRORS(res);
+        CHECK_EQUAL(res.conflicts, 4);
+        CHECK_EQUAL(res.opCount(SO_RENAME_RIGHT) + res.opCount(SO_RENAME_LEFT), 0);
+        CHECK_SERVER(server, serverBefore);
+        CHECK_TREES_EQUAL(readTree(local), localBefore);
     }
 }
 
