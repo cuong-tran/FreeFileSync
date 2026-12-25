@@ -342,7 +342,8 @@ $(winResObj): $(winResFiles)
 	mkdir -p $(dir $@)
 	$(call winResCommand,FreeFileSync,$@)
 
-$(target): private LDFLAGS := $(winResObj) -mwindows $(LDFLAGS)
+#+=, not :=, because crash_report.mk below still adds libraries
+$(target): private LDFLAGS += $(winResObj) -mwindows
 $(target): $(winResObj)
 endif
 

@@ -208,7 +208,8 @@ $(winResObj): $(winResFiles)
 	mkdir -p $(dir $@)
 	$(call winResCommand,RealTimeSync,$@)
 
-../../Build/Bin/$(exeName)$(exeSuffix): private LDFLAGS := $(winResObj) -mwindows $(LDFLAGS)
+#+=, not :=, because crash_report.mk below still adds libraries
+../../Build/Bin/$(exeName)$(exeSuffix): private LDFLAGS += $(winResObj) -mwindows
 ../../Build/Bin/$(exeName)$(exeSuffix): $(winResObj)
 endif
 
