@@ -33,7 +33,7 @@ Running log for the multi-platform port. The plan is in [`docs/PORTING_PLAN.md`]
 
 ## Paused
 
-Not paused. The pause of 2026-12-24 17:40 (UTC+7) for the account's 5-hour usage limit ended at 19:55 the same day, when the limit had reset and the owner said resume. The Windows engineer's turn was cut by the limit; its work was already pushed (`claude/m4-windows-step3` at `90f0897`, worktree clean) and it continues M4 step 3. [#20](https://github.com/cuong-tran/FreeFileSync/pull/20) is merged.
+Pause decided by the owner on 2026-12-25 for after M4 step 4: the account's weekly usage limit is nearly used up (86% on 2026-12-25) and resets on 2026-12-29 at 18:00 (UTC+7). Until then only step 4 is finished: the second-review fixes on [#22](https://github.com/cuong-tran/FreeFileSync/pull/22) (Review findings, M4 step 4, findings 9 to 11), a short review of that diff, the merge into `dev`, and the docs. Step 5 (apps, package, Sentry; the step 5 notes are in `docs/PORTING_PLAN.md` and in the Windows engineer's `m4-step4-windows-report.md`) starts when the owner says continue. Also waiting for the owner: importing upstream 14.14, and checks by a person (Mac list in Open issues; Windows 10/11 recycle bin).
 
 ## Team
 
