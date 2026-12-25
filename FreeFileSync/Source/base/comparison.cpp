@@ -663,16 +663,8 @@ std::vector<SharedRef<BaseFolderPair>> ComparisonBuffer::compareByContent(const 
     each other in the versioning folder. => names that differ in nothing but case are a conflict, unless there is an exact match on the other side
 
     - always false on Linux: upstream's behavior
+    - also used by synchronize(): conflicts are reported even if there is nothing else to synchronize
     - not covered: two servers with a local versioning folder (would need a check in versioning.cpp)                                            */
-constexpr bool namesClashIfOnlyCaseDiffers([[maybe_unused]] bool haveNativeSide)
-{
-#if defined ZEN_WIN || defined ZEN_MAC
-    return haveNativeSide;
-#else
-    return false;
-#endif
-}
-
 
 //finds names in a folder that differ only in case, also those of a file, a symlink and a folder (matchFolders() looks at one type at a time)
 class NameClashes
@@ -736,9 +728,10 @@ public:
                         const std::unordered_map<Zstring, Zstringc>& errorsByRelPathR,
                         ContainerObject& output,
                         std::vector<FilePair*>& undefinedFilesOut,
-                        std::vector<SymlinkPair*>& undefinedSymlinksOut)
+                        std::vector<SymlinkPair*>& undefinedSymlinksOut,
+                        std::vector<FolderPair*>& clashingFoldersOut)
     {
-        MergeSides inst(caseTwinsClash, errorsByRelPathL, errorsByRelPathR, undefinedFilesOut, undefinedSymlinksOut);
+        MergeSides inst(caseTwinsClash, errorsByRelPathL, errorsByRelPathR, undefinedFilesOut, undefinedSymlinksOut, clashingFoldersOut);
 
         const Zstringc* errorMsg = nullptr;
         if (auto it = inst.errorsByRelPathL_.find(Zstring()); //empty path if read-error for whole base directory
@@ -756,12 +749,14 @@ private:
                const std::unordered_map<Zstring, Zstringc>& errorsByRelPathL,
                const std::unordered_map<Zstring, Zstringc>& errorsByRelPathR,
                std::vector<FilePair*>& undefinedFilesOut,
-               std::vector<SymlinkPair*>& undefinedSymlinksOut) :
+               std::vector<SymlinkPair*>& undefinedSymlinksOut,
+               std::vector<FolderPair*>& clashingFoldersOut) :
         caseTwinsClash_(caseTwinsClash),
         errorsByRelPathL_(errorsByRelPathL),
         errorsByRelPathR_(errorsByRelPathR),
         undefinedFiles_(undefinedFilesOut),
-        undefinedSymlinks_(undefinedSymlinksOut) {}
+        undefinedSymlinks_(undefinedSymlinksOut),
+        clashingFolders_(clashingFoldersOut) {}
 
     void mergeFolders(const FolderContainer& lhs, const FolderContainer& rhs, const Zstringc* errorMsg, ContainerObject& output);
 
@@ -775,10 +770,22 @@ private:
 
     //checkFailedRead() deactivates the item: an active conflict is never synchronized, either, but reported before synchronization ("...unresolved
     //conflicts..."), so that e.g. a batch job doesn't skip it silently. Child items stay inactive => one line per name
-    void warnAboutClash(FileSystemObject& fsObj, const Zstringc* conflictMsg, const Zstringc* errorMsgParent) const
+    template <class T>
+    void warnAboutClash(T& fsObj, const Zstringc* conflictMsg, const Zstringc* errorMsgParent)
     {
         if (caseTwinsClash_ && conflictMsg && !errorMsgParent)
+        {
             fsObj.setActive(true);
+            if constexpr (std::is_same_v<T, FolderPair>)
+                clashingFolders_.push_back(&fsObj);
+        }
+    }
+
+    //items that match, but one would be renamed: the new name may be that of an item of another type
+    static const Zstringc* findRenameClash(NameClashes& clashes, const Zstring& itemNameL, const Zstring& itemNameR)
+    {
+        return itemNameL != itemNameR && //perf: fast path
+               getUnicodeNormalForm(itemNameL) != getUnicodeNormalForm(itemNameR) ? clashes.find(itemNameL) : nullptr;
     }
 
     const bool caseTwinsClash_; //see namesClashIfOnlyCaseDiffers()
@@ -786,6 +793,7 @@ private:
     const std::unordered_map<Zstring, Zstringc>& errorsByRelPathR_; //
     std::vector<FilePair*>& undefinedFiles_;
     std::vector<SymlinkPair*>& undefinedSymlinks_;
+    std::vector<FolderPair*>& clashingFolders_;
 };
 
 
@@ -976,7 +984,10 @@ void MergeSides::mergeFolders(const FolderContainer& lhs, const FolderContainer&
                                            fileLeft.second,
                                            fileRight.first,
                                            fileRight.second);
-        if (!checkFailedRead(newItem, errorMsg))
+        const Zstringc* conflictMsg = findRenameClash(clashes, fileLeft.first, fileRight.first);
+        const Zstringc* itemError = checkFailedRead(newItem, conflictMsg ? conflictMsg : errorMsg);
+        warnAboutClash(newItem, conflictMsg, errorMsg);
+        if (!itemError)
             undefinedFiles_.push_back(&newItem);
         static_assert(std::is_same_v<ContainerObject::FileList::value_type, SharedRef<FilePair>>);
         //ContainerObject::addFile() must NOT invalidate references used in "undefinedFiles"!
@@ -1005,7 +1016,10 @@ void MergeSides::mergeFolders(const FolderContainer& lhs, const FolderContainer&
                                                  symlinkLeft.second,
                                                  symlinkRight.first,
                                                  symlinkRight.second);
-        if (!checkFailedRead(newItem, errorMsg))
+        const Zstringc* conflictMsg = findRenameClash(clashes, symlinkLeft.first, symlinkRight.first);
+        const Zstringc* itemError = checkFailedRead(newItem, conflictMsg ? conflictMsg : errorMsg);
+        warnAboutClash(newItem, conflictMsg, errorMsg);
+        if (!itemError)
             undefinedSymlinks_.push_back(&newItem);
     });
 
@@ -1031,7 +1045,9 @@ void MergeSides::mergeFolders(const FolderContainer& lhs, const FolderContainer&
     [&](const FolderData& dirLeft, const FolderData& dirRight)
     {
         FolderPair& newFolder = output.addFolder(dirLeft.first, dirLeft.second.first, dirRight.first, dirRight.second.first);
-        const Zstringc* errorMsgNew = checkFailedRead(newFolder, errorMsg);
+        const Zstringc* conflictMsg = findRenameClash(clashes, dirLeft.first, dirRight.first);
+        const Zstringc* errorMsgNew = checkFailedRead(newFolder, conflictMsg ? conflictMsg : errorMsg);
+        warnAboutClash(newFolder, conflictMsg, errorMsg);
         mergeFolders(dirLeft.second.second, dirRight.second.second, errorMsgNew, newFolder); //recurse
     });
 }
@@ -1061,6 +1077,36 @@ void stripExcludedDirectories(ContainerObject& conObj, const PathFilter& filter)
                folder.symlinks  ().empty() &&
                folder.files     ().empty();
     });
+}
+
+
+/*  Folders with clashing names (see NameClashes): an include filter "*.txt" or a size filter deactivates all folders, so that nothing would be reported
+    => let the filters see the content as active, then report the folder if anything in it is left, and deactivate the content again              */
+void beginFilterClashingFolders(const std::vector<FolderPair*>& clashingFolders)
+{
+    for (FolderPair* folder : clashingFolders)
+        setActiveStatus(true, *folder); //including child items
+}
+
+
+void endFilterClashingFolders(ContainerObject& conObj, const std::vector<FolderPair*>& clashingFolders)
+{
+    if (clashingFolders.empty())
+        return;
+
+    for (FolderPair& folder : conObj.subfolders())
+        if (std::find(clashingFolders.begin(), clashingFolders.end(), &folder) != clashingFolders.end()) //compare addresses only: filtering may have deleted folders
+        {
+            bool haveActiveItem = false;
+            visitFSObjectRecursively(static_cast<FileSystemObject&>(folder),
+                                     [&](FolderPair& subFolder) { haveActiveItem = haveActiveItem || subFolder.isActive(); },
+                                     [&](FilePair&        file) { haveActiveItem = haveActiveItem || file     .isActive(); },
+                                     [&](SymlinkPair&  symlink) { haveActiveItem = haveActiveItem || symlink  .isActive(); });
+            setActiveStatus(false, folder);
+            folder.setActive(haveActiveItem);
+        }
+        else
+            endFilterClashingFolders(folder, clashingFolders);
 }
 
 
@@ -1152,15 +1198,17 @@ SharedRef<BaseFolderPair> ComparisonBuffer::performComparison(const ResolvedFold
                                                                      fpCfg.compareVar,
                                                                      fileTimeTolerance_,
                                                                      fpCfg.ignoreTimeShiftMinutes);
+    std::vector<FolderPair*> clashingFolders;
     //PERF_START;
     MergeSides::execute(*folderContL, *folderContR,
-                        namesClashIfOnlyCaseDiffers(!getNativeItemPath(fp.folderPathLeft ).empty() ||
-                                                    !getNativeItemPath(fp.folderPathRight).empty()), failedReadsL, failedReadsR,
-                        output.ref(), undefinedFiles, undefinedSymlinks);
+                        namesClashIfOnlyCaseDiffers(fp.folderPathLeft, fp.folderPathRight), failedReadsL, failedReadsR,
+                        output.ref(), undefinedFiles, undefinedSymlinks, clashingFolders);
     //PERF_STOP;
 
     //##################### in/exclude rows according to filtering #####################
     //NOTE: we need to finish de-activating rows BEFORE binary comparison is run so that it can skip them!
+
+    beginFilterClashingFolders(clashingFolders);
 
     //attention: some excluded directories are still in the comparison result! (see include filter handling!)
     if (!fpCfg.filter.nameFilter.ref().isNull())
@@ -1169,9 +1217,22 @@ SharedRef<BaseFolderPair> ComparisonBuffer::performComparison(const ResolvedFold
     //apply soft filtering (hard filter already applied during traversal!)
     addSoftFiltering(output.ref(), fpCfg.filter.timeSizeFilter);
 
+    endFilterClashingFolders(output.ref(), clashingFolders);
+
     //##################################################################################
     return output;
 }
+}
+
+
+bool fff::namesClashIfOnlyCaseDiffers(const AbstractPath& folderPathL, const AbstractPath& folderPathR)
+{
+#if defined ZEN_WIN || defined ZEN_MAC
+    return !getNativeItemPath(folderPathL).empty() ||
+           !getNativeItemPath(folderPathR).empty();
+#else
+    return false;
+#endif
 }
 
 

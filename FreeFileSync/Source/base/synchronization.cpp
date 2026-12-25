@@ -8,6 +8,7 @@
 #include <tuple>
 #include <zen/process_priority.h>
 #include "algorithm.h"
+#include "comparison.h"
 #include "db_file.h"
 #include "status_handler_impl.h"
 #include "versioning.h"
@@ -2572,6 +2573,12 @@ void fff::synchronize(const std::chrono::system_clock::time_point& syncStartTime
         //=> avoid redundant errors in checkBaseFolderStatus() if base folder existence test failed during comparison
         if (getCUD(folderPairStat) == 0 && !folderPairCfg.saveSyncDB)
         {
+            //change of this fork: don't skip conflicts silently, e.g. names that differ only in case, in a mirror job that is in sync otherwise
+            if (folderPairStat.conflictCount() > 0 &&
+                namesClashIfOnlyCaseDiffers(baseFolder.getAbstractPath<SelectSide::left >(),
+                                            baseFolder.getAbstractPath<SelectSide::right>()))
+                checkUnresolvedConflicts.emplace_back(&baseFolder, folderPairStat.conflictCount(), folderPairStat.getConflictsPreview());
+
             skipFolderPair[folderIndex] = true;
             continue;
         }
