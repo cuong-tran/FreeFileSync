@@ -4,12 +4,19 @@
 // closes the window like a user does (WM_CLOSE) and waits for the app to end. Fails if
 //   - the app ends before it shows that window, or by itself afterwards, or not at all after its window was closed,
 //   - another window of the app is titled like an error or warning, or is a message box,
-//   - it ends with another exit code than 0.
+//   - it ends with another exit code than 0 (or --exit-code).
 //
-// usage: windows-start-check.exe [--timeout <seconds>] [--screenshot <file prefix>] [--command <menu item>] [--no-window] <title regex> <app.exe> [<argument>...]
+// usage: windows-start-check.exe [--timeout <seconds>] [--screenshot <file prefix>] [--command <menu item> [--minimize]] [--switch-theme]
+//                                [--no-window [--message-box] [--exit-code <n>] [--invisible-session]] <title regex> <app.exe> [<argument>...]
 //   --screenshot: <prefix>-screen.png (the whole screen) and <prefix>-window<n>.png (each window of the app)
 //   --command:    a menu item (regex for its text): choose it, and expect a dialog, which is closed again before the main window
+//   --minimize:   minimize and restore that dialog: the main window has to follow
+//   --switch-theme: switch Windows from light to dark apps while the app runs (registry value AppsUseLightTheme, restored afterwards: throwaway
+//                 machines only): the main window must look the same; <prefix>-switched-window1.png
 //   --no-window:  a batch run: no window is expected; wait until the app ends (the title regex is ignored); a message box still fails
+//   --message-box: the app has to show one, e.g. about an error at the start; it is closed, and the app has to end then
+//   --exit-code:  the app has to end with this code
+//   --invisible-session: start the app in a window station that nobody can see, as Task Scheduler does ("run whether user is logged on or not")
 
 #include <algorithm>
 #include <cstdint>
@@ -175,6 +182,62 @@ bool savePng(const std::wstring& path, HBITMAP bitmap, HDC hdc, int width, int h
 }
 
 
+bool switchTheme(DWORD appsUseLightTheme, DWORD* oldValue)
+{
+    HKEY key = nullptr;
+    if (::RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+        return false;
+    if (oldValue)
+    {
+        DWORD size = sizeof(*oldValue);
+        if (::RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, nullptr, reinterpret_cast<BYTE*>(oldValue), &size) != ERROR_SUCCESS)
+            *oldValue = 1; //default
+    }
+    const bool ok = ::RegSetValueExW(key, L"AppsUseLightTheme", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&appsUseLightTheme), sizeof(appsUseLightTheme)) == ERROR_SUCCESS;
+    ::RegCloseKey(key);
+    ::SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"), SMTO_ABORTIFHUNG, 3000, nullptr); //as Windows does
+    return ok;
+}
+
+
+std::vector<COLORREF> getPixels(HWND hwnd) //every 4th pixel in each direction
+{
+    RECT rect = {};
+    ::GetWindowRect(hwnd, &rect);
+    const HDC screen = ::GetDC(nullptr);
+    const HDC memory = ::CreateCompatibleDC(screen);
+    const HBITMAP bitmap = ::CreateCompatibleBitmap(screen, rect.right - rect.left, rect.bottom - rect.top);
+    const HGDIOBJ old = ::SelectObject(memory, bitmap);
+    ::PrintWindow(hwnd, memory, 2 /*PW_RENDERFULLCONTENT*/);
+    std::vector<COLORREF> pixels;
+    for (int y = 0; y < rect.bottom - rect.top; y += 4)
+        for (int x = 0; x < rect.right - rect.left; x += 4)
+            pixels.push_back(::GetPixel(memory, x, y));
+    ::SelectObject(memory, old);
+    ::DeleteObject(bitmap);
+    ::DeleteDC(memory);
+    ::ReleaseDC(nullptr, screen);
+    return pixels;
+}
+
+
+bool createInvisibleSession(std::wstring& desktopPath) //handles stay open until the end of this program
+{
+    const HWINSTA stationOld = ::GetProcessWindowStation();
+    const HWINSTA station = ::CreateWindowStationW(nullptr, 0, GENERIC_ALL, nullptr);
+    if (!station || !::SetProcessWindowStation(station))
+        return false;
+    const HDESK desktop = ::CreateDesktopW(L"default", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    ::SetProcessWindowStation(stationOld);
+
+    wchar_t name[300] = {};
+    if (!desktop || !::GetUserObjectInformationW(station, UOI_NAME, name, sizeof(name), nullptr))
+        return false;
+    desktopPath = std::wstring(name) + L"\\default";
+    return true;
+}
+
+
 void takeScreenshot(const std::wstring& path, HWND hwnd /*null: the whole screen*/)
 {
     int x = ::GetSystemMetrics(SM_XVIRTUALSCREEN), y = ::GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -208,7 +271,8 @@ int wmain(int argc, wchar_t* argv[])
     ::SetProcessDPIAware(); //real pixels in screenshots
 
     int timeoutSec = 60;
-    bool expectWindow = true;
+    bool expectWindow = true, minimize = false, themeSwitch = false, invisibleSession = false, expectMessageBox = false;
+    DWORD exitCodeExpected = 0;
     std::wstring screenshot, command;
     int i = 1;
     for (; i < argc && argv[i][0] == L'-'; ++i)
@@ -220,11 +284,21 @@ int wmain(int argc, wchar_t* argv[])
             command = argv[++i];
         else if (opt == L"--no-window")
             expectWindow = false;
+        else if (opt == L"--exit-code" && i + 1 < argc)
+            exitCodeExpected = static_cast<DWORD>(::_wtoi(argv[++i]));
+        else if (opt == L"--message-box")
+            expectMessageBox = true;
+        else if (opt == L"--invisible-session")
+            invisibleSession = true;
+        else if (opt == L"--minimize")
+            minimize = true;
+        else if (opt == L"--switch-theme")
+            themeSwitch = true;
         else
             break;
     if (argc - i < 2)
     {
-        std::printf("usage: windows-start-check.exe [--timeout <seconds>] [--screenshot <file prefix>] [--command <menu item>] [--no-window] <title regex> <app.exe> [<argument>...]\n");
+        std::printf("usage: windows-start-check.exe [<option>...] <title regex> <app.exe> [<argument>...]\n");
         return 2;
     }
     const std::wregex titleRegex(argv[i++]);
@@ -235,9 +309,21 @@ int wmain(int argc, wchar_t* argv[])
 
     STARTUPINFOW startupInfo = {};
     startupInfo.cb = sizeof(startupInfo);
+    std::wstring desktopPath;
+    if (invisibleSession)
+    {
+        if (!createInvisibleSession(desktopPath))
+        {
+            std::printf("FAILED: cannot create a window station, error %lu\n", ::GetLastError());
+            return 1;
+        }
+        startupInfo.lpDesktop = desktopPath.data();
+    }
     PROCESS_INFORMATION process = {};
     std::printf("== %s\n", toUtf8(cmdLine).c_str());
-    //DETACHED_PROCESS: like a start from Explorer, no console to write errors to => message box, which this check sees
+    //like a start from File Explorer: neither the app nor its parent process has a console to write errors to => message box, which this check sees
+    if (::GetFileType(::GetStdHandle(STD_OUTPUT_HANDLE)) != FILE_TYPE_CHAR) //our own output goes into a pipe or file, as in CI
+        ::FreeConsole();
     if (!::CreateProcessW(exePath.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS, nullptr, nullptr, &startupInfo, &process))
     {
         std::printf("FAILED: cannot start the app, error %lu\n", ::GetLastError());
@@ -283,6 +369,7 @@ int wmain(int argc, wchar_t* argv[])
     };
 
     HWND mainWindow = nullptr;
+    bool messageBoxSeen = false;
     for (int poll = 0;; ++poll)
     {
         const bool ended = ::WaitForSingleObject(process.hProcess, 250) == WAIT_OBJECT_0;
@@ -293,8 +380,21 @@ int wmain(int argc, wchar_t* argv[])
             return fail("the app ended before it showed its window, exit code " + exitCodeText());
         }
         const std::vector<Window> windows = getWindows(process.dwProcessId);
-        if (std::any_of(windows.begin(), windows.end(), looksLikeError))
-            return fail("the app shows an error");
+        if (const auto it = std::find_if(windows.begin(), windows.end(), looksLikeError); it != windows.end())
+        {
+            if (!expectMessageBox)
+                return fail("the app shows an error");
+            if (!messageBoxSeen)
+            {
+                messageBoxSeen = true;
+                ::Sleep(500);
+                std::printf("   message box:\n");
+                listWindows(windows);
+                printMessageText(it->hwnd);
+                shoot(windows);
+            }
+            ::PostMessageW(it->hwnd, WM_CLOSE, 0, 0);
+        }
         if (expectWindow)
             for (const Window& win : windows)
                 if (std::regex_search(win.title, titleRegex))
@@ -342,6 +442,53 @@ int wmain(int argc, wchar_t* argv[])
         shoot(windows);
         if (std::any_of(windows.begin(), windows.end(), hasErrorTitle))
             return fail("an error instead of the dialog");
+
+        if (minimize)
+        {
+            const auto itDialog = std::find_if(windows.begin(), windows.end(), [&](const Window& win) { return win.hwnd != mainWindow; });
+            if (itDialog == windows.end())
+                return fail("no dialog to minimize");
+            const HWND dialog = itDialog->hwnd;
+            auto waitForIconic = [&](bool iconic)
+            {
+                for (int poll = 0; poll < 40 && (::IsIconic(mainWindow) != 0) != iconic; ++poll)
+                    ::Sleep(250);
+                return (::IsIconic(mainWindow) != 0) == iconic;
+            };
+            ::PostMessageW(dialog, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+            if (!waitForIconic(true))
+                return fail("the main window is not minimized with the dialog");
+            ::PostMessageW(dialog, WM_SYSCOMMAND, SC_RESTORE, 0);
+            if (!waitForIconic(false))
+                return fail("the main window is not restored with the dialog");
+            std::printf("   minimized and restored with the dialog\n");
+            ::Sleep(1000);
+            windows = getWindows(process.dwProcessId);
+        }
+        if (themeSwitch)
+        {
+            const std::vector<COLORREF> before = getPixels(mainWindow);
+            DWORD oldValue = 1;
+            const bool switched = switchTheme(0, &oldValue);
+            ::Sleep(3000);
+            ::RedrawWindow(mainWindow, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+            ::Sleep(1000);
+            const std::vector<COLORREF> after = getPixels(mainWindow);
+            if (!screenshot.empty())
+                takeScreenshot(screenshot + L"-switched-window1.png", mainWindow);
+            switchTheme(oldValue, nullptr);
+            if (!switched || oldValue != 1)
+                return fail("cannot switch Windows from light to dark");
+
+            size_t changed = before.size() == after.size() ? 0 : before.size();
+            if (changed == 0)
+                for (size_t n = 0; n < before.size(); ++n)
+                    changed += before[n] != after[n];
+            const double percent = before.empty() ? 100 : 100.0 * static_cast<double>(changed) / static_cast<double>(before.size());
+            std::printf("   Windows switched to dark: %.1f%% of the main window's pixels changed\n", percent);
+            if (percent > 5) //e.g. a caret, a focus rectangle
+                return fail("the app mixes light and dark");
+        }
         if (!command.empty())
         {
             for (int poll = 0; poll < 40 && windows.size() > 1; ++poll)
@@ -364,8 +511,10 @@ int wmain(int argc, wchar_t* argv[])
 
     DWORD exitCode = 0;
     ::GetExitCodeProcess(process.hProcess, &exitCode);
-    if (exitCode != 0)
-        return fail("exit code " + exitCodeText());
+    if (expectMessageBox && !messageBoxSeen)
+        return fail("the app ended without a message box, exit code " + exitCodeText());
+    if (exitCode != exitCodeExpected)
+        return fail("exit code " + exitCodeText() + ", expected " + std::to_string(exitCodeExpected));
     std::printf("ok\n");
     return 0;
 }

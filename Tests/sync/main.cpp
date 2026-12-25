@@ -97,6 +97,7 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
             cfg.welcomeDialogLastVersion = fff::ffsVersion;
             cfg.lastUpdateCheck = std::time(nullptr);
             cfg.lastOnlineVersion = fff::ffsVersion;
+            cfg.confirmDlgs.confirmSyncStart = false; //check-windows-apps.sh starts a synchronization with a menu command
             if (argv[1] == "--write-global")
                 cfg.crashReports = false; //no first-start notice in a crash reporting build, and nothing sent
             fff::writeConfig(cfg, Zstring(argv[2])); //throw FileError
