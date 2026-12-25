@@ -1,5 +1,5 @@
 // A file system in memory that behaves like a Unix server reached over SFTP: case-sensitive names that may contain anything but '/' (also
-// '\\' and ':'), ".." in a path leads to the parent folder, no symlinks, no recycle bin, file IDs that survive renaming. Path phrase
+// '\\' and ':'), ".." in a path leads to the parent folder, symlinks (listed and deleted, but not followed), no recycle bin, file IDs that survive renaming. Path phrase
 // "mem:<server>/<folder>", which test_concrete.cpp adds to fff::createAbstractPath(): the engine uses it like any other file system.
 #pragma once
 
@@ -16,7 +16,8 @@ namespace synctest
 struct MemItem
 {
     bool        isFolder = false;
-    std::string content;     //files only
+    bool        isSymlink = false;
+    std::string content;     //files only; symlink: target
     time_t      modTime = 0; //
     uint64_t    fileId = 0;
     std::map<std::string /*name, exact*/, MemItem> children; //folders only
@@ -30,6 +31,7 @@ public:
     //names of the parent folders and of the item: as they are, with any character; missing parent folders are created
     void makeFile  (const std::vector<std::string>& path, const std::string& content, time_t modTime);
     void makeFolder(const std::vector<std::string>& path);
+    void makeSymlink(const std::vector<std::string>& path, const std::string& target, time_t modTime);
     void remove    (const std::vector<std::string>& path);
     void rename    (const std::vector<std::string>& path, const std::string& newName);
 

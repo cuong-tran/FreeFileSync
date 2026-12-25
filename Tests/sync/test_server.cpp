@@ -1,6 +1,8 @@
 // A case-sensitive server on one side (memory_fs.h), a local folder on the other
 
 #include <zen/build_info.h>
+#include <zen/process_exec.h>
+#include <zen/scope_guard.h>
 #ifdef ZEN_WIN
     #include <zen/win.h>
 #endif
@@ -39,6 +41,29 @@ using ServerItems = std::map<std::string, std::string>;
     } while (false)
 
 
+//the twins must be reported before the synchronization, by name, and nothing else
+void checkTwinsReported(const char* file, int line, const RunResult& res, const std::vector<std::string>& twins)
+{
+    ++checkCount;
+    std::vector<std::string> conflictWarnings;
+    for (const std::string& msg : res.warnings)
+        if (contains(msg, "unresolved conflicts"))
+            conflictWarnings.push_back(msg);
+
+    //upstream's rule for all conflicts: a folder pair with nothing else to do is skipped without this warning, except if it saves a database (two-way, update)
+    const bool otherItemsToSync = std::any_of(res.ops.begin(), res.ops.end(), [](const auto& op) { return op.first != SO_UNRESOLVED_CONFLICT && op.first != SO_DO_NOTHING && op.first != SO_EQUAL; });
+    const bool warningExpected = !twins.empty() && (otherItemsToSync || res.syncVar != SyncVariant::mirror);
+
+    bool success = res.conflicts == static_cast<int>(twins.size()) && conflictWarnings.size() == (warningExpected ? 1 : 0);
+    for (const std::string& name : twins)
+        if (success && warningExpected)
+            success = contains(conflictWarnings[0], "The name \"" + name + "\" is used by more than one item in the folder.");
+    if (!success)
+        reportFailure(file, line, "case twins not reported as expected, conflicts: " + std::to_string(res.conflicts) + '\n' + res.toString());
+}
+#define CHECK_TWINS_REPORTED(res, ...) checkTwinsReported(__FILE__, __LINE__, res, caseTwinsClash ? std::vector<std::string> __VA_ARGS__ : std::vector<std::string>{})
+
+
 TEST_CASE(syncServerCaseTwinFolders) //different files in both folders
 {
     const auto server = getMemServer("twinFolders");
@@ -68,8 +93,9 @@ TEST_CASE(syncServerCaseTwinFolders) //different files in both folders
         CHECK_NO_ERRORS(res);
         CHECK_TREES_EQUAL(readTree(local), expected);
         CHECK_SERVER(server, serverBefore); //nothing moved or deleted
+        CHECK_TWINS_REPORTED(res, {"Docs", "docs"}); //not their content
         if (caseTwinsClash)
-            CHECK(!res.allEqual); //shown as conflict: "The name "Docs" is used by more than one item in the folder."
+            CHECK(!res.allEqual);
     }
 }
 
@@ -84,7 +110,9 @@ TEST_CASE(syncServerCaseTwinFoldersSameFile) //a file with the same name in both
     makeFolder(local, "");
     for (int i = 0; i < 2; ++i)
     {
-        CHECK_NO_ERRORS(runSync({.left = "mem:twinSameFile", .right = local, .syncVar = SyncVariant::twoWay}));
+        const RunResult res = runSync({.left = "mem:twinSameFile", .right = local, .syncVar = SyncVariant::twoWay});
+        CHECK_NO_ERRORS(res);
+        CHECK_TWINS_REPORTED(res, {"Docs", "docs"});
         CHECK_EQUAL(readTree(local).size(), static_cast<size_t>(caseTwinsClash ? 0 : 4));
         CHECK_SERVER(server, serverBefore);
     }
@@ -104,7 +132,9 @@ TEST_CASE(syncServerCaseTwinOfMatchedFolder) //"docs" is in sync, "Docs" comes l
     const ServerItems serverBefore = server->list();
     for (const SyncVariant variant : {SyncVariant::twoWay, SyncVariant::mirror, SyncVariant::twoWay})
     {
-        CHECK_NO_ERRORS(runSync({.left = "mem:twinMatched", .right = local, .syncVar = variant}));
+        const RunResult res = runSync({.left = "mem:twinMatched", .right = local, .syncVar = variant});
+        CHECK_NO_ERRORS(res);
+        CHECK_TWINS_REPORTED(res, {"Docs"});
         Tree expected
         {
             {"docs",         {Entry::Type::folder}}, //the exact match is synchronized as always
@@ -139,7 +169,9 @@ TEST_CASE(syncServerCaseTwinsNoExactMatch) //server: "docs" and "DOCS", local: "
             SyncCfg cfg{.left = "mem:twinNoMatch", .right = local, .syncVar = variant};
             if (toServer)
                 std::swap(cfg.left, cfg.right);
-            CHECK_NO_ERRORS(runSync(cfg));
+            const RunResult res = runSync(cfg);
+            CHECK_NO_ERRORS(res);
+            CHECK_TWINS_REPORTED(res, {"docs", "DOCS", "Docs"});
             CHECK_TREES_EQUAL(readTree(local), localBefore);
             CHECK_SERVER(server, serverBefore);
         }
@@ -162,7 +194,9 @@ TEST_CASE(syncServerCaseTwinFilesVersioning) //both would be saved under the sam
 
     for (int i = 0; i < 2; ++i)
     {
-        CHECK_NO_ERRORS(runSync({.left = local, .right = "mem:twinFiles", .deletion = DeletionVariant::versioning, .versioningFolder = versions}));
+        const RunResult res = runSync({.left = local, .right = "mem:twinFiles", .deletion = DeletionVariant::versioning, .versioningFolder = versions});
+        CHECK_NO_ERRORS(res);
+        CHECK_TWINS_REPORTED(res, {"A.txt", "a.txt", "X.txt", "x.txt"});
 
         ServerItems expectedServer;
         Tree expectedVersions
@@ -198,10 +232,180 @@ TEST_CASE(syncServerCaseTwinsBelowNewFolder) //on one side only: another code pa
     {
         const RunResult res = runSync({.left = "mem:twinNested", .right = local, .syncVar = SyncVariant::twoWay});
         CHECK_NO_ERRORS(res);
-        CHECK_EQUAL(readTree(local).size(), static_cast<size_t>(caseTwinsClash ? 2 : 8)); //"new", "new/ok.txt"
-        CHECK_EQUAL(readFile(itemPath(local, "new/ok.txt")), std::string("ok"));
+        CHECK_TWINS_REPORTED(res, {"Docs", "docs", "File", "file"});
+        Tree expected
+        {
+            {"new",        {Entry::Type::folder}},
+            {"new/ok.txt", {Entry::Type::file, "ok", t0}},
+        };
+        if (!caseTwinsClash)
+        {
+            expected["new/Docs"]       = expected["new/docs"] = {Entry::Type::folder};
+            expected["new/Docs/1.txt"] = {Entry::Type::file, "1", t0};
+            expected["new/docs/2.txt"] = {Entry::Type::file, "2", t0};
+            expected["new/File"]       = {Entry::Type::file, "upper", t0};
+            expected["new/file"]       = {Entry::Type::file, "lower", t0};
+        }
+        CHECK_TREES_EQUAL(readTree(local), expected);
         CHECK_SERVER(server, serverBefore);
     }
+}
+
+
+//a rename on the server creates a twin: the old name is an ordinary deletion, so the user must be told about the new one
+TEST_CASE(syncServerRenameCreatesCaseTwin)
+{
+    for (const bool stopOnError : {false, true})
+    {
+        const std::string id = stopOnError ? "twinRename1" : "twinRename0";
+        const auto server = getMemServer(id);
+        server->makeFile({"A.txt"}, "content of A", t0);
+        server->makeFile({"b.txt"}, "content of b", t0);
+        server->makeFile({"c.txt"}, "old", t0);
+        const Zstring local = appendPath(testDir, utfTo<Zstring>(id));
+        makeFolder(local, "");
+        SyncCfg cfg{.left = Zstr("mem:") + utfTo<Zstring>(id), .right = local, .syncVar = SyncVariant::twoWay};
+        CHECK_NO_ERRORS(runSync(cfg));
+        const Tree localBefore = readTree(local);
+        CHECK_EQUAL(localBefore.size(), static_cast<size_t>(3));
+
+        server->rename({"b.txt"}, "a.txt");
+        server->makeFile({"c.txt"}, "new", t0 + TIME_STEP);
+        const ServerItems serverBefore = server->list();
+
+        cfg.stopOnError = stopOnError;
+        const RunResult res = runSync(cfg);
+        CHECK_NO_ERRORS(res);
+        CHECK_TWINS_REPORTED(res, {"a.txt"});
+        CHECK_EQUAL(res.stopped, stopOnError && caseTwinsClash);
+        CHECK_SERVER(server, serverBefore);
+        if (res.stopped) //before anything was changed
+            CHECK_TREES_EQUAL(readTree(local), localBefore);
+        else
+        {
+            Tree expected
+            {
+                {"A.txt", {Entry::Type::file, "content of A", t0}},
+                {"c.txt", {Entry::Type::file, "new", t0 + TIME_STEP}},
+            };
+            if (!caseTwinsClash)
+                expected["a.txt"] = {Entry::Type::file, "content of b", t0};
+            CHECK_TREES_EQUAL(readTree(local), expected);
+        }
+    }
+}
+
+
+//a file, a symlink and a folder with names that differ only in case
+TEST_CASE(syncServerCaseTwinsOfDifferentTypes)
+{
+    const auto server = getMemServer("twinTypes");
+    server->makeFile   ({"A.txt"}, "content of A", t0);
+    server->makeSymlink({"a.txt"}, "target", t0);
+    server->makeFile   ({"Data", "x"}, "x", t0);
+    server->makeFile   ({"data"}, "a file", t0);
+    server->makeFile   ({"gone", "Item"}, "item", t0); //below a folder that is on one side only
+    server->makeFile   ({"gone", "item", "y"}, "y", t0);
+    const ServerItems serverBefore = server->list();
+    const Zstring local    = appendPath(testDir, "local");
+    const Zstring versions = appendPath(testDir, "versions");
+    makeFolder(local, "");
+    makeFolder(versions, "");
+    if (!caseTwinsClash)
+        return; //links can't be copied from this server: nothing to compare with
+
+    const RunResult res = runSync({.left = local, .right = "mem:twinTypes", .handleSymlinks = SymLinkHandling::asLink, .deletion = DeletionVariant::versioning, .versioningFolder = versions});
+    CHECK_NO_ERRORS(res);
+    CHECK_TWINS_REPORTED(res, {"A.txt", "a.txt", "Data", "data", "Item", "item"});
+    CHECK_SERVER(server, serverBefore);
+    CHECK(readTree(versions).empty());
+
+    const RunResult res2 = runSync({.left = "mem:twinTypes", .right = local, .handleSymlinks = SymLinkHandling::asLink});
+    CHECK_NO_ERRORS(res2);
+    CHECK_TWINS_REPORTED(res2, {"A.txt", "a.txt", "Data", "data", "Item", "item"});
+    CHECK_TREES_EQUAL(readTree(local), (Tree{{"gone", {Entry::Type::folder}}}));
+}
+
+
+//a file on one side, a folder with the same name on the other: no twins, but a change of type, synchronized as always
+TEST_CASE(syncServerTypeChange)
+{
+    const auto server = getMemServer("typeChange");
+    server->makeFile({"item", "x"}, "x", t0);
+    const Zstring local = appendPath(testDir, "local");
+    makeFile(local, "item", "a file", t0);
+    const RunResult res = runSync({.left = "mem:typeChange", .right = local});
+    CHECK_NO_ERRORS(res);
+    CHECK_TWINS_REPORTED(res, {});
+    CHECK_TREES_EQUAL(readTree(local), (Tree{{"item", {Entry::Type::folder}}, {"item/x", {Entry::Type::file, "x", t0}}}));
+}
+
+
+//names that differ in case, and one that also differs in its Unicode normal form
+TEST_CASE(syncServerCaseAndUnicodeTwins)
+{
+    const std::string nfcLower = "caf\xc3\xa9", nfdLower = "cafe\xcc\x81", nfcUpper = "CAF\xc3\x89"; //"café", "café", "CAFÉ"
+    const auto server = getMemServer("twinUnicode");
+    server->makeFile({nfcLower}, "1", t0);
+    server->makeFile({nfdLower}, "2", t0);
+    server->makeFile({nfcUpper}, "3", t0);
+    server->makeFile({"ok"},     "ok", t0);
+    const ServerItems serverBefore = server->list();
+    const Zstring local = appendPath(testDir, "local");
+    makeFolder(local, "");
+    for (int i = 0; i < 2; ++i)
+    {
+        const RunResult res = runSync({.left = "mem:twinUnicode", .right = local, .syncVar = SyncVariant::twoWay});
+        CHECK_NO_ERRORS(res);
+        CHECK_EQUAL(res.conflicts, caseTwinsClash ? 3 : 0); //Linux: inactive rows, as in upstream's FreeFileSync
+        CHECK_EQUAL(std::any_of(res.warnings.begin(), res.warnings.end(), [&](const std::string& msg) { return contains(msg, "The name \"" + nfcUpper + "\" is used by more than one item"); }), caseTwinsClash);
+        CHECK_EQUAL(readTree(local).size(), static_cast<size_t>(caseTwinsClash ? 1 : 2)); //Linux: upstream's conflict for the first two only
+        CHECK_SERVER(server, serverBefore);
+    }
+}
+
+
+//two exact pairs side by side stay matched. A local folder that can hold both: Linux; Windows: a folder with the attribute "case-sensitive"
+TEST_CASE(syncServerExactPairs)
+{
+    const Zstring local = appendPath(testDir, "local");
+    makeFolder(local, "");
+#if defined ZEN_WIN
+    if (wineLacks("case-sensitive folders (fsutil file setCaseSensitiveInfo)"))
+        return;
+    try { runShell("fsutil file setCaseSensitiveInfo " + escapeCommandArg(local) + " enable"); } //throw SysError
+    catch (const SysError& e)
+    {
+        std::cout << "   SKIPPED: no case-sensitive folders on this Windows: " << utfTo<std::string>(e.toString()) << std::endl;
+        return;
+    }
+#elif defined ZEN_MAC
+    const Zstring image = appendPath(testDir, "volume.dmg");
+    runShell("hdiutil create -size 20m -fs 'Case-sensitive APFS' -volname ffscasetest " + escapeCommandArg(image)); //throw SysError
+    runShell("hdiutil attach -nobrowse -mountpoint " + escapeCommandArg(local) + ' ' + escapeCommandArg(image));
+    ZEN_ON_SCOPE_EXIT(try { runShell("hdiutil detach -force " + escapeCommandArg(local)); } catch (const SysError& e) { reportFailure(__FILE__, __LINE__, utfTo<std::string>(e.toString())); });
+#endif
+    const Zstring base = appendPath(local, "base");
+    const auto server = getMemServer("exactPairs");
+    for (const std::string folder : {"Docs", "docs"})
+    {
+        server->makeFile({folder, "file.txt"}, "in " + folder, t0);
+        server->makeFile({folder + ".txt"}, "file " + folder, t0);
+        makeFile(base, folder + "/file.txt", "in " + folder, t0);
+        makeFile(base, folder + ".txt", "file " + folder, t0);
+    }
+    const SyncCfg cfg{.left = "mem:exactPairs", .right = base, .syncVar = SyncVariant::twoWay};
+    CHECK(compareOnly(cfg).allEqual);
+    CHECK_NO_ERRORS(runSync(cfg));
+
+    server->makeFile({"docs", "file.txt"}, "changed", t0 + TIME_STEP);
+    const RunResult res = runSync(cfg);
+    CHECK_NO_ERRORS(res);
+    CHECK_TWINS_REPORTED(res, {});
+    CHECK_EQUAL(res.plan.size(), static_cast<size_t>(1));
+    CHECK_EQUAL(readFile(itemPath(base, "docs/file.txt")), std::string("changed"));
+    CHECK_EQUAL(readFile(itemPath(base, "Docs/file.txt")), std::string("in Docs"));
+    CHECK(compareOnly(cfg).allEqual);
 }
 
 

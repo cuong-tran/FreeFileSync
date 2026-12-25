@@ -47,7 +47,9 @@ const char* opName(SyncOperation op)
 class RecordingCallback : public ProcessCallback
 {
 public:
-    RecordingCallback(RunResult& result, size_t autoRetryCount) : result_(result), autoRetryCount_(autoRetryCount) {}
+    RecordingCallback(RunResult& result, const SyncCfg& cfg) : result_(result), autoRetryCount_(cfg.autoRetryCount), stopOnError_(cfg.stopOnError) {}
+
+    struct Stopped {}; //thrown through the engine, like CancelProcess
 
     void initNewPhase(int itemsTotal, int64_t bytesTotal, ProcessPhase phaseId) override {}
     void updateDataProcessed(int itemsDelta, int64_t bytesDelta) override {}
@@ -70,7 +72,12 @@ public:
         }
     }
 
-    void reportWarning(const std::wstring& msg, bool& warningActive) override { result_.warnings.push_back(toUtf8(msg)); }
+    void reportWarning(const std::wstring& msg, bool& warningActive) override
+    {
+        result_.warnings.push_back(toUtf8(msg));
+        if (stopOnError_ && warningActive)
+            throw Stopped();
+    }
 
     Response reportError(const ErrorInfo& errorInfo) override
     {
@@ -80,6 +87,8 @@ public:
             return ProcessCallback::retry;
         }
         result_.errors.push_back(toUtf8(errorInfo.msg));
+        if (stopOnError_)
+            throw Stopped();
         return ProcessCallback::ignore; //like a batch job with "ignore errors": the sync continues
     }
 
@@ -88,6 +97,7 @@ public:
 private:
     RunResult& result_;
     const size_t autoRetryCount_;
+    const bool stopOnError_;
 };
 
 
@@ -137,34 +147,39 @@ void recordPlan(FolderComparison& folderCmp, RunResult& result)
 RunResult runEngine(const SyncCfg& cfg, bool doSync)
 {
     RunResult result;
-    RecordingCallback callback(result, cfg.autoRetryCount);
+    result.syncVar = cfg.syncVar;
+    RecordingCallback callback(result, cfg);
     (void)fetchExtraLog(); //start empty
 
     const MainConfiguration mainCfg = toMainCfg(cfg);
     WarningDialogs warnings; //all warnings on: they end up in result.warnings
     std::unique_ptr<LockHolder> dirLocks;
 
-    FolderComparison folderCmp = compare(warnings,
-                                         2 /*fileTimeTolerance: GlobalConfig's default*/,
-                                         {} /*requestPassword*/,
-                                         false /*runWithBackgroundPriority*/,
-                                         true  /*createDirLocks*/,
-                                         dirLocks,
-                                         extractCompareCfg(mainCfg),
-                                         callback);
-    recordPlan(folderCmp, result);
+    try
+    {
+        FolderComparison folderCmp = compare(warnings,
+                                             2 /*fileTimeTolerance: GlobalConfig's default*/,
+                                             {} /*requestPassword*/,
+                                             false /*runWithBackgroundPriority*/,
+                                             true  /*createDirLocks*/,
+                                             dirLocks,
+                                             extractCompareCfg(mainCfg),
+                                             callback);
+        recordPlan(folderCmp, result);
 
-    if (doSync && !folderCmp.empty())
-        synchronize(std::chrono::system_clock::now(),
-                    cfg.verifyCopiedFiles,
-                    false /*copyLockedFiles*/,
-                    cfg.copyPermissions,
-                    true  /*failSafeFileCopy*/,
-                    false /*runWithBackgroundPriority*/,
-                    extractSyncCfg(mainCfg),
-                    folderCmp,
-                    warnings,
-                    callback);
+        if (doSync && !folderCmp.empty())
+            synchronize(std::chrono::system_clock::now(),
+                        cfg.verifyCopiedFiles,
+                        false /*copyLockedFiles*/,
+                        cfg.copyPermissions,
+                        true  /*failSafeFileCopy*/,
+                        false /*runWithBackgroundPriority*/,
+                        extractSyncCfg(mainCfg),
+                        folderCmp,
+                        warnings,
+                        callback);
+    }
+    catch (const RecordingCallback::Stopped&) { result.stopped = true; }
 
     for (const LogEntry& entry : fetchExtraLog()) //like BatchStatusHandler::prepareResult(), GuiStatusHandler...
         result.extraErrors.push_back(utfTo<std::string>(entry.message));

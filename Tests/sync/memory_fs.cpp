@@ -59,11 +59,11 @@ private:
         return it->second;
     }
 
-    void removeItem(const AfsPath& path, bool isFolder) const //throw FileError
+    void removeItem(const AfsPath& path, bool isFolder, bool isSymlink = false) const //throw FileError
     {
         LockGuard dummy(server_->lock_);
         MemItem* const item = find(path);
-        if (!item || item->isFolder != isFolder)
+        if (!item || item->isFolder != isFolder || item->isSymlink != isSymlink)
             fail(L"cannot delete: not existing", path);
         if (!item->children.empty())
             fail(L"cannot delete: folder not empty", path);
@@ -95,7 +95,9 @@ private:
                 }
             }
             for (const auto& [name, item] : items)
-                if (!item.isFolder)
+                if (item.isSymlink)
+                    cb->onSymlink({utfTo<Zstring>(name), item.modTime}); //throw X
+                else if (!item.isFolder)
                     cb->onFile({utfTo<Zstring>(name), item.content.size(), item.modTime, item.fileId, false}); //throw X
                 else if (std::shared_ptr<TraverserCallback> cbSub = cb->onFolder({utfTo<Zstring>(name), false})) //throw X
                     todo.emplace_back(AfsPath(appendPath(folderPath.value, utfTo<Zstring>(name))), cbSub);
@@ -161,7 +163,7 @@ private:
     {
         LockGuard dummy(server_->lock_);
         const MemItem* item = find(path);
-        return item ? std::optional(item->isFolder ? ItemType::folder : ItemType::file) : std::nullopt;
+        return item ? std::optional(item->isSymlink ? ItemType::symlink : item->isFolder ? ItemType::folder : ItemType::file) : std::nullopt;
     }
     ItemType getItemType(const AfsPath& path) const override //throw FileError
     {
@@ -178,7 +180,7 @@ private:
         addItem(path, std::move(folder)); //throw FileError
     }
     void removeFilePlain   (const AfsPath& path) const override { removeItem(path, false); } //throw FileError
-    void removeSymlinkPlain(const AfsPath& path) const override { fail(L"no symlinks", path); }
+    void removeSymlinkPlain(const AfsPath& path) const override { removeItem(path, false, true /*isSymlink*/); } //throw FileError
     void removeFolderPlain (const AfsPath& path) const override { removeItem(path, true); } //throw FileError
     void removeFolderIfExistsRecursion(const AfsPath& path,
                                        const std::function<void(const std::wstring&)>& onFile,
@@ -210,7 +212,7 @@ private:
         return copyFileAsStream(pathFrom, attr, pathTo, notifyUnbufferedIO); //throw FileError, X; as FTP and SFTP do
     }
     void copyNewFolderForSameAfsType(const AfsPath&, const AbstractPath& pathTo, bool) const override { AFS::createFolderPlain(pathTo); } //throw FileError
-    void copySymlinkForSameAfsType(const AfsPath& path, const AbstractPath&, bool) const override { fail(L"no symlinks", path); }
+    void copySymlinkForSameAfsType(const AfsPath& path, const AbstractPath&, bool) const override { fail(L"symlink operation not supported", path); }
 
     //----------------------------------------------------------------------------------------------------------------
     std::wstring getDisplayPath(const AfsPath& path) const override { return utfTo<std::wstring>(getInitPathPhrase(path)); }
@@ -218,8 +220,8 @@ private:
     std::vector<Zstring> getPathPhraseAliases(const AfsPath& path) const override { return {getInitPathPhrase(path)}; }
     bool isNullFileSystem() const override { return false; }
     std::weak_ordering compareDeviceSameAfsType(const AbstractFileSystem& rhs) const override { return serverName_ <=> static_cast<const MemFileSystem&>(rhs).serverName_; }
-    AbstractPath getSymlinkResolvedPath(const AfsPath& path) const override { fail(L"no symlinks", path); }
-    bool equalSymlinkContentForSameAfsType(const AfsPath& path, const AbstractPath&) const override { fail(L"no symlinks", path); }
+    AbstractPath getSymlinkResolvedPath(const AfsPath& path) const override { fail(L"symlink operation not supported", path); }
+    bool equalSymlinkContentForSameAfsType(const AfsPath& path, const AbstractPath&) const override { fail(L"symlink operation not supported", path); }
     bool supportsPermissions(const AfsPath&) const override { return false; }
     FileIconHolder getFileIcon   (const AfsPath&, int) const override { return {}; }
     ImageHolder getThumbnailImage(const AfsPath&, int) const override { return {}; }
@@ -281,6 +283,16 @@ void MemServer::makeFile(const std::vector<std::string>& path, const std::string
 }
 
 
+void MemServer::makeSymlink(const std::vector<std::string>& path, const std::string& target, time_t modTime)
+{
+    std::lock_guard dummy(lock_);
+    MemItem& link = getOrCreateFolder(path, path.size() - 1).children[path.back()];
+    link.isSymlink = true;
+    link.content   = target;
+    link.modTime   = modTime;
+}
+
+
 void MemServer::makeFolder(const std::vector<std::string>& path)
 {
     std::lock_guard dummy(lock_);
@@ -315,7 +327,7 @@ std::map<std::string, std::string> MemServer::list() const
         for (const auto& [name, item] : folder.children)
             if (name != ".sync.ffs_db")
             {
-                output[prefix + name] = item.isFolder ? "<folder>" : item.content;
+                output[prefix + name] = item.isFolder ? "<folder>" : item.isSymlink ? "-> " + item.content : item.content;
                 recurse(item, prefix + name + '|');
             }
     };
