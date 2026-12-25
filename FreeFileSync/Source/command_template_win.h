@@ -27,8 +27,8 @@ struct CommandMacro
     - "%macro%" in quotes stays one quoted argument; quoted text that touches a macro becomes part of the same argument
     Refused, because a name could become part of a command or arrive changed: a macro
     - inside quotes with other text ("--file=%item_path%"), after a caret, or with cmd.exe's modifiers (%change_path:~0,3%)
-    - for another shell that reads its command line once more: cmd /c "..." (cmd.exe removes the outer quotes; "start" with a
-      script in quotes and "for /f" do the same internally), powershell without -File
+    - anywhere in a command with a program that reads its command line as a command once more: cmd, call, for, PowerShell without -File,
+      wscript, bash, ssh... (the list is in the .cpp), and "start", unless it starts a program (*.exe) or opens the item
     and the special folder macros of the official version (%csidl_Desktop%), which this build doesn't support yet                      */
 Zstring expandCommandTemplate(const Zstring& cmdTemplate, const std::vector<CommandMacro>& macros); //throw SysError
 }

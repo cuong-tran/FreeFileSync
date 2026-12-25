@@ -25,6 +25,7 @@
 
 #include <cstdlib>
 #include <ctime>
+#include <iostream>
 #include <random>
 #include <FreeFileSync/Source/afs/concrete.h>
 #include <FreeFileSync/Source/config.h>
@@ -50,6 +51,13 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
                 std::cout << "0123456789abcdef"[c >> 4] << "0123456789abcdef"[c & 15];
             std::cout << '\n';
         }
+        return 0;
+    }
+
+    if (argc == 2 && argv[1] == "--copy-input") //the same, as the right side of a pipe
+    {
+        for (std::string line; std::getline(std::cin, line);)
+            std::cout << line << '\n';
         return 0;
     }
 

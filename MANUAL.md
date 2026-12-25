@@ -148,13 +148,19 @@ Append `2` (e.g. `%local_path2%`) to refer to the item on the other side, or `s`
   - macOS: `opendiff %local_path% %local_path2%`
   - Linux: `kompare %local_path% %local_path2%`
 - **Reveal in Explorer:** `explorer.exe /select, %local_path% & exit 0`. The `exit 0` is there because Explorer doesn't return a success code.
-- **Open a console in the folder:** `start cmd.exe /k cd /D %parent_path%`
+- **Open a console in the folder:** `start "" /D %parent_path%`
 - **Copy the path:** `echo %item_path%| clip`
 - **Append to a list:** `echo %item_path% >> "%UserProfile%\Desktop\file_list.txt"`
 - **Quick Look on macOS:** `qlmanage -p %local_path%`
 - **Pass all selected files to a script:** `C:\my-script.cmd %local_paths%`
 
-In the Windows build of this repository, names of files are quoted automatically, so put the macros into the command without quotation marks of your own. A macro is refused where a file name could become part of a command: inside quotation marks with other text (`"--file=%item_path%"`), directly after `cmd /c`, after `start` with a script in quotation marks, in the brackets of `for /f`, and in PowerShell commands without `-File`. PowerShell reads its command once more and would run `$(…)` in a file name; use a script instead: `powershell -File C:\my-script.ps1 %item_path%`. The same can happen with other programs that run a text as a command, such as `bash -c` or `python -c`: FreeFileSync doesn't recognize those.
+In the Windows build of this repository, names of files are quoted automatically, so put the macros into the command without quotation marks of your own. A macro is refused inside quotation marks with other text (`"--file=%item_path%"`), and in every command that also contains a program which reads its command line as a command once more, because a file named `a&b.txt` or `$(b).txt` could then run `b`: `cmd`, `call`, `for`, PowerShell, `wscript`, `cscript`, `mshta`, `forfiles`, `runas`, `wt`, `bash`, `wsl`, `ssh` and the like. Alternatives:
+
+- **A batch script:** `C:\my-script.cmd %item_path%`, without `call` or `cmd /c`. In the script, read the name as `"%~1"`, always in quotation marks.
+- **A PowerShell script:** `powershell -File C:\my-script.ps1 %item_path%`. Only `-File` works, not `-Command`; options such as `-NoProfile` and `-ExecutionPolicy Bypass` go before it.
+- **`start`:** only with a program and its extension (`start "" notepad.exe %item_path%`), not with a script.
+
+FreeFileSync can't recognize every program that runs a text as code, such as `python -c`, `perl -e` or a tool's own `--exec` option: never pass the name of a file to one of these in such a place.
 
 ## Macros
 

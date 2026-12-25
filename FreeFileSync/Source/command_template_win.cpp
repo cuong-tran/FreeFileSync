@@ -48,174 +48,216 @@ bool containsAsciiNoCase(const Zstring& text, const Zstring& phrase)
 }
 
 
-struct Word //of the command so far, as a program sees it
+constexpr Zchar macroMark = Zstr('\1'); //stands for a macro in the text of the template
+
+struct Word //of the command template, as cmd.exe sees it
 {
     Zstring text; //without quotes and carets
-    bool startsWithQuote = false;
-    bool haveQuote       = false; //anywhere
-    bool haveCaretQuote  = false; //^": a literal quote here, but one that counts for a second cmd.exe
+    bool quoted = false; //anywhere in the word
+    Zstring separators;  //before it: blanks, or what else cmd.exe takes for one, brackets, operators
+
+    bool isNewCommand() const { return contains(separators, Zstr('&')) || contains(separators, Zstr('|')) || contains(separators, Zstr('\n')); }
+    bool afterBlanks () const { return std::all_of(separators.begin(), separators.end(), [](Zchar c) { return c == Zstr(' ') || c == Zstr('\t'); }); }
 };
 
-std::vector<Word> getWordsOfLastCommand(const Zstring& cmdLine, const char* separators = "&|()")
+std::vector<Word> getWords(const Zstring& cmdLine)
 {
     std::vector<Word> words;
     std::optional<Word> word;
+    Zstring separators;
     bool insideQuotes = false;
-    bool redirection = false; //the next word is its target, no argument: "cmd >log.txt /c", "cmd 2>&1 /c"
-    auto endWord = [&]
-    {
-        if (word && !std::exchange(redirection, false))
-            words.push_back(*word);
-        word.reset();
-    };
+
     for (size_t pos = 0; pos < cmdLine.size(); ++pos)
     {
         const Zchar c = cmdLine[pos];
-        if (!insideQuotes)
+        if (!insideQuotes && contains(" \t\v\f\r\n,;=()<>&|", c))
         {
-            if (contains(" \t,;=", c)) //cmd.exe takes all of them for blanks
-            {
-                endWord();
-                continue;
-            }
-            if (c == Zstr('<') || c == Zstr('>'))
-            {
-                if (word && word->text.size() == 1 && isDigit(word->text[0]) && !word->haveQuote) //2>
-                    word.reset();
-                endWord();
-                redirection = true;
-                if (pos + 1 < cmdLine.size() && (cmdLine[pos + 1] == Zstr('&') || cmdLine[pos + 1] == Zstr('>')))
-                    ++pos;
-                continue;
-            }
-            if (contains(separators, c)) //another command
-            {
-                endWord();
-                words.clear();
-                redirection = false;
-                continue;
-            }
+            if (word)
+                words.push_back(*std::exchange(word, std::nullopt));
+            separators += c;
+            continue;
         }
         if (!word)
-            word = Word{.startsWithQuote = c == Zstr('"')};
+            word = Word{.separators = std::exchange(separators, Zstring())};
 
         if (c == Zstr('"'))
         {
             insideQuotes = !insideQuotes;
-            word->haveQuote = true;
+            word->quoted = true;
         }
         else if (c == Zstr('^') && !insideQuotes)
         {
             if (pos + 1 < cmdLine.size())
-            {
                 word->text += cmdLine[++pos];
-                if (cmdLine[pos] == Zstr('"'))
-                    word->haveCaretQuote = true;
-            }
         }
         else
             word->text += c;
     }
-    endWord();
+    if (word)
+        words.push_back(*word);
     return words;
 }
 
 
-//"C:\Windows\System32\cmd.exe", "cmd", "cmd/c": what follows the program's name, else no value
-std::optional<Zstring> getCmdExeSwitches(const Zstring& word)
+//programs that take a part of their command line for a command, or start one through another shell
+const char* const commandInterpreters[]
 {
-    for (size_t pos = 0; pos < word.size(); ++pos)
-        if (pos == 0 || word[pos - 1] == Zstr('\\') || word[pos - 1] == Zstr('/'))
-            for (const Zstring name : {"cmd.exe", "cmd"})
-                if (startsWithAsciiNoCase(ZstringView(word.c_str() + pos, word.size() - pos), name))
-                    if (const size_t posEnd = pos + name.size();
-                        posEnd == word.size() || word[posEnd] == Zstr('/'))
-                        return Zstring(word.c_str() + posEnd, word.size() - posEnd);
-    return std::nullopt;
-}
+    "cmd", "powershell", "pwsh", "powershell_ise", "wscript", "cscript", "mshta", "forfiles", "wt", "runas", "schtasks", "wmic", "winrs",
+    "bash", "sh", "dash", "zsh", "ksh", "wsl", "busybox", "ssh", "plink",
+};
 
-
-std::optional<size_t> findCmdExeCommand(const Zstring& switches) //"/c", "/k", "/r" (same as /c), also in "/s/c" and "/cdir": position after it
+//"C:\Windows\System32\CMD.exe", "@cmd", "cmd/c", "'cmd": "cmd"
+const char* getCommandInterpreter(Zstring word) //nullptr if it is none
 {
-    for (size_t pos = 0; pos + 2 <= switches.size(); ++pos)
-        for (const Zstring option : {"/c", "/k", "/r"})
-            if (startsWithAsciiNoCase(ZstringView(switches.c_str() + pos, switches.size() - pos), option))
-                return pos + 2;
-    return std::nullopt;
-}
+    trim(word, TrimSide::left, [](Zchar c) { return c == Zstr('@') || c == Zstr('\'') || c == Zstr('`') || c == Zstr(' ') || c == Zstr('\t'); });
+    if (startsWith(word, Zstr('/'))) //an option
+        return nullptr;
 
+    auto find = [](Zstring name) -> const char*
+    {
+        trim(name, TrimSide::right, [](Zchar c) { return c == Zstr('.') || c == Zstr('\'') || c == Zstr('`') || c == Zstr(' '); });
+        for (const char* ext : {".exe", ".com"})
+            if (endsWithAsciiNoCase(name, ext))
+                name = Zstring(name.begin(), name.end() - 4);
 
-//start ["title"] [/switch...] "C:\my scripts\backup.cmd" <macro>: cmd.exe runs a script with "cmd /k", which would remove the outer quotes
-bool isStartOfQuotedScript(std::vector<Word>::const_iterator itAfterStart, std::vector<Word>::const_iterator itEnd)
-{
-    bool haveTitle = false;
-    for (auto it = itAfterStart; it != itEnd; ++it)
-        if (startsWith(it->text, Zstr('/')))
+        for (const char* interpreter : commandInterpreters)
+            if (equalAsciiNoCase(name, interpreter))
+                return interpreter;
+        return nullptr;
+    };
+    Zstring name;
+    for (const Zchar c : word)
+        if (c == Zstr('\\')) //a folder
+            name.clear();
+        else if (c == Zstr('/') || c == Zstr(' ') || c == Zstr('\t')) //also "cmd /c type" in quotation marks, for a program that starts it
         {
-            for (const char* option : {"/d", "/affinity", "/node"}) //have a value
-                if (equalAsciiNoCase(it->text, option) && it + 1 != itEnd)
-                {
-                    ++it;
-                    break;
-                }
+            if (const char* interpreter = find(name))
+                return interpreter;
+            name.clear();
+            if (c != Zstr('/')) //the rest of a quoted text: only its first word may be a program
+                if (!contains(word, Zstr('\\')))
+                    return nullptr;
         }
-        else if (it->startsWithQuote && !haveTitle)
-            haveTitle = true;
-        else //may also be a script if it has no extension
-            return it->haveQuote && !endsWithAsciiNoCase(it->text, ".exe") && !endsWithAsciiNoCase(it->text, ".com");
+        else
+            name += c;
+    return find(name);
+}
+
+
+bool isBuiltIn(Zstring word, const char* name) //commands of cmd.exe itself: "start", "@start", "start/b"
+{
+    trim(word, TrimSide::left, [](Zchar c) { return c == Zstr('@') || c == Zstr('\'') || c == Zstr('`'); });
+    word = beforeFirst(word, Zstr('/'), IfNotFoundReturn::all);
+    trim(word, TrimSide::right, [](Zchar c) { return c == Zstr('.') || c == Zstr(':'); });
+    return equalAsciiNoCase(word, name);
+}
+
+
+//PowerShell takes everything after its options for code, unless it is a script and its arguments: only options known to be harmless, then -File
+bool runsScriptFile(std::vector<Word>::const_iterator it, std::vector<Word>::const_iterator itEnd)
+{
+    auto isOneOf = [](const Zstring& word, const std::initializer_list<const char*>& names)
+    {
+        return std::any_of(names.begin(), names.end(), [&](const char* name) { return equalAsciiNoCase(word, name); });
+    };
+    //a word that PowerShell sees in the same way
+    auto isPlainWord = [&] { return it != itEnd && it->afterBlanks() && !it->text.empty() && !contains(it->text, macroMark); };
+
+    for (; isPlainWord(); ++it)
+        if (isOneOf(it->text, {"-File"}))
+        {
+            ++it;
+            return isPlainWord() && !startsWith(it->text, Zstr('-')); //"-": code from standard input
+        }
+        else if (isOneOf(it->text, {"-ExecutionPolicy", "-WindowStyle", "-Version", "-InputFormat", "-OutputFormat"}))
+        {
+            ++it;
+            if (!isPlainWord())
+                return false;
+        }
+        else if (!isOneOf(it->text, {"-NoProfile", "-NoLogo", "-NonInteractive", "-NoExit", "-Sta", "-Mta"}))
+            return false;
     return false;
 }
 
 
-//programs that parse their command line as a command once more, after cmd.exe has removed our carets and with their own rules for quotes
-void checkInnerShell(const Zstring& cmdLine, const Zstring& macroName) //throw SysError
+/*  start ["title"] [/option...] <program> [<argument>...]
+    A script is run by "cmd /k", which removes quotation marks from the command line => only programs, and the item alone (opens it),
+    or nothing: opens a console, e.g. in the folder of /D                                                                  */
+bool startsProgram(std::vector<Word>::const_iterator it, std::vector<Word>::const_iterator itEnd)
 {
-    //for /f %i in ('"tool" <macro>') do ...: runs the text in brackets with "cmd /c"
-    const std::vector<Word> wordsFor = getWordsOfLastCommand(cmdLine, "&|");
-    for (auto it = wordsFor.begin(); it != wordsFor.end(); ++it)
-        if (equalAsciiNoCase(it->text, "for") && it + 1 != wordsFor.end() && startsWithAsciiNoCase((it + 1)->text, "/f") &&
-            std::none_of(it + 1, wordsFor.end(), [](const Word& w) { return equalAsciiNoCase(w.text, "do") || equalAsciiNoCase(w.text, ")do"); }))
-            refuse(L"The macro %x cannot be used in the brackets of a \"for /f\" command: cmd.exe would run parts of a name such as \"a&b\". Use a script instead.", macroName);
+    auto atEnd = [&] { return it == itEnd || it->isNewCommand(); };
 
-    const std::vector<Word> words = getWordsOfLastCommand(cmdLine);
-
-    for (auto it = words.begin(); it != words.end(); ++it)
-    {
-        const Zstring program = afterLast(afterLast(it->text, Zstr('\\'), IfNotFoundReturn::all), Zstr('/'), IfNotFoundReturn::all);
-
-        if (const std::optional<Zstring> firstSwitches = getCmdExeSwitches(it->text))
+    for (bool first = true; !atEnd(); first = false, ++it)
+        if (startsWith(it->text, Zstr('/')))
         {
-            std::vector<Word> args{Word{*firstSwitches}}; //cmd/c needs no blank
-            args.insert(args.end(), it + 1, words.end());
-
-            for (auto itSw = args.begin(); itSw != args.end() && (itSw->text.empty() || startsWith(itSw->text, Zstr('/'))); ++itSw)
-                if (const std::optional<size_t> posCommand = findCmdExeCommand(itSw->text))
+            for (const char* option : {"/d", "/affinity", "/node", "/machine"}) //have a value
+                if (equalAsciiNoCase(it->text, option))
                 {
-                    /*  the rest is the command. If it begins with a quote, cmd.exe may remove this one and the last one:
-                        cmd /c "C:\a&calc&.txt" would be three commands; cmd /c type "C:\a&calc&.txt" is no problem         */
-                    const bool beginsWithQuote = *posCommand < itSw->text.size() ? itSw->haveQuote : itSw + 1 == args.end() || (itSw + 1)->startsWithQuote;
-                    if (beginsWithQuote || std::any_of(itSw, args.end(), [](const Word& w) { return w.haveCaretQuote; }))
-                        refuse(L"The macro %x cannot be used in a command for \"cmd /c\" that begins with a quotation mark or with the macro: "
-                               L"cmd.exe would remove the quotation marks. Leave out \"cmd /c\", which is not needed.", macroName);
+                    ++it;
+                    if (atEnd())
+                        return true;
                     break;
                 }
         }
-        else if (equalAsciiNoCase(it->text, "start") && isStartOfQuotedScript(it + 1, words.end()))
-            refuse(L"The macro %x cannot be used in a \"start\" command for a script in quotation marks: cmd.exe would remove the quotation marks. "
-                   L"Leave out \"start\".", macroName);
-        else if (equalAsciiNoCase(program, "powershell") || equalAsciiNoCase(program, "powershell.exe") ||
-                 equalAsciiNoCase(program, "pwsh")       || equalAsciiNoCase(program, "pwsh.exe"))
+        else if (it->quoted && (first || it->text.empty()))
+            ; //title
+        else if (it->text == Zstring(1, macroMark))
         {
-            const bool haveFileOption = std::any_of(it + 1, words.end(), [](const Word& w) //-File, also abbreviated
-            {
-                const Zstring option(w.text.begin() + (w.text.empty() ? 0 : 1), w.text.end());
-                return (startsWith(w.text, Zstr('-')) || startsWith(w.text, Zstr('/'))) && !option.empty() && startsWithAsciiNoCase(Zstring("file"), option);
-            });
-            if (!haveFileOption)
-                refuse(L"The macro %x cannot be used in a PowerShell command: PowerShell would run parts of a name such as $(...) or \"a;b\". "
-                       L"Use a script: powershell -File <script.ps1> %x", macroName);
+            ++it;
+            return atEnd();
         }
+        else
+            return endsWithAsciiNoCase(it->text, ".exe") || endsWithAsciiNoCase(it->text, ".com");
+    return true;
+}
+
+
+/*  Our quotation marks and carets are right for one pass through cmd.exe and the program's C runtime. A program that reads its command line as a
+    command once more would run parts of a name: "a&b", "$(b)". Such a program is refused wherever it stands in a template with a macro: also
+    if it is harmless there. That is on purpose: where exactly a command begins is up to cmd.exe, and a mistake here would run a file's name  */
+void checkSecondInterpreter(const Zstring& markedTemplate, const Zstring& macroName) //throw SysError
+{
+    auto refuseProgram = [&](const std::wstring& program)
+    {
+        throw SysError(replaceCpy(replaceCpy<std::wstring>(L"The macro %x cannot be used in a command with \"%y\", which reads its command line as a command once more "
+                                                           L"and could run a part of a file name, e.g. \"a&b.txt\". See \"External applications\" in MANUAL.md for alternatives.",
+                                                           L"%x", utfTo<std::wstring>(macroName)), L"%y", program));
+    };
+    if (containsAsciiNoCase(markedTemplate, "%comspec")) //not defined, or with a modifier
+        refuseProgram(L"cmd");
+
+    const std::vector<Word> words = getWords(markedTemplate);
+    for (auto it = words.begin(); it != words.end(); ++it)
+    {
+        if (const char* interpreter = getCommandInterpreter(it->text))
+        {
+            const Zstring name = interpreter;
+            if ((name != "powershell" && name != "pwsh") || !runsScriptFile(it + 1, words.end()))
+                refuseProgram(utfTo<std::wstring>(name));
+        }
+        if (isBuiltIn(it->text, "call"))
+            refuseProgram(L"call");
+        if (isBuiltIn(it->text, "start") && !startsProgram(it + 1, words.end()))
+            refuseProgram(L"start"); //needs a program with its extension: "start tool.exe"
+        if (isBuiltIn(it->text, "for")) //"for /f": runs a command; also "for %i in (<macro>) do echo %~i| clip": %~i without quotes, for the pipe's own cmd.exe
+            refuseProgram(L"for");
     }
+}
+
+
+//cmd.exe would replace %name:~0,3% and %name:a=b%: we couldn't check the result
+void checkVariableModifiers(const Zstring& text) //throw SysError
+{
+    for (auto it = text.begin(); it != text.end(); ++it)
+        if (*it == Zstr('%'))
+        {
+            const auto itColon = std::find_if(it + 1, text.end(), [](Zchar c) { return c == Zstr(':') || c == Zstr('%'); });
+            if (itColon != text.end() && *itColon == Zstr(':') && itColon != it + 1)
+                if (const Zstring name(it + 1, itColon);
+                    getRawEnvironmentVar(utfTo<std::wstring>(name).c_str()))
+                    refuse(L"The variable %x cannot be used with a modifier (\":\") in a Windows command together with the name of a file.", Zstr('%') + name + Zstr('%'));
+        }
 }
 }
 
@@ -260,15 +302,32 @@ Zstring fff::expandCommandTemplate(const Zstring& cmdTemplate, const std::vector
     }
 
     for (Zstring& text : texts)
+        for (int i = 0; ; ++i) //a value may contain other variables: cmd.exe would expand them
+        {
+            const Zstring textExp = expandMacros(text);
+
+            if (containsAsciiNoCase(textExp, "%csidl_"))
+                throw SysError(L"Special folder macros (%csidl_...%) are not supported by this Windows build yet.");
+
+            for (const CommandMacro& macro : macros) //from the value of another variable: must not be expanded, neither here (as it is) nor by cmd.exe
+                if (containsAsciiNoCase(textExp, beforeLast(macro.name, Zstr('%'), IfNotFoundReturn::none)))
+                    refuse(L"The macro %x cannot come from the value of an environment variable in a Windows command.", macro.name);
+
+            if (textExp == text)
+                break;
+            if (i == 10)
+                throw SysError(L"An environment variable refers to itself in a Windows command.");
+            text = textExp;
+        }
+
+    if (!usedMacros.empty())
     {
-        text = expandMacros(text);
+        Zstring markedTemplate = texts[0];
+        for (size_t i = 1; i < texts.size(); ++i)
+            markedTemplate += Zstring(1, macroMark) + texts[i];
 
-        if (containsAsciiNoCase(text, "%csidl_"))
-            throw SysError(L"Special folder macros (%csidl_...%) are not supported by this Windows build yet.");
-
-        for (const CommandMacro& macro : macros) //from the value of another environment variable: cmd.exe would expand it
-            if (containsAsciiNoCase(text, beforeLast(macro.name, Zstr('%'), IfNotFoundReturn::none)))
-                refuse(L"The macro %x cannot come from the value of an environment variable in a Windows command.", macro.name);
+        checkSecondInterpreter(markedTemplate, usedMacros[0]->name); //throw SysError
+        checkVariableModifiers(markedTemplate); //
     }
 
     //------------ 2. put together, each argument with a macro escaped as a whole --------------------
@@ -316,8 +375,6 @@ Zstring fff::expandCommandTemplate(const Zstring& cmdTemplate, const std::vector
                         //exactly "%macro%"?
                         if (pos + 1 == text.size() && startsWith(texts[i + 1], Zstr('"')) && !endsWith(output, Zstr('\\')))
                         {
-                            if (!openArg)
-                                checkInnerShell(output, usedMacros[i]->name); //throw SysError
                             openArgQuote = true;
                             break;
                         }
@@ -340,11 +397,7 @@ Zstring fff::expandCommandTemplate(const Zstring& cmdTemplate, const std::vector
                     quoted.resize(quoted.size() - backslashes / 2);
 
                     if (!openArg)
-                    {
-                        if (macroFollows)
-                            checkInnerShell(output, usedMacros[i]->name); //throw SysError
                         openArg = Zstring();
-                    }
                     *openArg += quoted;
                 }
                 else
@@ -369,9 +422,6 @@ Zstring fff::expandCommandTemplate(const Zstring& cmdTemplate, const std::vector
         if (macroFollows)
         {
             const CommandMacro& macro = *usedMacros[i];
-            if (!openArg)
-                checkInnerShell(output, macro.name); //throw SysError
-
             const bool quoteAll = openArgQuote;
             for (size_t k = 0; k < macro.values.size(); ++k)
             {
