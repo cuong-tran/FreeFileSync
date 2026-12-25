@@ -31,9 +31,11 @@
 #elif defined ZEN_MAC
     #include <signal.h> //signal(): on Linux it comes with <gtk/gtk.h>
 #elif defined ZEN_WIN
-    #include <iostream>
     #include <signal.h>
+    #include <zen/file_io.h>
+    #include <zen/time.h>
     #include <zen/win.h>
+    #include "../startup_error_win.h"
 #endif
 
 using namespace zen;
@@ -63,26 +65,18 @@ IMPLEMENT_APP(Application)
 
 namespace
 {
-void notifyAppError(const std::wstring& msg)
+#if defined ZEN_WIN
+bool startFailed = false;
+#endif
+
+bool notifyAppError(const std::wstring& msg) //false: nobody could be told (Windows only)
 {
     //error handling strategy unknown and no sync log output available at this point!
-#if defined ZEN_WIN //a GUI program has no console, unless it is started from one: write there, else the message would be lost
-    if (::AttachConsole(ATTACH_PARENT_PROCESS))
-    {
-        ZEN_ON_SCOPE_EXIT(::FreeConsole());
-        const std::wstring text = L"\r\n" + _("Error") + L": " + replaceCpy<std::wstring>(msg, L"\n", L"\r\n") + L"\r\n";
-        if (const HANDLE hConsole = ::CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-            hConsole != INVALID_HANDLE_VALUE)
-        {
-            ZEN_ON_SCOPE_EXIT(::CloseHandle(hConsole));
-            DWORD charsWritten = 0;
-            ::WriteConsoleW(hConsole, text.c_str(), static_cast<DWORD>(text.size()), &charsWritten, nullptr);
-        }
-    }
-    else
-        ::MessageBoxW(nullptr, msg.c_str(), (std::wstring(L"RealTimeSync") + SPACED_DASH + _("Error")).c_str(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+#if defined ZEN_WIN //a GUI program has no stderr of its own
+    return fff::showStartupError(msg, L"RealTimeSync");
 #else
-        std::cerr << utfTo<std::string>(_("Error") + L": " + msg) + '\n';
+    std::cerr << utfTo<std::string>(_("Error") + L": " + msg) + '\n';
+    return true;
 #endif
     //alternative0: std::wcerr: cannot display non-ASCII at all, so why does it exist???
     //alternative1: wxSafeShowMessage => NO console output on Debian x86, WTF!
@@ -95,13 +89,26 @@ bool Application::OnInit()
 {
     //do not call wxApp::OnInit() to avoid using wxWidgets command line parser
 
+#if defined ZEN_WIN
+    ::SetErrorMode(SEM_FAILCRITICALERRORS); //see FreeFileSync's application.cpp
+
+    //nobody there to be told: a log file in the configuration folder, as FreeFileSync does
+    initExtraLog([logFilePath = appendPath(fff::getConfigDirPath(), Zstr("ErrorLog ") + formatTime(Zstr("%Y-%m-%d %H%M%S")) + Zstr(" RealTimeSync.txt"))](const ErrorLog& log)
+#else
     initExtraLog([](const ErrorLog& log) //don't call functions depending on global state (which might be destroyed already!)
+#endif
     {
         std::wstring msg;
         for (const LogEntry& e : log)
             msg += utfTo<std::wstring>(formatMessage(e));
         trim(msg);
+#if defined ZEN_WIN
+        if (!notifyAppError(msg))
+            try { setFileContent(logFilePath, utfTo<std::string>(msg) + "\r\n", nullptr /*notifyUnbufferedIO*/); } //throw FileError
+            catch (const FileError&) { assert(false); }
+#else
         notifyAppError(msg);
+#endif
     });
 
     fff::startCrashReporting("RealTimeSync"); //as early as possible, but after initExtraLog(): getConfigDirPath() may log
@@ -300,11 +307,24 @@ void Application::onEnterEventLoop()
         if (!commandArgs.empty())
             cfgFilePath = commandArgs[0];
 
+#if defined ZEN_WIN
+        //the main window would show the error in a dialog and wait for somebody to correct the settings: forever in an invisible session
+        if (!cfgFilePath.empty() && !fff::haveVisibleDesktop())
+            if (const auto& [cfg, warningMsg] = readRealOrBatchConfig(cfgFilePath); //throw FileError
+                !warningMsg.empty())
+                throw FileError(warningMsg);
+#endif
         MainDialog::create(cfgFilePath);
     }
     catch (const FileError& e)
     {
+#if defined ZEN_WIN
+        startFailed = true;
+        if (!notifyAppError(e.toString()))
+            logExtraError(e.toString()); //=> log file, see initExtraLog()
+#else
         notifyAppError(e.toString());
+#endif
     }
 }
 
@@ -332,5 +352,9 @@ int Application::OnRun()
 
     //exception => Windows: let it crash and create mini dump!!! Linux/macOS: std::exception::what() logged to console
         [[maybe_unused]] const int rc = wxApp::OnRun();
+#if defined ZEN_WIN //for Task Scheduler
+    if (startFailed)
+        return static_cast<int>(FfsExitCode::exception);
+#endif
     return static_cast<int>(FfsExitCode::success); //process exit code
 }

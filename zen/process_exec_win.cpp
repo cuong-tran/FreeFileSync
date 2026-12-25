@@ -359,6 +359,24 @@ void zen::setMarkOfTheWeb(const Zstring& filePath) //throw FileError
 }
 
 
+bool zen::writeToRedirectedStdErr(const std::string& text)
+{
+    /*  Windows may give a GUI program the bare numbers of its parent's handles without the handles: such a number is invalid here, or one of
+        our own handles. An inherited handle has the inherit flag, which our own ones don't have                                     */
+    const HANDLE hStdErr = ::GetStdHandle(STD_ERROR_HANDLE);
+    DWORD flags = 0;
+    if (!hStdErr || hStdErr == INVALID_HANDLE_VALUE || !::GetHandleInformation(hStdErr, &flags) || (flags & HANDLE_FLAG_INHERIT) == 0)
+        return false;
+
+    if (const DWORD type = ::GetFileType(hStdErr);
+        type != FILE_TYPE_DISK && type != FILE_TYPE_PIPE)
+        return false; //e.g. NUL, or a console: takes another encoding
+
+    DWORD bytesWritten = 0;
+    return ::WriteFile(hStdErr, text.data(), static_cast<DWORD>(text.size()), &bytesWritten, nullptr) && bytesWritten == text.size();
+}
+
+
 void zen::startProcess(const Zstring& exePath, const std::vector<Zstring>& args) //throw SysError
 {
     //only the program's C runtime parses this command line: https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments

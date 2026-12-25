@@ -278,6 +278,7 @@ cppFiles += ../../zen/recycler_win.cpp
 cppFiles += ../../zen/sys_info_win.cpp
 cppFiles += base/icon_loader_win.cpp
 cppFiles += command_template_win.cpp
+cppFiles += startup_error_win.cpp
 cppFiles += ../../wx+/taskbar_win.cpp
 endif
 

@@ -38,6 +38,7 @@
     #include <signal.h>
     #include <zen/win.h>
     #include "command_template_win.h"
+    #include "startup_error_win.h"
 #endif
 
 using namespace zen;
@@ -121,25 +122,14 @@ void showSyntaxHelp()
 }
 
 
-void notifyAppError(const std::wstring& msg)
+bool notifyAppError(const std::wstring& msg) //false: nobody could be told (Windows only)
 {
-#if defined ZEN_WIN //a GUI program has no console, unless it is started from one: write there, else the message would be lost
-    if (::AttachConsole(ATTACH_PARENT_PROCESS))
-    {
-        ZEN_ON_SCOPE_EXIT(::FreeConsole());
-        const std::wstring text = L"\r\n" + _("Error") + L": " + replaceCpy<std::wstring>(msg, L"\n", L"\r\n") + L"\r\n";
-        if (const HANDLE hConsole = ::CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-            hConsole != INVALID_HANDLE_VALUE)
-        {
-            ZEN_ON_SCOPE_EXIT(::CloseHandle(hConsole));
-            DWORD charsWritten = 0;
-            ::WriteConsoleW(hConsole, text.c_str(), static_cast<DWORD>(text.size()), &charsWritten, nullptr);
-        }
-    }
-    else
-        ::MessageBoxW(nullptr, msg.c_str(), (std::wstring(L"FreeFileSync") + SPACED_DASH + _("Error")).c_str(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    //error handling strategy unknown and no sync log output available at this point!
+#if defined ZEN_WIN //a GUI program has no stderr of its own
+    return showStartupError(msg, L"FreeFileSync");
 #else
-        std::cerr << utfTo<std::string>(_("Error") + L": " + msg) << '\n';
+    std::cerr << utfTo<std::string>(_("Error") + L": " + msg) << '\n';
+    return true;
 #endif
     //alternative0: std::wcerr: cannot display non-ASCII at all, so why does it exist???
     //alternative1: wxSafeShowMessage => NO console output on Debian x86, WTF!
@@ -152,6 +142,10 @@ void notifyAppError(const std::wstring& msg)
 bool Application::OnInit()
 {
     //do not call wxApp::OnInit() to avoid using wxWidgets command line parser
+
+#if defined ZEN_WIN //no system dialogs such as "There is no disk in the drive", which could hang the app: errors are reported to the caller
+    ::SetErrorMode(SEM_FAILCRITICALERRORS);
+#endif
 
     const auto now = std::chrono::system_clock::now(); //e.g. "ErrorLog 2023-07-05 105207.073.xml"
     initExtraLog([logFilePath = appendPath(getConfigDirPath(), Zstr("ErrorLog ") +
@@ -617,7 +611,13 @@ void Application::onEnterEventLoop()
     catch (const FileError& e)
     {
         raiseExitCode(exitCode_, FfsExitCode::exception);
+
+#if defined ZEN_WIN
+        if (!notifyAppError(e.toString()))
+            logExtraError(e.toString()); //=> "ErrorLog <time>.xml" in the configuration folder, see initExtraLog()
+#else
         notifyAppError(e.toString());
+#endif
     }
 }
 
