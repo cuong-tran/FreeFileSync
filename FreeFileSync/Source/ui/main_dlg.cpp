@@ -2152,10 +2152,11 @@ void MainDialog::openExternalApplication(const Zstring& commandLinePhrase, bool 
                 return values;
             };
 
+            const Zstring cmdLineMapped = mapDefaultCommand(commandLinePhrase); //may have been changed since the settings were read
             for (const ItemPathInfo& pathInfo : pathInfos)
-                if (commandLinePhrase == extCommandOpenDefault.cmdLine)
+                if (cmdLineMapped == extCommandOpenDefault.cmdLine)
                     openWithDefaultApp(pathInfo.localPath); //throw FileError
-                else if (commandLinePhrase == extCommandFileManager.cmdLine)
+                else if (cmdLineMapped == extCommandFileManager.cmdLine)
                     showInFileManager(pathInfo.localPath); //throw FileError
                 else
                     try

@@ -309,6 +309,11 @@ void fff::openFolderInFileBrowser(const AbstractPath& folderPath) //throw FileEr
         else if (const Zstring& nativePath = getNativeItemPath(folderPath);
                  !nativePath.empty())
             openWithDefaultApp(nativePath); //throw FileError
+#if defined ZEN_WIN //the display path of a folder in an archive is no native path
+        else if (const Zstring& archivePath = getZipArchivePath(folderPath);
+                 !archivePath.empty())
+            openWithDefaultApp(archivePath); //throw FileError
+#endif
         else
             openUrl(utfTo<Zstring>(AFS::getDisplayPath(folderPath))); //throw FileError
 }
