@@ -93,7 +93,10 @@ bool Application::OnInit()
     ::SetErrorMode(SEM_FAILCRITICALERRORS); //see FreeFileSync's application.cpp
 
     //nobody there to be told: a log file in the configuration folder, as FreeFileSync does
-    initExtraLog([logFilePath = appendPath(fff::getConfigDirPath(), Zstr("ErrorLog ") + formatTime(Zstr("%Y-%m-%d %H%M%S")) + Zstr(" RealTimeSync.txt"))](const ErrorLog& log)
+    initExtraLog([logFilePath = appendPath(fff::getConfigDirPath(), Zstr("ErrorLog ") + formatTime(Zstr("%Y-%m-%d %H%M%S")) + Zstr('.') +
+                                           printNumber<Zstring>(Zstr("%03d"), static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>( //[ms]: two scheduled jobs at a time
+                                                                    std::chrono::system_clock::now().time_since_epoch()).count() % 1000)) +
+                                           Zstr(" RealTimeSync.txt"))](const ErrorLog& log)
 #else
     initExtraLog([](const ErrorLog& log) //don't call functions depending on global state (which might be destroyed already!)
 #endif
@@ -309,10 +312,21 @@ void Application::onEnterEventLoop()
 
 #if defined ZEN_WIN
         //the main window would show the error in a dialog and wait for somebody to correct the settings: forever in an invisible session
-        if (!cfgFilePath.empty() && !fff::haveVisibleDesktop())
-            if (const auto& [cfg, warningMsg] = readRealOrBatchConfig(cfgFilePath); //throw FileError
-                !warningMsg.empty())
+        if (!fff::haveVisibleDesktop())
+        {
+            if (cfgFilePath.empty())
+                throw FileError(replaceCpy(_("Cannot open file %x."), L"%x", L"\"\""), _("Expected:") + L" ffs_real, ffs_batch");
+
+            const auto& [cfg, warningMsg] = readRealOrBatchConfig(cfgFilePath); //throw FileError
+            if (!warningMsg.empty())
                 throw FileError(warningMsg);
+
+            //the same checks as in runFolderMonitor()
+            if (std::all_of(cfg.directories.begin(), cfg.directories.end(), [](const Zstring& str) { return trimCpy(str).empty(); }))
+                throw FileError(_("A folder input field is empty."), fmtPath(cfgFilePath));
+            if (trimCpy(cfg.commandline).empty())
+                throw FileError(replaceCpy(_("Command %x failed."), L"%x", fmtPath(Zstring())), fmtPath(cfgFilePath));
+        }
 #endif
         MainDialog::create(cfgFilePath);
     }
