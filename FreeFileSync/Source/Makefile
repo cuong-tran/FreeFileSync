@@ -268,7 +268,7 @@ cppFiles += ../../wx+/darkmode_mac.mm
 cppFiles += ffs_paths_mac.cpp
 endif
 
-#Windows: the same with *_win.cpp. The files of ui/ and wx+/ come with the apps
+#Windows: the same with *_win.cpp
 ifeq ($(TARGET_OS),win)
 cppFiles := $(filter-out ../../zen/recycler.cpp base/icon_loader.cpp ../../wx+/taskbar.cpp,$(cppFiles))
 cppFiles += ../../zen/file_io_win.cpp
@@ -277,10 +277,12 @@ cppFiles += ../../zen/process_exec_win.cpp
 cppFiles += ../../zen/recycler_win.cpp
 cppFiles += ../../zen/sys_info_win.cpp
 cppFiles += base/icon_loader_win.cpp
+cppFiles += command_template_win.cpp
+cppFiles += ../../wx+/taskbar_win.cpp
 endif
 
 objFiles := $(cppFiles:%=$(objPath)/ffs/src/%.o)
-target   := $(buildRoot)/Bin/$(exeName)
+target   := $(buildRoot)/Bin/$(exeName)$(exeSuffix)
 
 #the engine (comparison, synchronization, file systems, configuration, zen/) without the GUI: everything except application.cpp, ui/,
 #wx+/ and xBRZ/ (used by wx+/image_tools.cpp only), and without a crash reporting implementation (the program linking it picks one).
@@ -331,6 +333,17 @@ engine-flags:
 #(a stamp shared by both object folders, rewritten only when the build switches; written while parsing, so make -n shows no command)
 crashReportStamp := $(patsubst %-sentry,%,$(objPath)).crashreport
 $(shell mkdir -p $(dir $(crashReportStamp)) && { echo '$(FFS_SENTRY)' | cmp -s - $(crashReportStamp) || echo '$(FFS_SENTRY)' > $(crashReportStamp); })
+
+#Windows: icon, manifest and version (win/app.rc), a program without console window
+ifeq ($(TARGET_OS),win)
+winResObj := $(objPath)/app.res.o
+$(winResObj): $(winResFiles)
+	mkdir -p $(dir $@)
+	$(call winResCommand,FreeFileSync,$@)
+
+$(target): private LDFLAGS := $(winResObj) -mwindows $(LDFLAGS)
+$(target): $(winResObj)
+endif
 
 $(target): $(objFiles) $(crashReportStamp)
 	mkdir -p $(dir $@)

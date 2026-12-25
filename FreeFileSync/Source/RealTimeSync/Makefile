@@ -6,7 +6,7 @@ SHELL := /bin/bash
 #-c  execute the subsequent command string passed by Make
 CXX ?= g++
 
-#TARGET_OS ("linux", "mac") and ARCH: see ../platform.mk
+#TARGET_OS ("linux", "mac", "win") and ARCH: see ../platform.mk
 include ../platform.mk
 
 #compiler family, detected positively from the compiler's predefined macros: "gcc", "clang" or empty (unknown: no family-specific flags)
@@ -20,6 +20,8 @@ ifeq ($(TARGET_OS),linux)
 exeName := RealTimeSync_$(shell arch)$(toolchainSuffix)
 else ifeq ($(TARGET_OS),mac) #Apple clang + libc++ is the default toolchain there: no suffix for it
 exeName := RealTimeSync_$(ARCH)$(if $(STDLIB),-$(STDLIB))
+else ifeq ($(TARGET_OS),win) #see ../Makefile
+exeName := RealTimeSync_x64
 endif
 
 CXXFLAGS += -std=c++26 -pipe -I../../.. -I../../../zenXml -include "zen/i18n.h" \
@@ -77,6 +79,17 @@ LDFLAGS  += $(call macWxLibs,std aui richtext)
 
 #CoreServices: FSEvents (zen/dir_watcher_mac.cpp), LaunchServices (../ffs_paths_mac.cpp); Foundation: NSError; AppKit, ImageIO, UniformTypeIdentifiers: base/icon_loader_mac.mm
 LDFLAGS  += -framework CoreFoundation -framework CoreServices -framework Foundation -framework AppKit -framework ImageIO -framework UniformTypeIdentifiers
+
+else ifeq ($(TARGET_OS),win)
+#static libraries from FFS_DEPS_PREFIX (../platform.mk), and a static C++ library: see ../Makefile
+CXXFLAGS += $(winTargetFlags) $(winPathFlags)
+LDFLAGS  += -static
+
+ifneq ($(platformOnlyClean),yes)
+CXXFLAGS += $(shell $(winWxConfig) --cxxflags)
+LDFLAGS  += $(shell $(winWxConfig) --libs std aui richtext)
+endif
+LDFLAGS  += -lpowrprof -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -lbcrypt
 endif
 
 #wxWidgets without the wxColorHook patch from Bugs.txt (e.g. stock release or distro packages): let wx+/darkmode.cpp declare the hook itself
@@ -142,13 +155,26 @@ cppFiles += ../../../wx+/edit_menu_mac.mm
 cppFiles += ../../../wx+/darkmode_mac.mm
 endif
 
+#Windows: the same with *_win.cpp
+ifeq ($(TARGET_OS),win)
+cppFiles := $(filter-out ../../../zen/dir_watcher.cpp ../base/icon_loader.cpp ../../../wx+/taskbar.cpp,$(cppFiles))
+cppFiles += ../../../zen/dir_watcher_win.cpp
+cppFiles += ../../../zen/file_io_win.cpp
+cppFiles += ../../../zen/file_traverser_win.cpp
+cppFiles += ../../../zen/process_exec_win.cpp
+cppFiles += ../../../zen/sys_info_win.cpp
+cppFiles += ../base/icon_loader_win.cpp
+cppFiles += ../command_template_win.cpp
+cppFiles += ../../../wx+/taskbar_win.cpp
+endif
+
 #object files stay inside this checkout instead of a fixed folder in the shared temp directory:
 #builds of different checkouts never mix their objects, and other users can't plant files or symlinks there
 objPath := ../../Build/Obj/$(exeName)$(crashReportSuffix)
 
 objFiles := $(cppFiles:%=$(objPath)/ffs/src/rts/%.o)
 
-all: ../../Build/Bin/$(exeName)
+all: ../../Build/Bin/$(exeName)$(exeSuffix)
 
 #macOS: the app bundle, next to FreeFileSync.app (see ../Makefile and ../mac_bundle.sh)
 ifeq ($(TARGET_OS),mac)
@@ -174,7 +200,18 @@ endif
 crashReportStamp := $(patsubst %-sentry,%,$(objPath)).crashreport
 $(shell mkdir -p $(dir $(crashReportStamp)) && { echo '$(FFS_SENTRY)' | cmp -s - $(crashReportStamp) || echo '$(FFS_SENTRY)' > $(crashReportStamp); })
 
-../../Build/Bin/$(exeName): $(objFiles) $(crashReportStamp)
+#Windows: icon, manifest and version (../win/app.rc), a program without console window
+ifeq ($(TARGET_OS),win)
+winResObj := $(objPath)/app.res.o
+$(winResObj): $(winResFiles)
+	mkdir -p $(dir $@)
+	$(call winResCommand,RealTimeSync,$@)
+
+../../Build/Bin/$(exeName)$(exeSuffix): private LDFLAGS := $(winResObj) -mwindows $(LDFLAGS)
+../../Build/Bin/$(exeName)$(exeSuffix): $(winResObj)
+endif
+
+../../Build/Bin/$(exeName)$(exeSuffix): $(objFiles) $(crashReportStamp)
 	mkdir -p $(dir $@)
 	$(CXX) -o $@ $(objFiles) $(LDFLAGS)
 
@@ -187,8 +224,8 @@ endif
 #macOS: header dependencies: -MMD writes <object>.d next to each object (in objPath, ignored by git), so a changed header rebuilds
 #the objects that include it; an object without its .d file (from a build before this) is rebuilt once. Objects don't depend on their
 #.d files: clang writes the .d a moment after the object, which would make every object out of date on every run. macOS only: the
-#Linux command lines stay as upstream wrote them. After the wxColorHook check above, whose "-E" run must not write a .d file
-ifeq ($(TARGET_OS),mac)
+#Linux command lines stay as upstream wrote them. After the wxColorHook check above, whose "-E" run must not write a .d file. Windows: the same
+ifneq ($(filter mac win,$(TARGET_OS)),)
 CXXFLAGS += -MMD -MP
 -include $(wildcard $(objFiles:.o=.d))
 $(foreach obj,$(objFiles),$(if $(wildcard $(obj:.o=.d)),,$(eval $(obj): FORCE)))
@@ -217,7 +254,7 @@ $(wxColorHookStamp): FORCE
 
 clean:
 	rm -rf $(objPath)
-	rm -f ../../Build/Bin/$(exeName) $(crashReportStamp)
+	rm -f ../../Build/Bin/$(exeName)$(exeSuffix) $(crashReportStamp)
 ifeq ($(TARGET_OS),mac)
 	rm -rf $(macBundle)
 endif

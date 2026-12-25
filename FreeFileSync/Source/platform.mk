@@ -9,7 +9,7 @@
 #   FFS_LLVM_MINGW   the toolchain (default: where .github/build/fetch-llvm-mingw.sh puts it). Its compiler is used whatever CXX says
 #   FFS_CXX_LAUNCHER a program that runs the compiler, e.g. ccache
 #   FFS_DEPS_PREFIX  the static libraries built by .github/build/build.sh with FFS_TARGET=win-x86_64 (default: <repo>/.build/deps/win-x86_64)
-#So far only the engine ("make engine") builds for Windows, not the apps: M4 step 5 of docs/PORTING_PLAN.md
+#The apps are FreeFileSync/Build/Bin/FreeFileSync_x64.exe and RealTimeSync_x64.exe; there is no package yet: M4 step 5 of docs/PORTING_PLAN.md
 #
 #macOS (TARGET_OS=mac) also takes:
 #   FFS_DEPS_PREFIX  the static libraries built by .github/build/build.sh with FFS_TARGET=macos-<arch>
@@ -84,6 +84,7 @@ else ifeq ($(TARGET_OS),win)
         endif
         override CXX := $(strip $(FFS_CXX_LAUNCHER) $(FFS_LLVM_MINGW)/bin/x86_64-w64-mingw32-clang++)
         override AR  := $(FFS_LLVM_MINGW)/bin/x86_64-w64-mingw32-ar
+        winWindres   := $(FFS_LLVM_MINGW)/bin/x86_64-w64-mingw32-windres
 
         FFS_DEPS_PREFIX ?= $(abspath $(platformMkDir)../../.build/deps/win-x86_64)
         ifeq ($(wildcard $(FFS_DEPS_PREFIX)/bin/wx-config),)
@@ -94,6 +95,16 @@ else ifeq ($(TARGET_OS),win)
     winPkgConfig := PKG_CONFIG_LIBDIR=$(FFS_DEPS_PREFIX)/lib/pkgconfig pkg-config
     #as for macOS: no path of the build machine in the executables
     winPathFlags := -ffile-prefix-map=$(abspath $(platformMkDir)../..)=.
+    exeSuffix := .exe
+
+    #resources of an app (win/app.rc): $(call winResCommand,<app name>,<output>), with icon, manifest and version
+    winAppVersion := $(shell sed -nE 's/^.*ffsVersion\[\] = "([0-9.]+)".*/\1/p' $(platformMkDir)version/version.h)
+    winResDir     := $(platformMkDir)win
+    winResFiles   := $(winResDir)/app.rc $(winResDir)/app.manifest $(winResDir)/FreeFileSync.ico $(winResDir)/RealTimeSync.ico $(platformMkDir)version/version.h
+    winResCommand  = $(winWindres) -O coff -I $(winResDir) $(filter -I%,$(shell $(winWxConfig) --cxxflags)) \
+                     -D APP_NAME=$(1) -D APP_FILE_NAME=$(1)_x64.exe $(if $(filter RealTimeSync,$(1)),-D APP_IS_REALTIMESYNC) -D APP_VERSION=$(winAppVersion) \
+                     -D APP_VERSION_MAJOR=$(word 1,$(subst ., ,$(winAppVersion))) -D APP_VERSION_MINOR=$(word 2,$(subst ., ,$(winAppVersion))) \
+                     $(winResDir)/app.rc -o $(2)
 else
     $(error TARGET_OS must be "linux", "mac" or "win", not "$(TARGET_OS)")
 endif
