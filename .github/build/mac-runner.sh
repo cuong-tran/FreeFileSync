@@ -20,7 +20,8 @@
 #                                      clones: instant, no extra space) and outputs hit=true/false (a copy that fails is a miss,
 #                                      with a warning, and leaves nothing at <path>); "save" stores <path> under <key>
 #                                      and keeps only the two most recently used entries of <kind> (entries unused for 14 days go
-#                                      as well)
+#                                      as well). Entries belong to the checkout's folder: a runner moved elsewhere, cache included,
+#                                      misses
 #   mac-runner.sh cleanup              last step of every macOS job (if: always(), so also after a failure or a cancellation).
 #                                      Self-hosted: ends processes whose executable is in the checkout or $RUNNER_TEMP (resolved
 #                                      paths, from lsof), detaches disk images that live there, deletes what the tests moved to the
@@ -234,12 +235,16 @@ cacheSave()
     done < <(ls -td "$CACHE_ROOT"/*/.complete 2>/dev/null || true) # (no entry at all: nothing to trim)
 }
 
+# cacheKey <key>: the entry's name, <key> plus a hash of the checkout's folder. The libraries contain the absolute path they were
+# built for (wx-config, *.pc, *.la), so an entry is of no use to a checkout elsewhere (the runner's folder was moved or renamed)
+cacheKey() { echo "$1-$(printf '%s' "${GITHUB_WORKSPACE:-$PWD}" | shasum -a 256 | cut -c1-8)"; }
+
 cmd_cache()
 {
     [ "$selfHosted" = yes ] || { echo "mac-runner.sh cache: self-hosted runner only" >&2; exit 2; }
     case "${1:-}" in
-        restore) if cacheRestore "$2" "$3"; then output hit true; else output hit false; fi ;;
-        save)    cacheSave "$2" "$3" "$4" || exit 1 ;;
+        restore) if cacheRestore "$(cacheKey "$2")" "$3"; then output hit true; else output hit false; fi ;;
+        save)    cacheSave "$2" "$(cacheKey "$3")" "$4" || exit 1 ;;
         *) echo "usage: mac-runner.sh cache restore <key> <path> | save <kind> <key> <path>" >&2; exit 2 ;;
     esac
 }
@@ -655,15 +660,30 @@ x"
     # reads everything) an entry with an unreadable file, which cp copies around before failing
     echo x > "$base/a file"
     check 1 "cache: failed restore is a miss"      quiet cacheRestore "key b" "$base/a file/restored"
+    # the commands: an entry is found from the checkout it was saved in, and only from there
+    cacheCmd() # <checkout> <restore|save> <argument...>
+    {
+        local ws="$1"; shift
+        : > "$base/github-output"
+        quiet env RUNNER_ENVIRONMENT=self-hosted FFS_CI_CACHE="$CACHE_ROOT" GITHUB_OUTPUT="$base/github-output" GITHUB_WORKSPACE="$ws" "$0" cache "$@"
+    }
+    check 0 "cache save command"                   cacheCmd "$base/ws 1" save kind3 "key d" "$base/data"
+    check 0 "cache restore command: same checkout" cacheCmd "$base/ws 1" restore "key d" "$base/restored d"
+    check 0 "cache restore command: hit=true"      grep -qx 'hit=true' "$base/github-output"
+    check 0 "cache restore command: other checkout" cacheCmd "$base/ws 2" restore "key d" "$base/restored d2"
+    check 0 "cache restore command: hit=false for another checkout" grep -qx 'hit=false' "$base/github-output"
+    check 1 "cache: nothing restored for another checkout" test -e "$base/restored d2"
     if [ "$uid" -ne 0 ]; then
         echo y > "$CACHE_ROOT/key b/data/unreadable"; chmod 000 "$CACHE_ROOT/key b/data/unreadable"
         check 1 "cache: restore of an unreadable entry is a miss" quiet cacheRestore "key b" "$base/partial"
         check 1 "cache: no partial target left"    test -e "$base/partial"
-        : > "$base/github-output"
-        check 0 "cache restore command: exit code 0 on a failed restore" \
-            quiet env RUNNER_ENVIRONMENT=self-hosted FFS_CI_CACHE="$CACHE_ROOT" GITHUB_OUTPUT="$base/github-output" "$0" cache restore "key b" "$base/partial"
-        check 0 "cache restore command: hit=false on a failed restore" grep -qx 'hit=false' "$base/github-output"
         chmod 644 "$CACHE_ROOT/key b/data/unreadable"
+        local entryD
+        entryD="$CACHE_ROOT/$(GITHUB_WORKSPACE="$base/ws 1" cacheKey "key d")"
+        echo y > "$entryD/data/unreadable"; chmod 000 "$entryD/data/unreadable"
+        check 0 "cache restore command: exit code 0 on a failed restore" cacheCmd "$base/ws 1" restore "key d" "$base/partial"
+        check 0 "cache restore command: hit=false on a failed restore" grep -qx 'hit=false' "$base/github-output"
+        chmod 644 "$entryD/data/unreadable"
     else
         echo "skipped: restore of an unreadable cache entry (root reads everything)"
     fi
