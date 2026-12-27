@@ -19,6 +19,9 @@
 #include "string_tools.h"
 #include "sys_error.h"
 #include "utf.h"
+#include "build_info.h"
+
+#if defined ZEN_WIN
 #include "win.h"
 #include <objbase.h>      //CoTaskMemFree
 #include <shlobj.h>       //SHGetKnownFolderPath
@@ -341,3 +344,4 @@ std::wstring zen::getUnresolvedPathError(const Zstring& pathPhrase)
         return L"The volume \"" + name + L"\" was not available before, but is now: " + drives + L"\nPlease try again.";
     return L"There is no local drive with the volume name \"" + name + L"\".";
 }
+#endif
