@@ -107,6 +107,9 @@ struct RunResult
 RunResult compareOnly(const SyncCfg& cfg); //throws on engine exceptions it should never let through
 RunResult runSync    (const SyncCfg& cfg); //compare() + synchronize(), with the directory locks held across both, like a batch run
 
+//TempFileBuffer::createTempFiles(): what the GUI does before it opens items of a server; errors go into result
+void createTempFiles(fff::TempFileBuffer& tempFiles, const std::set<fff::FileDescriptor>& workLoad, RunResult& result);
+
 //the run must report no error (warnings are allowed unless the test checks them)
 #define CHECK_NO_ERRORS(res)                                                                         \
     do {                                                                                            \

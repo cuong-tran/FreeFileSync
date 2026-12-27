@@ -660,6 +660,10 @@ public:
         no drive letter in AfsPath: relative to the root folder                                                                             */
     Zstring getNativePath(const AfsPath& itemPath) const //throw FileError
     {
+        if (startsWith(rootPath_, Zstr("?:"))) //zen/resolve_path.cpp
+            throw FileError(replaceCpy(_("Cannot read file attributes of %x."), L"%x", fmtPath(getNativePathUnchecked(itemPath))),
+                            L"Paths that begin with a volume name ([name]) or a special folder macro (%csidl_...%) are not supported by this Windows build yet.");
+
         if (contains(itemPath.value, Zstr(':')))
             throw FileError(replaceCpy(_("Cannot read file attributes of %x."), L"%x", fmtPath(getNativePathUnchecked(itemPath))),
                             L"The character \":\" is not allowed in item names on Windows.");

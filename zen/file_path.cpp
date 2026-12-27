@@ -46,7 +46,8 @@ std::optional<PathComponents> zen::parsePathComponents(const Zstring& itemPath)
 #if defined ZEN_WIN
     //drive: "C:\" (also "C:", which appendSeparator() completes); network share: "\\server\share" (without separator, like the
     //volume roots above); a share needs both names
-    if (itemPath.size() >= 2 && isAsciiAlpha(itemPath[0]) && itemPath[1] == ':' && (itemPath.size() == 2 || itemPath[2] == FILE_NAME_SEPARATOR))
+    //"?:\": a volume that could not be found, see zen/resolve_path.cpp: a valid path for us, but not for any file access
+    if (itemPath.size() >= 2 && (isAsciiAlpha(itemPath[0]) || itemPath[0] == '?') && itemPath[1] == ':' && (itemPath.size() == 2 || itemPath[2] == FILE_NAME_SEPARATOR))
         pc = doParse(1 /*sepCountVolumeRoot*/, true /*rootWithSep*/);
     else if (startsWith(itemPath, Zstr("\\\\")) && !startsWith(itemPath, Zstr("\\\\?\\")) && !startsWith(itemPath, Zstr("\\\\.\\")))
     {

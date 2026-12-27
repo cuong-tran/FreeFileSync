@@ -305,7 +305,15 @@ void fff::openFolderInFileBrowser(const AbstractPath& folderPath) //throw FileEr
 {
         if (const Zstring& gdriveUrl = getGoogleDriveFolderUrl(folderPath); //throw FileError
             !gdriveUrl.empty())
-            return openWithDefaultApp(gdriveUrl); //throw FileError
+            return openUrl(gdriveUrl); //throw FileError
+        else if (const Zstring& nativePath = getNativeItemPath(folderPath);
+                 !nativePath.empty())
+            openWithDefaultApp(nativePath); //throw FileError
+#if defined ZEN_WIN //the display path of a folder in an archive is no native path
+        else if (const Zstring& archivePath = getZipArchivePath(folderPath);
+                 !archivePath.empty())
+            openWithDefaultApp(archivePath); //throw FileError
+#endif
         else
-            openWithDefaultApp(utfTo<Zstring>(AFS::getDisplayPath(folderPath))); //throw FileError
+            openUrl(utfTo<Zstring>(AFS::getDisplayPath(folderPath))); //throw FileError
 }

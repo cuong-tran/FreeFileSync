@@ -2573,7 +2573,11 @@ void fff::synchronize(const std::chrono::system_clock::time_point& syncStartTime
         //=> avoid redundant errors in checkBaseFolderStatus() if base folder existence test failed during comparison
         if (getCUD(folderPairStat) == 0 && !folderPairCfg.saveSyncDB)
         {
-            //change of this fork: don't skip conflicts silently, e.g. names that differ only in case, in a mirror job that is in sync otherwise
+            /*  change of this fork: don't skip conflicts silently in a job that is in sync otherwise. That is every kind of conflict:
+                - names that differ only in case, or only in their Unicode normal form (comparison.cpp, NameClashes)
+                - same date, but different size; a date that is invalid (custom directions; mirror and update decide for one side)
+                - content or symlink that could not be compared because of a read error
+                Not on Linux and not between two servers: upstream's behavior                                                         */
             if (folderPairStat.conflictCount() > 0 &&
                 namesClashIfOnlyCaseDiffers(baseFolder.getAbstractPath<SelectSide::left >(),
                                             baseFolder.getAbstractPath<SelectSide::right>()))

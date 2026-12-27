@@ -1,0 +1,47 @@
+// Windows resources of both apps, compiled by the makefiles' win block (windres), which define APP_NAME (FreeFileSync or RealTimeSync),
+// APP_VERSION (14.14, from version/version.h), APP_VERSION_MAJOR and APP_VERSION_MINOR.
+// The icons are those of FreeFileSync 7.6, the last source release that has them; the logo hasn't changed.
+
+#include <winver.h>
+
+#define TO_STR2(x) #x
+#define TO_STR(x) TO_STR2(x)
+
+// Explorer shows the first icon: names come before numbers and are sorted
+#ifdef APP_IS_REALTIMESYNC
+AAAA_APP_ICON ICON "RealTimeSync.ico"
+#else
+AAAA_APP_ICON ICON "FreeFileSync.ico"
+#endif
+
+1 24 "app.manifest"
+
+// wxWidgets' cursors; not its manifest
+#define wxUSE_NO_MANIFEST 1
+#include <wx/msw/wx.rc>
+
+1 VERSIONINFO
+FILEVERSION     APP_VERSION_MAJOR,APP_VERSION_MINOR,0,0
+PRODUCTVERSION  APP_VERSION_MAJOR,APP_VERSION_MINOR,0,0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0" // English (US), Unicode
+        BEGIN
+            VALUE "FileDescription",  TO_STR(APP_NAME)
+            VALUE "FileVersion",      TO_STR(APP_VERSION)
+            VALUE "InternalName",     TO_STR(APP_NAME)
+            VALUE "LegalCopyright",   "Copyright (C) Zenju. GNU General Public License 3"
+            VALUE "Comments",         "Unofficial build: https://github.com/cuong-tran/FreeFileSync"
+            VALUE "OriginalFilename", TO_STR(APP_FILE_NAME)
+            VALUE "ProductName",      TO_STR(APP_NAME)
+            VALUE "ProductVersion",   TO_STR(APP_VERSION)
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

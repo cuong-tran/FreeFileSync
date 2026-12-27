@@ -39,8 +39,21 @@ inline std::unique_ptr<wxColorHook>& refGlobalColorHook()
 
 bool zen::darkModeAvailable()
 {
+#if defined ZEN_WIN //wxMSW: since Windows 10 1903, e.g. not on Windows Server 2019
+    static const bool available = []
+    {
+        try
+        {
+            const std::wstring osVersion = zen::impl::getOsVersionRaw().osVersionRaw; //throw SysError; "10.0.17763"
+            const int buildNumber = stringTo<int>(afterLast(osVersion, L'.', IfNotFoundReturn::none));
+            return buildNumber >= 18362;
+        }
+        catch (const SysError&) { return false; }
+    }();
+    return available;
+#else
     return true;
-
+#endif
 }
 
 
@@ -84,9 +97,23 @@ void zen::colorThemeInit(wxApp& app, ColorTheme colTheme) //throw FileError
                       globalGrayTextColor = wxSystemSettings::GetColour(wxSYS_COLOUR_GRAYTEXT));
 
     //caveat: on macOS there are more themes than light/dark: https://developer.apple.com/documentation/appkit/nsappearance/name-swift.struct
+#if defined ZEN_WIN
+    /*  wxMSW: light, unless asked for something else, and only before the first window is created
+        "System": the system's theme at the start, until the next start. With ColorTheme::System, wxWidgets would follow each switch of the system
+        with the colors, but not with the windows that exist already: a mix of light and dark
+        no dark mode on this Windows version, e.g. settings from another computer: light, and no error, which would become part of each log   */
+    if (!darkModeAvailable())
+        return;
+    const bool wantDark = colTheme == ColorTheme::Dark || (colTheme == ColorTheme::System && *globalDefaultThemeIsDark);
+
+    if (const wxApp::AppearanceResult rv = app.SetAppearance(wantDark ? ColorTheme::Dark : ColorTheme::Light);
+        rv == wxApp::AppearanceResult::Failure && colTheme == ColorTheme::Dark) //else: no dark mode support, e.g. Wine => light is fine
+        throw FileError(_("Failed to update the color theme."), formatSystemError("wxApp::SetAppearance", L"", L"" /*errorMsg*/));
+#else
     if (colTheme != ColorTheme::System && //"System" is already the default for macOS/Linux(GTK3)
         darkModeAvailable())
         changeColorTheme(colTheme); //throw (ErrorRestartRequired), FileError
+#endif
 }
 
 
@@ -150,6 +177,9 @@ void zen::changeColorTheme(ColorTheme colTheme) //throw ErrorRestartRequired, Fi
         refGlobalColorHook() = std::make_unique<SysColorsHook>();
         return;
     }
+#endif
+#if defined ZEN_WIN //the windows keep the theme they were created with: see colorThemeInit()
+    throw ErrorRestartRequired(_("Failed to update the color theme."));
 #endif
     if (colTheme == ColorTheme::System) //SetAppearance(System) isn't working reliably! surprise!?
         colTheme = *globalDefaultThemeIsDark ? ColorTheme::Dark : ColorTheme::Light;

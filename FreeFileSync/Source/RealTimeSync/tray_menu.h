@@ -5,6 +5,7 @@
 // *****************************************************************************
 #pragma once
 
+#include <zen/build_info.h>
 #include <wx/string.h>
 #include "config.h"
 
@@ -15,5 +16,8 @@ enum class CancelReason
     requestGui,
     requestExit
 };
+#if defined ZEN_WIN
+void checkMonitorConfig(const FfsRealConfig& config); //throw FileError: what runFolderMonitor() would refuse at once
+#endif
 CancelReason runFolderMonitor(const FfsRealConfig& config, const wxString& jobname); //jobname may be empty
 }

@@ -312,4 +312,7 @@ void zen::openWithDefaultApp(const Zstring& itemPath) //throw FileError
     catch (SysErrorTimeOut&) {} //child process not failed yet => probably fine :>
     catch (const SysError& e) { throw FileError(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(itemPath)), e.toString()); }
 }
+
+
+void zen::openUrl(const Zstring& url) { openWithDefaultApp(url); } //throw FileError
 #endif

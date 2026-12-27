@@ -5,6 +5,7 @@
 // *****************************************************************************
 #pragma once
 
+#include <vector>
 #include "file_error.h"
 #if defined ZEN_MAC || defined ZEN_WIN
     #include <mutex>
@@ -23,7 +24,22 @@ DEFINE_NEW_SYS_ERROR(SysErrorTimeOut)
             - no support for UNC path and Unicode on Win7; apparently no issue on Win10!
    Linux/macOS: SysErrorTimeOut leaves zombie process behind if timeoutMs is used             */
 
-void openWithDefaultApp(const Zstring& itemPath); //throw FileError
+void openWithDefaultApp(const Zstring& itemPath); //throw FileError; an existing file or folder
+void openUrl(const Zstring& url); //throw FileError; "https://...", also "sftp://..." if a program is registered for it
+
+#if defined ZEN_WIN
+//marks a file as downloaded (Mark of the Web, stream "Zone.Identifier"): Windows warns before it runs such a program (SmartScreen)
+void setMarkOfTheWeb(const Zstring& filePath); //throw FileError
+
+//GUI program: writes to stderr if the caller has redirected it into a file or pipe, e.g. RealTimeSync through cmd.exe; false: nobody would see the text
+bool writeToRedirectedStdErr(const std::string& text);
+
+//starts a program without cmd.exe (e.g. FreeFileSync itself, to restart it) and doesn't wait for it; the arguments arrive as they are
+void startProcess(const Zstring& exePath, const std::vector<Zstring>& args); //throw SysError
+
+//opens the parent folder in File Explorer and selects the item. No command line: names with a comma, % or & are no problem, unlike for "explorer /select,"
+void showInFileManager(const Zstring& itemPath); //throw FileError
+#endif
 
 #if defined ZEN_MAC
 /*  macOS has no pipe2(), SOCK_CLOEXEC or accept4(): a file descriptor created without an atomic close-on-exec flag leaks into a

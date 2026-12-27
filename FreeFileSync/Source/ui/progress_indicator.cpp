@@ -1664,6 +1664,10 @@ void SyncProgressDialogImpl<TopLevelDialog>::onIconize(wxIconizeEvent& event)
             - wxDialog can be minimized but does not also minimize parent
             - iconize events only seen for manual minimize
                 => propagate event to parent                                          */
+#if defined ZEN_WIN
+    if (parentFrame_ && parentFrame_->IsIconized() != event.IsIconized()) //caveat: if window is maximized calling Iconize(false) will erroneously un-maximize!
+        parentFrame_->Iconize(event.IsIconized());
+#endif
     event.Skip();
 }
 
