@@ -196,7 +196,9 @@ cacheSalt()
         salt="$(head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n')" || salt=""
         # a link, not a move: it fails if another process has made the file meanwhile, and then that one's salt is used by both
         if ! echo "$salt" > "$tmp" || ! readSalt "$tmp" > /dev/null; then rm -f "$tmp"; return 1; fi
-        readSalt "$file" > /dev/null || rm -f "$file"
+        # only a damaged file is removed, never one that has just appeared: that is another process's valid salt. (What remains: two
+        # processes that find the same damaged file at the same moment may end with different salts, which costs one more miss)
+        [ ! -e "$file" ] || readSalt "$file" > /dev/null || rm -f "$file"
         ln "$tmp" "$file" 2>/dev/null || true
         rm -f "$tmp"
     fi

@@ -4,8 +4,9 @@
 #   run-test-step.sh <title> <log file> <command> [<argument>...]
 # Understands the output of zen_test and sync_test (Tests/zen/main.cpp: "== <test>", "<file>:<line>: FAILED: ...", "   <n> failure(s)",
 # "== ... test cases, ...") and of Tests/zip_afs/run.sh ("OK" per archive, "FAILED: ..."; its checks have no names).
-# Step output tests-failed=true: at least one test really failed (a failed check, or a test that crashed). A command can fail without
-# that: a fixture that could not be made, a full disk, a test program that doesn't start.
+# Step output tests-failed=true: at least one test really failed (a failed check, or a crash inside a zen or sync test). A command can
+# fail without that: a fixture that could not be made, a full disk, a test program that doesn't start; also a ZIP test program that
+# crashes before a check has failed, because the ZIP tests have no names to tell where.
 # EXPECT_RED=true (a try/<task>-red branch): failing tests are announced as a warning, not an error
 set -uo pipefail
 [ $# -ge 3 ] || { echo "usage: $0 <title> <log file> <command> [<argument>...]" >&2; exit 2; }
@@ -36,11 +37,14 @@ failing="$(awk -v crashed="$crashed" '
 messageFile="$(mktemp "$(t="${TMPDIR:-/tmp}"; echo "${t%/}")/run-test-step.XXXXXX")"
 trap 'rm -f "$messageFile"' EXIT
 grep -E '^(.*:[0-9]+: )?FAILED: ' "$log" | sed -n 1,20p | sed -e "s#${GITHUB_WORKSPACE:-$PWD}/##g" -e "s#$HOME#~#g" > "$messageFile"
-"$(dirname "$0")/mac-runner.sh" scrub "$messageFile"
 messages="$(cat "$messageFile")"
-
 testsFailed=false
 if [ "$rc" != 0 ] && [ -n "$failing$messages" ]; then testsFailed=true; fi
+if "$(dirname "$0")/mac-runner.sh" scrub "$messageFile"; then
+    messages="$(cat "$messageFile")"
+elif [ -n "$messages" ]; then
+    messages="(failed checks not shown here: removing private names from them failed; see the log)"
+fi
 [ -z "${GITHUB_OUTPUT:-}" ] || echo "tests-failed=$testsFailed" >> "$GITHUB_OUTPUT"
 
 indent() { sed "s/^/$1/"; } # <prefix>
