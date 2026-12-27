@@ -5,7 +5,10 @@
 #   FreeFileSync/Bin/FreeFileSync_x64.exe, RealTimeSync_x64.exe
 #   FreeFileSync/Resources/                              with cacert.pem: libcurl needs it besides the certificates Windows has fetched so far
 #   FreeFileSync/License.txt, ThirdPartyLicenses.txt
-# Fails if a program imports a DLL that isn't part of Windows, contains a path of this checkout, or if a file is missing.
+# With FFS_SENTRY=1 (apps built with crash reporting): also FreeFileSync/Bin/crashpad_handler.exe, and its licenses in ThirdPartyLicenses.txt.
+# Fails if a program imports a DLL that isn't part of Windows, contains a path of this checkout, or if a file is missing; if there is any
+# DLL in the package, above all crashpad_wer.dll (sentry-native would register it in the user's registry, which a portable package must
+# not write to); and if the apps have crash reporting without FFS_SENTRY=1 or the other way round.
 # Usage: package-windows.sh <output folder>      prints the zip's path as the last line
 set -euo pipefail
 [ $# -eq 1 ] || { echo "usage: $0 <output folder>" >&2; exit 2; }
@@ -28,7 +31,18 @@ cp -r "$build/Resources" "$stage/"
 rm -f "$stage"/Resources/Gtk3Styles*.css # Linux only
 [ -f "$stage/Resources/Animal.dat" ] || cp "$here/resources/Animal.dat" "$stage/Resources/" # missing in upstream's source package: resources/README.md
 sed 's/\r*$/\r/' "$root/License.txt" > "$stage/License.txt" # line breaks for Notepad of older Windows versions
-sed 's/\r*$/\r/' "$here/resources/third-party-licenses-windows.txt" > "$stage/ThirdPartyLicenses.txt"
+licenses=("$here/resources/third-party-licenses-windows.txt")
+apps=("$stage"/*.exe "$stage"/Bin/*.exe)
+case "${FFS_SENTRY:-}" in
+    1)  licenses+=("$here/resources/third-party-licenses-windows-sentry.txt")
+        for exe in "$stage"/Bin/*.exe; do
+            grep -qaF 'sentry.native' "$exe" || die "FFS_SENTRY=1, but $(basename "$exe") was built without crash reporting"
+        done
+        cp "$build/Bin/crashpad_handler.exe" "$stage/Bin/" ;;
+    "") "$root/Tests/sentry/run.sh" --default-build "${apps[@]}" ;; # no Sentry code, no DSN
+    *)  die "FFS_SENTRY must be empty or 1, not \"$FFS_SENTRY\"" ;;
+esac
+awk 'FNR == 1 && NR > 1 { print "" } { print }' "${licenses[@]}" | sed 's/\r*$/\r/' > "$stage/ThirdPartyLicenses.txt"
 
 resources="$(git -C "$root" ls-files FreeFileSync/Build/Resources)" # all that upstream ships, and Animal.dat
 [ -n "$resources" ] || die "git ls-files knows no resources"
@@ -42,6 +56,9 @@ for exe in "$stage"/*.exe "$stage"/Bin/*.exe; do
     # of our checkout; other paths are those of the machine that built llvm-mingw's own libraries
     if grep -qaF -e "$root" "$exe"; then die "$(basename "$exe") contains a path of the build machine: $root"; fi
 done
+
+dlls="$(find "$stage" -iname '*.dll')"
+[ -z "$dlls" ] || die "DLLs in the package: $dlls"
 
 find "$stage" -exec touch -h -d "@${SOURCE_DATE_EPOCH:-$(git -C "$root" log -1 --format=%ct)}" {} + # the same files give the same zip
 rm -f "$zip"
