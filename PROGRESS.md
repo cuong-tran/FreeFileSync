@@ -39,9 +39,9 @@ Running log for the multi-platform port. The plan is in [`docs/PORTING_PLAN.md`]
 
 ## Paused
 
-Not paused. The pause after M4 step 4 ended on 2026-12-25 at 15:00 (UTC+7): the weekly usage limit had reset and the owner said continue. Step 5 is split in two pull requests: 5a (both apps build and start on Windows, the UI security items from the step 2 to 4 reviews) and 5b (zip package with the launcher, Sentry with PDB upload, the device tryout).
+Paused by the owner on 2026-12-27 at 12:25 (UTC+7) until the 5-hour usage limit resets (13:20). Both engineer sessions are idle. Open pull requests: [#24](https://github.com/cuong-tran/FreeFileSync/pull/24) (M4 step 5a, reviews done, waits for green macOS jobs), [#25](https://github.com/cuong-tran/FreeFileSync/pull/25) (runner library cache, review fixes in, macOS x86_64 to be shown), [#26](https://github.com/cuong-tran/FreeFileSync/pull/26) (login name in sync test logs, reviewed clean, waits for one Mac log), [#27](https://github.com/cuong-tran/FreeFileSync/pull/27) (the same fix for `main`, needs the owner's OK; its Sentry check is red because `main` lacks #20). The owner removed `SessionCreate` on the Mac mini; the runner was offline right after and may still need `./svc.sh start`. To resume: check the runner; "go" to the macOS engineer (diagnostics for the window session, re-run cut-off jobs, then `try/runner-setup`: push, red proof, pull request); merge #26, then #25, into `dev`; the Windows engineer merges `dev` into #24; merge #24; step 5b. Waiting for the owner: OK for #27, the decision on deleting 62 run logs (list in `mac-runner-log-audit-2026-12-27.md` in the shared notes folder), upstream 14.14, the conflict-warning decision.
 
-Still for the owner to confirm or narrow before the M4 pull request: on Windows and macOS a folder pair with nothing to do now still shows the "unresolved conflicts" warning for every kind of conflict, not only case twins (step 4, third review). It changes the released macOS port slightly: a custom or update job compared by differences that carries a standing conflict now warns on nights with nothing else to do. Also waiting: importing upstream 14.14; checks by a person (Mac list and Windows 10/11 recycle bin in Open issues).
+Usage pacing: the two days after the weekly reset used about 47% of the weekly limit.
 
 ## Team
 
