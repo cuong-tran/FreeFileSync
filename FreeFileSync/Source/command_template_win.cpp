@@ -490,7 +490,7 @@ Zstring fff::expandCommandTemplate(const Zstring& cmdTemplate, const std::vector
             if (startsWithAsciiNoCase(ZstringView(text.c_str() + pos, text.size() - pos), "%csidl_"))
             {
                 const Zstring macroName = beforeFirst(Zstring(text.c_str() + pos + 1, text.size() - pos - 1), Zstr('%'), IfNotFoundReturn::all);
-                throw SysError(L"The special folder macro is not known: %" + utfTo<std::wstring>(macroName) + L"%");
+                throw SysError(_("The special folder macro is not known:") + L" %" + utfTo<std::wstring>(macroName) + L"%");
             }
 
     if (!usedMacros.empty())

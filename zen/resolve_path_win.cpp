@@ -111,6 +111,7 @@ std::vector<impl::LocalDrive> getLocalDrives()
     }
 
     std::vector<impl::LocalDrive> output;
+    std::set<std::wstring> devicesWithLetter;
     const DWORD drives = ::GetLogicalDrives();
     for (int i = 0; i < 26; ++i)
         if ((drives & (1u << i)) != 0)
@@ -118,8 +119,10 @@ std::vector<impl::LocalDrive> getLocalDrives()
             const std::wstring driveName{static_cast<wchar_t>(L'A' + i), L':'};
             const std::wstring device = getDeviceName(driveName);
 
+            devicesWithLetter.insert(device);
+
             //"subst X: C:\folder": has the name of the volume of C:, but is no second volume. Network drives: may hang, and have nothing to do with it
-            bool isLocal = true;
+            bool isLocal = !contains(device, L"\\;"); //"\Device\<redirector>\;Z:<session>\server\share"
             for (const wchar_t* prefix : {L"\\??\\", L"\\Device\\Mup", L"\\Device\\LanmanRedirector", L"\\Device\\WebDavRedirector", L"\\Device\\CdRom"})
                 if (startsWithAsciiNoCase(device, prefix))
                     isLocal = false;
@@ -132,11 +135,15 @@ std::vector<impl::LocalDrive> getLocalDrives()
                 if (getVolumeDevice(it->second) == device) //still? else another disk has got the device number since then, and the letter leads to that one
                     volumePath = it->second;
             }
-            else if (!device.empty()) //not known to the mount manager, e.g. some RAM disks and encrypted drives
-                volumePath = L"\\\\?\\GLOBALROOT" + device + L'\\';
+            else if (!device.empty() && !startsWithAsciiNoCase(device, L"\\Device\\HarddiskVolume")) //not known to the mount manager, e.g. some RAM disks and encrypted drives
+                volumePath = L"\\\\?\\GLOBALROOT" + device + L'\\'; //HarddiskVolume<number>: just connected, will have a GUID
 
             output.push_back({driveName + L'\\', volumePath});
         }
+
+    for (const auto& [device, volumePath] : volumePaths)
+        if (!devicesWithLetter.contains(device) && !startsWithAsciiNoCase(device, L"\\Device\\CdRom"))
+            output.push_back({L"", volumePath});
     return output;
 }
 
@@ -145,21 +152,25 @@ impl::VolumeInfo readVolumeInfo(const std::wstring& volumePath) //may block
 {
     ::SetThreadErrorMode(SEM_FAILCRITICALERRORS, nullptr); //card readers: no "there is no disk in the drive"
 
-    if (const UINT type = ::GetDriveTypeW(volumePath.c_str());
-        type == DRIVE_REMOTE || type == DRIVE_CDROM) //of other manufacturers. Unknown types, "no root folder": a drive with a problem => ask
-        return {.ec = ERROR_NO_MEDIA_IN_DRIVE}; //no local volume: isWithoutVolume()
+    const UINT type = ::GetDriveTypeW(volumePath.c_str());
+    if (type == DRIVE_REMOTE || type == DRIVE_CDROM) //of other manufacturers. Unknown types, "no root folder": a drive with a problem => ask
+        return {.ec = ERROR_NO_MEDIA_IN_DRIVE, .removable = true}; //no local volume: isWithoutVolume()
 
     wchar_t name[MAX_PATH + 1] = {};
     DWORD serial = 0;
     if (!::GetVolumeInformationW(volumePath.c_str(), name, MAX_PATH + 1, &serial, nullptr, nullptr, nullptr, 0))
-        return {.ec = ::GetLastError()};
-    return {.name = name, .serial = serial};
+    {
+        const DWORD ec = ::GetLastError();
+        return {.ec = ec != ERROR_SUCCESS ? ec : ERROR_GEN_FAILURE, .removable = type == DRIVE_REMOVABLE};
+    }
+    return {.removable = type == DRIVE_REMOVABLE, .name = name, .serial = serial};
 }
 
 
-bool isWithoutVolume(uint32_t ec) //e.g. an empty card reader. All other errors: there may be a volume, with any name
+//e.g. an empty card reader. All other errors: there may be a volume, with any name. Also "not ready" of a hard disk: it may be starting
+bool isWithoutVolume(const impl::VolumeInfo& info)
 {
-    return ec == ERROR_NOT_READY || ec == ERROR_NO_MEDIA_IN_DRIVE;
+    return info.removable && (info.ec == ERROR_NOT_READY || info.ec == ERROR_NO_MEDIA_IN_DRIVE);
 }
 
 
@@ -215,7 +226,7 @@ VolumeAnswers askVolumes(const std::vector<impl::LocalDrive>& drives, std::chron
                     query->answer = info;
                     all.running.erase(volumePath);
 
-                    if (info.ec == ERROR_SUCCESS || isWithoutVolume(info.ec))
+                    if (info.ec == ERROR_SUCCESS || isWithoutVolume(info))
                         all.slowVolumes.erase(volumePath);
                     else if (std::chrono::steady_clock::now() > query->startTime + limit)
                         all.slowVolumes.insert(volumePath);
@@ -244,83 +255,127 @@ impl::VolumeApi getVolumeApi()
 }
 
 
+std::wstring replaceName(const std::wstring& text, const std::wstring& name) { return replaceCpy(text, L"%x", name); }
+
+
 /*  Which drive has this volume name? A mirror job deletes files on the drive that is found, so the wrong one is much worse than none. Drives may be
     plugged in, removed or replaced at any time, and a USB disk that wakes up may go away for a moment and come back as another device, or another
     disk may get its letter:
     - A volume is known by its volume path, and its name is read through this path, never through a drive letter, which may lead to another disk by now.
-    - All drives are asked twice: the result counts only if nothing has changed from one time to the other, neither the volumes behind the letters
-      nor their names, serial numbers and errors. This is also the last check that the letter leads to the volume whose name was read.
+    - All drives are asked, and the list of drives must be the same afterwards (else: ask again).
+    - The one that was found is confirmed: all volumes are asked once more, without waiting for slow ones, then the one that was found, last the list
+      of drives. Everything must be as before, also serial numbers: a card reader keeps its volume path when another card is put in.
     - "doubts": a volume that may have the name (no answer, an error), or that had it for a moment, and then went away or changed. The next lookup
       starts from scratch, and succeeds if things have settled.
 
-    What remains, as for any path with a drive letter:
-    - the letter gets another disk after the last check
+    What remains:
+    - the letter gets another disk, or the drive another card, after the last check: as for any path with a drive letter
     - a disk that has its letter only between two looks at the list of drives is never seen
-    - a drive that answers "not ready" is taken for an empty one
-    - a drive that the mount manager doesn't know has no GUID, only a device number, which another disk may get after it is gone          */
+    - another card with this name that is put into a slow drive while it is asked for the second time
+    - a volume without drive letter (not assigned, or mounted in a folder) counts if it has the name, but is ignored if it doesn't answer at once or
+      with an error: system partitions must not get in the way
+    - a drive that the mount manager doesn't know has no GUID, only a device name, which another one may get after it is gone
+    - FindFirstVolumeW() and QueryDosDeviceW() are called without time limit: whether they can block for a broken disk isn't documented       */
 struct VolumeLookup
 {
     std::vector<Zstring> rootPaths; //of the volumes with this name
+    bool foundWithoutLetter = false; //one more volume with this name
     std::map<Zstring /*root path*/, std::wstring> doubts; //one reason for each drive
 };
 VolumeLookup lookUpVolume(const Zstring& volumeName)
 {
     const impl::VolumeApi api = getVolumeApi();
     const auto deadline = std::chrono::steady_clock::now() + api.timeLimit;
+    const std::chrono::milliseconds timeLimitQuick = api.timeLimit / 20;
 
     auto hasName = [&](const std::optional<impl::VolumeInfo>& answer) { return answer && answer->ec == ERROR_SUCCESS && equalNativePath(utfTo<Zstring>(answer->name), volumeName); };
-    auto isUnclear = [](const std::optional<impl::VolumeInfo>& answer) { return !answer || (answer->ec != ERROR_SUCCESS && !isWithoutVolume(answer->ec)); };
+    auto isUnclear = [](const std::optional<impl::VolumeInfo>& answer) { return !answer || (answer->ec != ERROR_SUCCESS && !isWithoutVolume(*answer)); };
 
-    std::vector<impl::LocalDrive> drives = api.getDrives();
+    auto getAnswer = [](const VolumeAnswers& answers, const impl::LocalDrive& drive) -> std::optional<impl::VolumeInfo>
+    {
+        const auto it = answers.find(drive.volumePath);
+        return it != answers.end() ? it->second : std::nullopt; //also if the volume isn't known: e.g. just being removed
+    };
+    auto getWithLetter = [](std::vector<impl::LocalDrive> drives)
+    {
+        std::erase_if(drives, [](const impl::LocalDrive& drive) { return drive.rootPath.empty(); });
+        return drives;
+    };
+
+    VolumeLookup output;
+    auto addDoubt = [&](const impl::LocalDrive& drive, const std::wstring& text, const std::wstring& details = {})
+    {
+        output.doubts.emplace(utfTo<Zstring>(drive.rootPath), replaceName(text, drive.rootPath) + details);
+    };
+
+    std::vector<impl::LocalDrive> drivesAll = api.getDrives();
+    std::vector<impl::LocalDrive> drives = getWithLetter(drivesAll);
     VolumeAnswers answers;
     std::vector<std::pair<impl::LocalDrive, std::optional<impl::VolumeInfo>>> candidates; //each time a volume had the name, or may have had it
 
-    bool confirmed = false;
-    while (!confirmed)
+    for (;;)
     {
-        const VolumeAnswers answersOld = std::exchange(answers, askVolumes(drives, api.timeLimit, deadline));
+        answers = askVolumes(drives, api.timeLimit, deadline);
 
         for (const impl::LocalDrive& drive : drives)
-        {
-            const auto it = answers.find(drive.volumePath);
-            const std::optional<impl::VolumeInfo> answer = it != answers.end() ? it->second : std::nullopt; //none if the volume isn't known: e.g. just being removed
-            if (hasName(answer) || isUnclear(answer))
+            if (const std::optional<impl::VolumeInfo> answer = getAnswer(answers, drive);
+                hasName(answer) || isUnclear(answer))
                 candidates.emplace_back(drive, answer);
-        }
 
-        const std::vector<impl::LocalDrive> drivesOld = std::exchange(drives, api.getDrives());
-        confirmed = drives == drivesOld && answers == answersOld;
-
-        if (std::any_of(answers.begin(), answers.end(), [](const auto& item) { return !item.second; }) || std::chrono::steady_clock::now() >= deadline)
+        const std::vector<impl::LocalDrive> drivesOld = std::exchange(drivesAll, api.getDrives());
+        drives = getWithLetter(drivesAll);
+        if (drivesAll == drivesOld)
             break;
+        if (std::any_of(answers.begin(), answers.end(), [](const auto& item) { return !item.second; }) || std::chrono::steady_clock::now() >= deadline)
+        {
+            output.doubts.emplace(Zstring(), _("Drives are being connected or removed at the moment."));
+            break;
+        }
     }
 
-    VolumeLookup output;
+    impl::LocalDrive driveFound;
     std::set<std::wstring> volumePathsFound;
     for (const impl::LocalDrive& drive : drives)
-    {
-        std::wstring doubt;
         if (drive.volumePath.empty())
-            doubt = L"The volume of the drive " + drive.rootPath + L" is not known.";
-        else if (const auto it = answers.find(drive.volumePath); it == answers.end())
-            doubt = L"The drive " + drive.rootPath + L" has just been connected.";
-        else if (!it->second)
-            doubt = L"The drive " + drive.rootPath + L" does not answer.";
-        else if (isUnclear(it->second))
-            doubt = L"The name of the volume " + drive.rootPath + L" cannot be read: " + formatSystemError("GetVolumeInformation", static_cast<ErrorCode>(it->second->ec));
-        else if (hasName(it->second) && volumePathsFound.insert(drive.volumePath).second) //two letters for one volume: take the first
+            addDoubt(drive, _("The volume of the drive %x is not known."));
+        else if (!answers.contains(drive.volumePath))
+            addDoubt(drive, _("The drive %x has just been connected."));
+        else if (const std::optional<impl::VolumeInfo> answer = getAnswer(answers, drive); !answer)
+            addDoubt(drive, _("The drive %x does not answer."));
+        else if (isUnclear(answer))
+            addDoubt(drive, _("The name of the volume %x cannot be read."), L' ' + formatSystemError("GetVolumeInformation", static_cast<ErrorCode>(answer->ec)));
+        else if (hasName(answer) && volumePathsFound.insert(drive.volumePath).second) //two letters for one volume: take the first
+        {
             output.rootPaths.push_back(utfTo<Zstring>(drive.rootPath));
+            driveFound = drive;
+        }
 
-        if (!doubt.empty())
-            output.doubts.emplace(utfTo<Zstring>(drive.rootPath), doubt);
-    }
+    const std::wstring textReplaced = _("The drive %x has just been removed or replaced.");
     for (const auto& [drive, answer] : candidates)
-        if (const auto it = answers.find(drive.volumePath);
-            std::find(drives.begin(), drives.end(), drive) == drives.end() || it == answers.end() || it->second != answer)
-            output.doubts.emplace(utfTo<Zstring>(drive.rootPath), L"The drive " + drive.rootPath + L" has just been removed or replaced.");
+        if (std::find(drives.begin(), drives.end(), drive) == drives.end() || getAnswer(answers, drive) != answer)
+            addDoubt(drive, textReplaced);
 
-    if (!confirmed && output.doubts.empty())
-        output.doubts.emplace(Zstring(), L"Drives are being connected or removed at the moment.");
+    if (output.rootPaths.size() == 1 && output.doubts.empty()) //confirm
+    {
+        const VolumeAnswers answers2 = askVolumes(drivesAll, timeLimitQuick, std::chrono::steady_clock::now() + timeLimitQuick);
+        for (const impl::LocalDrive& drive : drivesAll)
+            if (const std::optional<impl::VolumeInfo> answer = getAnswer(answers2, drive); answer)
+            {
+                if (!drive.rootPath.empty())
+                {
+                    if (answer != getAnswer(answers, drive))
+                        addDoubt(drive, textReplaced);
+                }
+                else if (hasName(answer))
+                    output.foundWithoutLetter = true;
+            }
+
+        if (getAnswer(askVolumes({driveFound}, api.timeLimit, std::max(deadline, std::chrono::steady_clock::now() + timeLimitQuick)), driveFound) != getAnswer(answers, driveFound))
+            addDoubt(driveFound, textReplaced);
+
+        if (api.getDrives() != drivesAll)
+            output.doubts.emplace(Zstring(), _("Drives are being connected or removed at the moment."));
+    }
     return output;
 }
 
@@ -370,27 +425,29 @@ std::optional<Zstring> zen::getVolumeByName(const Zstring& volumeName)
         return std::nullopt;
 
     const VolumeLookup lookup = lookUpVolume(volumeName);
-    if (lookup.rootPaths.size() == 1 && lookup.doubts.empty())
+    if (lookup.rootPaths.size() == 1 && !lookup.foundWithoutLetter && lookup.doubts.empty())
         return lookup.rootPaths[0];
 
     const std::wstring name = L'"' + utfTo<std::wstring>(volumeName) + L'"';
     std::wstring msg;
-    if (lookup.rootPaths.size() > 1)
+    if (lookup.rootPaths.size() > 1 || lookup.foundWithoutLetter)
     {
-        msg = L"Several volumes have the name " + name + L": ";
+        msg = replaceName(_("Several volumes have the name %x:"), name);
         for (const Zstring& rootPath : lookup.rootPaths)
-            msg += (rootPath == lookup.rootPaths[0] ? L"" : L", ") + utfTo<std::wstring>(rootPath);
-        msg += L"\nRename one of them, or use the drive letter.";
+            msg += (rootPath == lookup.rootPaths[0] ? L" " : L", ") + utfTo<std::wstring>(rootPath);
+        if (lookup.foundWithoutLetter)
+            msg += L", " + _("a volume without drive letter");
+        msg += L'\n' + _("Rename one of them, or use the drive letter.");
     }
     else if (!lookup.doubts.empty())
     {
-        msg = L"It is not certain which drive has the volume name " + name + L':';
+        msg = replaceName(_("It is not certain which drive has the volume name %x:"), name);
         for (const auto& [rootPath, reason] : lookup.doubts)
             msg += L'\n' + reason;
-        msg += L"\nPlease try again, or use the drive letter."; //don't name the one that was found: it may be the wrong one
+        msg += L'\n' + _("Please try again, or use the drive letter."); //don't name the one that was found: it may be the wrong one
     }
     else
-        msg = L"There is no local drive with the volume name " + name + L'.';
+        msg = replaceName(_("There is no local drive with the volume name %x."), name);
 
     VolumeQueries& all = getVolumeQueries();
     std::lock_guard dummy(all.lock);
@@ -418,14 +475,14 @@ std::wstring zen::getUnresolvedPathError(const Zstring& pathPhrase)
     const Zstring name = getNameInBrackets(pathPhrase);
     if (name.empty())
         return startsWith(pathPhrase, Zstr('%')) ?
-               L"The special folder macro is not known: " + utfTo<std::wstring>(pathPhrase) :
-               L"The volume name is missing: " + utfTo<std::wstring>(pathPhrase);
+               _("The special folder macro is not known:") + L' ' + utfTo<std::wstring>(pathPhrase) :
+               _("The volume name is missing:") + L' ' + utfTo<std::wstring>(pathPhrase);
 
     //the reasons of the lookup that failed: things may have changed since then
     VolumeQueries& all = getVolumeQueries();
     std::lock_guard dummy(all.lock);
     if (const auto it = all.lookupErrors.find(name); it != all.lookupErrors.end())
         return it->second;
-    return L"The volume \"" + utfTo<std::wstring>(name) + L"\" was not found.\nPlease try again."; //"?:\[name]" that doesn't come from a lookup
+    return replaceName(_("The volume %x was not found."), L'"' + utfTo<std::wstring>(name) + L'"') + L'\n' + _("Please try again, or use the drive letter."); //"?:\[name]" that doesn't come from a lookup
 }
 #endif

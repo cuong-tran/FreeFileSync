@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <zen/file_access.h>
 #include <zen/file_io.h>
@@ -1750,7 +1751,29 @@ TEST_CASE(windowsSpecialFolders)
     CHECK_EQUAL(getResolvedFilePath("[]\\a"), Zstring("?:\\[]\\a"));
     CHECK_EQUAL(getResolvedFilePath("[a"),    Zstring("?:\\[a"));
     CHECK(contains(getUnresolvedPathError("%csidl_unknown%\\a"), L"%csidl_unknown%"));
-    CHECK(contains(getUnresolvedPathError("[zen no such volume]\\a"), L"no local drive with the volume name \"zen no such volume\""));
+    //how the drives of this computer are found; Wine doesn't always have a GUID for Z:, and can't read a name through the device path
+    const impl::VolumeApi api = impl::setVolumeApi({});
+    impl::setVolumeApi(api);
+    bool allHaveGuid = true;
+    for (const impl::LocalDrive& drive : api.getDrives())
+    {
+        const bool haveGuid = startsWith(drive.volumePath, L"\\\\?\\Volume{");
+        std::cout << "   " << (drive.rootPath.empty() ? "no letter," : utfTo<std::string>(drive.rootPath)) << (haveGuid ? " volume GUID" : drive.volumePath.empty() ? " not known" : " device path");
+        if (!drive.volumePath.empty())
+        {
+            const auto startTime = std::chrono::steady_clock::now();
+            const impl::VolumeInfo info = api.readVolumeInfo(drive.volumePath);
+            std::cout << ", error code " << info.ec << (info.removable ? ", removable" : "") << ", " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startTime).count() << " ms";
+        }
+        std::cout << std::endl;
+        if (!drive.rootPath.empty())
+            allHaveGuid = allHaveGuid && haveGuid;
+    }
+    if (allHaveGuid || !wineLacks("a volume GUID for each drive"))
+    {
+        CHECK_EQUAL(getResolvedFilePath("[zen no such volume]\\a"), Zstring("?:\\[zen no such volume]\\a"));
+        CHECK(contains(getUnresolvedPathError("[zen no such volume]\\a"), L"no local drive with the volume name \"zen no such volume\""));
+    }
 }
 
 
@@ -1773,6 +1796,23 @@ SANDBOX_TEST_CASE(windowsVolumeName)
     CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\"), drive);
     CHECK_EQUAL(getResolvedFilePath("C:\\[Zen & Test 1]\\a"), Zstring("C:\\[Zen & Test 1]\\a")); //only at the beginning
 
+    //a volume can be read through its GUID and, if it has none, through its device: the same answer. When it is gone, neither leads to another one
+    const impl::VolumeApi api = impl::setVolumeApi({});
+    impl::setVolumeApi(api);
+    std::wstring guidPath;
+    for (const impl::LocalDrive& d : api.getDrives())
+        if (utfTo<Zstring>(d.rootPath) == drive)
+            guidPath = d.volumePath;
+    CHECK(startsWith(guidPath, L"\\\\?\\Volume{"));
+    std::wstring device(1000, L'\0');
+    CHECK(::QueryDosDeviceW(utfTo<std::wstring>(drive).substr(0, 2).c_str(), device.data(), static_cast<DWORD>(device.size())) != 0);
+    const std::wstring devicePath = L"\\\\?\\GLOBALROOT" + std::wstring(device.c_str()) + L"\\";
+    const impl::VolumeInfo volumeInfo = api.readVolumeInfo(guidPath);
+    CHECK(volumeInfo.ec == ERROR_SUCCESS && volumeInfo.name == L"Zen & Test 1" && volumeInfo.serial != 0);
+    CHECK(api.readVolumeInfo(devicePath) == volumeInfo);
+    if (!(api.readVolumeInfo(devicePath) == volumeInfo))
+        std::cerr << "      " << utfTo<std::string>(devicePath) << ": error code " << api.readVolumeInfo(devicePath).ec << std::endl;
+
     auto haveAlias = [&]
     {
         const std::vector<Zstring> aliases = getPathPhraseAliases(folderPath);
@@ -1794,14 +1834,21 @@ SANDBOX_TEST_CASE(windowsVolumeName)
     CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), folderPath);
     CHECK(::DefineDosDeviceW(DDD_REMOVE_DEFINITION, substDrive.c_str(), nullptr));
 
-    //a drive that can't be read: may be the right one. A network drive isn't asked
-    for (const auto& [device, isLocal] : {std::pair<const wchar_t*, bool>{L"\\Device\\zen no such device", true}, std::pair<const wchar_t*, bool>{L"\\Device\\Mup\\zen-no-such-server\\share", false}})
+    //a drive that can't be read, or that has no GUID yet: may be the right one. A network drive isn't asked
+    const std::pair<std::wstring /*device*/, std::wstring /*error*/> devices[]
     {
-        CHECK(::DefineDosDeviceW(DDD_RAW_TARGET_PATH, substDrive.c_str(), device));
-        CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), isLocal ? Zstring("?:\\[Zen & Test 1]\\a\\b") : folderPath);
-        if (isLocal)
-            CHECK(contains(getUnresolvedPathError("[Zen & Test 1]\\a\\b"), L"The name of the volume " + substDrive + L"\\ cannot be read"));
-        CHECK(::DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION, substDrive.c_str(), device));
+        {L"\\Device\\zen no such device",     L"The name of the volume " + substDrive + L"\\ cannot be read"},
+        {L"\\Device\\HarddiskVolume987654",   L"The volume of the drive " + substDrive + L"\\ is not known"},
+        {L"\\Device\\Mup\\zen-no-such-server\\share", L""},
+        {L"\\Device\\zen no such redirector\\;" + substDrive + L"0\\server\\share", L""},
+    };
+    for (const auto& [device, error] : devices)
+    {
+        CHECK(::DefineDosDeviceW(DDD_RAW_TARGET_PATH, substDrive.c_str(), device.c_str()));
+        CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), !error.empty() ? Zstring("?:\\[Zen & Test 1]\\a\\b") : folderPath);
+        if (!error.empty())
+            CHECK(contains(getUnresolvedPathError("[Zen & Test 1]\\a\\b"), error));
+        CHECK(::DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION, substDrive.c_str(), device.c_str()));
     }
     CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), folderPath);
 
@@ -1815,6 +1862,8 @@ SANDBOX_TEST_CASE(windowsVolumeName)
     CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), folderPath);
 
     volume.detach(); //throw SysError; e.g. a USB stick that RealTimeSync waits for
+    CHECK(api.readVolumeInfo(guidPath)  .ec != ERROR_SUCCESS);
+    CHECK(api.readVolumeInfo(devicePath).ec != ERROR_SUCCESS);
     CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), Zstring("?:\\[Zen & Test 1]\\a\\b"));
 }
 
@@ -1828,12 +1877,16 @@ TEST_CASE(windowsVolumeNameIncomplete)
         DWORD ec = ERROR_SUCCESS;
         bool hangs = false; //doesn't answer as long as it is connected
         uint32_t serial = 1;
+        bool removable = false;
         int questions = 0;
+        int answers = 0;
     };
     struct Computer
     {
         std::map<int /*ID*/, Disk> disks; //also without drive letter: not connected
         std::map<wchar_t, int /*disk ID*/> letters;
+        std::set<int /*disk ID*/> withoutLetter; //connected, too
+        std::function<void(Computer& pc)> onSecondQuestion; //to the disk of F:, after E: has answered twice; then the disk needs some time
 
         void connect(wchar_t letter, int id, const Disk& disk) { disks[id] = disk; letters[letter] = id; }
     };
@@ -1849,6 +1902,9 @@ TEST_CASE(windowsVolumeNameIncomplete)
         {
             for (const auto& [letter, id] : pc.letters)
                 if (path == getVolumePath(id) || path == std::wstring{letter, L':', L'\\'})
+                    return id;
+            for (const int id : pc.withoutLetter)
+                if (path == getVolumePath(id))
                     return id;
             return {};
         }
@@ -1870,6 +1926,8 @@ TEST_CASE(windowsVolumeNameIncomplete)
         std::vector<impl::LocalDrive> drives;
         for (const auto& [letter, id] : fake->pc.letters)
             drives.push_back({{letter, L':', L'\\'}, id == 0 ? L"" : Fake::getVolumePath(id)});
+        for (const int id : fake->pc.withoutLetter)
+            drives.push_back({L"", Fake::getVolumePath(id)});
         return drives;
     },
     [fake](const std::wstring& path) -> impl::VolumeInfo
@@ -1877,14 +1935,23 @@ TEST_CASE(windowsVolumeNameIncomplete)
         std::unique_lock dummy(fake->lock);
         if (const std::optional<int> id = fake->getDisk(path))
         {
-            ++fake->pc.disks[*id].questions;
+            if (++fake->pc.disks[*id].questions == 2 && fake->pc.onSecondQuestion && fake->getDisk(L"F:\\") == id)
+            {
+                const int idE = fake->getDisk(L"E:\\").value_or(0);
+                fake->changed.wait_for(dummy, std::chrono::seconds(1), [&] { return fake->pc.disks[idE].answers >= 2; });
+                std::exchange(fake->pc.onSecondQuestion, nullptr)(fake->pc);
+                fake->changed.notify_all();
+                fake->changed.wait_for(dummy, std::chrono::milliseconds(500), [&] { return fake->finished; });
+            }
             fake->changed.wait(dummy, [&] { return fake->finished || fake->getDisk(path) != id || !fake->pc.disks[*id].hangs; }); //still before the name is read
         }
         const std::optional<int> idNow = fake->getDisk(path);
         if (!idNow)
             return {.ec = ERROR_PATH_NOT_FOUND};
-        const Disk& disk = fake->pc.disks[*idNow];
-        return disk.ec != ERROR_SUCCESS ? impl::VolumeInfo{.ec = disk.ec} : impl::VolumeInfo{.name = disk.name, .serial = disk.serial};
+        Disk& disk = fake->pc.disks[*idNow];
+        ++disk.answers;
+        fake->changed.notify_all();
+        return disk.ec != ERROR_SUCCESS ? impl::VolumeInfo{.ec = disk.ec, .removable = disk.removable} : impl::VolumeInfo{.removable = disk.removable, .name = disk.name, .serial = disk.serial};
     }, timeLimit});
     ZEN_ON_SCOPE_EXIT(impl::setVolumeApi(oldApi); std::lock_guard dummy(fake->lock); fake->finished = true; fake->changed.notify_all());
 
@@ -1904,6 +1971,7 @@ TEST_CASE(windowsVolumeNameIncomplete)
         change([&](Computer& pc)
         {
             pc.letters.clear();
+            pc.withoutLetter.clear();
             pc.connect(L'C', SYSTEM,   {.name = L"System"});
             pc.connect(L'E', BACKUP,   {.name = L"Backup"});
             pc.connect(L'F', diskIdF = ++newId, diskF);
@@ -2020,6 +2088,60 @@ TEST_CASE(windowsVolumeNameIncomplete)
     CHECK_EQUAL(resolveDuringG([&](Computer& pc) { std::swap(pc.letters[L'E'], pc.letters[L'F']); pc.disks[diskIdF].name = L"Other"; }), unresolved);
     CHECK_EQUAL(getResolvedFilePath(phrase), Zstring("F:\\mirror"));
 
+    //another card in the reader E:, which keeps its volume path, while C: is waking up; the first card was the only "Backup"
+    const Disk card{.name = L"Backup", .serial = 1, .removable = true};
+    auto resolveDuringC = [&](const Disk& newCard)
+    {
+        reset({.name = L"Other"});
+        change([&](Computer& pc) { pc.disks[BACKUP] = card; pc.disks[SYSTEM].hangs = true; });
+        std::thread t([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); change([&](Computer& pc) { pc.disks[BACKUP] = newCard; pc.disks[SYSTEM].hangs = false; }); });
+        const Zstring path = getResolvedFilePath(phrase);
+        t.join();
+        return path;
+    };
+    CHECK_EQUAL(resolveDuringC(card), onE);
+    CHECK_EQUAL(resolveDuringC({.name = L"Photos", .serial = 2, .removable = true}), unresolved);
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+    CHECK(contains(getUnresolvedPathError(phrase), L"no local drive"));
+    CHECK_EQUAL(resolveDuringC({.name = L"Backup", .serial = 2, .removable = true}), unresolved); //the same name: only the serial number tells
+    CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+    CHECK_EQUAL(resolveDuringC({.ec = ERROR_NOT_READY, .removable = true}), unresolved);
+
+    //...the same during the second question, while F: takes its time
+    for (const Disk& newCard : {Disk{.name = L"Photos", .serial = 2, .removable = true}, Disk{.name = L"Backup", .serial = 2, .removable = true}, Disk{.ec = ERROR_NOT_READY, .removable = true}})
+    {
+        reset({.name = L"Other"});
+        change([&](Computer& pc) { pc.disks[BACKUP] = card; pc.onSecondQuestion = [newCard](Computer& pc2) { pc2.disks[BACKUP] = newCard; }; });
+        CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+        CHECK(contains(getUnresolvedPathError(phrase), L"E:\\ has just been removed or replaced"));
+    }
+    //...its letter gets another disk: the volume itself still answers
+    reset({.name = L"Other"});
+    change([&](Computer& pc) { pc.onSecondQuestion = [id = ++newId](Computer& pc2) { pc2.connect(L'E', id, {.name = L"Photos"}); pc2.withoutLetter.insert(BACKUP); }; });
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+
+    //a drive that is slow at the second question has answered before: no problem
+    reset({.name = L"Other"});
+    change([&](Computer& pc) { pc.onSecondQuestion = [](Computer&) {}; });
+    CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+
+    //a volume that has got no drive letter: counts if it has the name, and doesn't get in the way otherwise
+    auto resolveWithout = [&](const Disk& disk)
+    {
+        reset({.name = L"Other"});
+        change([&](Computer& pc) { pc.disks[++newId] = disk; pc.withoutLetter.insert(newId); });
+        return resolveTimed(phrase);
+    };
+    CHECK_EQUAL(resolveWithout({.name = L"Backup"}).first, unresolved);
+    CHECK(contains(getUnresolvedPathError(phrase), L"Several volumes") && contains(getUnresolvedPathError(phrase), L"E:\\, a volume without drive letter"));
+    CHECK_EQUAL(resolveWithout({.name = L"Recovery"}).first, onE);
+    CHECK_EQUAL(resolveWithout({.ec = ERROR_ACCESS_DENIED}).first, onE);
+    {
+        const auto [path, duration] = resolveWithout(sleepingBackup);
+        CHECK_EQUAL(path, onE);
+        CHECK(duration < timeLimit / 2);
+    }
+
     //F: is just being removed when the drives are listed: its volume isn't known anymore
     reset({.name = L"Backup"});
     change([](Computer& pc) { pc.letters[L'F'] = 0; pc.disks[NAMELESS].hangs = true; });
@@ -2052,11 +2174,14 @@ TEST_CASE(windowsVolumeNameIncomplete)
         CHECK(duration < timeLimit + std::chrono::seconds(1));
     }
 
-    //errors: "no disk in the drive" is an answer, all others are not
+    //errors: "no disk in the drive" is an answer, if the drive can be empty. All others are not; a hard disk that isn't ready may be starting
     for (const DWORD ec : {ERROR_NOT_READY, ERROR_NO_MEDIA_IN_DRIVE})
     {
-        reset({.ec = ec});
+        reset({.ec = ec, .removable = true});
         CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+        reset({.ec = ec, .removable = false});
+        CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+        CHECK(contains(getUnresolvedPathError(phrase), L"F:\\ cannot be read"));
     }
     for (const DWORD ec : {ERROR_ACCESS_DENIED, ERROR_UNRECOGNIZED_VOLUME, ERROR_IO_DEVICE, ERROR_FILE_CORRUPT})
     {

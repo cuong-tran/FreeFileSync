@@ -41,13 +41,14 @@ namespace impl
 //what the functions above know about drives: tests replace it by drives that hang, fail or go away. Never use outside of tests!
 struct LocalDrive
 {
-    std::wstring rootPath;   //"E:\\"
+    std::wstring rootPath;   //"E:\\"; empty for a volume without drive letter
     std::wstring volumePath; //"\\\\?\\Volume{<GUID>}\\": the volume that the drive letter leads to at the moment; empty if Windows doesn't tell
     bool operator==(const LocalDrive&) const = default;
 };
 struct VolumeInfo
 {
     uint32_t ec = 0; //Windows error code
+    bool removable = false; //card reader, CD drive...: may be empty
     std::wstring name;
     uint32_t serial = 0;
     bool operator==(const VolumeInfo&) const = default;

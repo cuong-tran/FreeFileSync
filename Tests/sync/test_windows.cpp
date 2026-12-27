@@ -912,11 +912,13 @@ TEST_CASE(syncWinUnresolvedPathPhrases)
     std::filesystem::current_path(std::filesystem::path(utfTo<std::wstring>(currentFolder)));
     ZEN_ON_SCOPE_EXIT(std::filesystem::current_path(oldFolder));
 
+    const bool volumesKnown = !wineLacks("a volume GUID for each drive (not always: Tests/zen, windowsSpecialFolders)"); //else: "It is not certain which drive has..."
     for (const Zstring phrase : {"%csidl_unknown%\\backup", "%CSIDL_x%", "[No such volume]\\folder", "[No such volume]:\\folder", "[No such volume]", "[No such volume]/folder"})
     {
         const RunResult res = runSync({.left = left, .right = phrase});
         CHECK(!res.errors.empty() || !res.warnings.empty());
-        const std::string reason = startsWith(phrase, '[') ? "no local drive with the volume name \"No such volume\"" : "special folder macro is not known";
+        const std::string reason = !startsWith(phrase, '[') ? "special folder macro is not known" :
+                                   volumesKnown ? "no local drive with the volume name \"No such volume\"" : "the volume name \"No such volume\"";
         CHECK(countMessages(res.errors, reason) > 0);
         CHECK(readTree(currentFolder).empty());
         CHECK_THROWS(FileError, AFS::createFolderIfMissingRecursion(createAbstractPath(phrase)));
