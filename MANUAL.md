@@ -166,7 +166,7 @@ Safe alternatives:
 - **A PowerShell script:** `powershell -File C:\my-script.ps1 %item_path%`. Only `-File` works, not `-Command`; options such as `-NoProfile` and `-ExecutionPolicy Bypass` go before it.
 - **`start`:** only with a title and a program with its extension (`start "" notepad.exe %item_path%`), not with a script.
 
-A harmless command can be refused, too, if it contains one of these words: `echo backup for %change_path%` because of `for`. Use another word (`echo backup of %change_path%`) or put the command into a script.
+A harmless command can be refused, too, if it contains one of these words: `echo backup for %change_path%` because of `for`. Use another word (`echo backup of %change_path%`) or put the command into a script. The same goes for a folder with such a name at the end of a path (`D:\backup\ssh`): write `D:\backup\ssh\`. Only the names of Linux distributions, `env` and `fish` are accepted as a folder at the end of a path (`robocopy %local_path% D:\iso\ubuntu`), unless the path could be the program itself.
 
 ## Macros
 

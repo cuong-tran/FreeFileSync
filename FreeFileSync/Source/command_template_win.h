@@ -29,6 +29,7 @@ struct CommandMacro
     - inside quotes with other text ("--file=%item_path%"), after a caret, or with cmd.exe's modifiers (%change_path:~0,3%)
     - anywhere in a command with a program that reads its command line as a command once more: cmd, call, for, PowerShell without -File,
       wscript, bash, ssh... (the list is in the .cpp), and "start", unless it starts a program (*.exe) or opens a single item
+    Refused with or without a file name: an unknown special folder macro (%csidl_...%)
     What is guaranteed, and what is best effort: see the comment at the start of the .cpp                                              */
 Zstring expandCommandTemplate(const Zstring& cmdTemplate, const std::vector<CommandMacro>& macros); //throw SysError
 }

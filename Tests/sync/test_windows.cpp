@@ -737,6 +737,17 @@ TEST_CASE(syncWinCommandTemplates)
         "pwsh-preview.cmd -c %item_path%", "\"C:\\Program Files\\x\\pwsh-preview.cmd\" -c %item_path%", "ssh.bat x %item_path%",
         "C:\\Git\\bash -c %item_path%", "C:/Git/bash -c %item_path%", "echo a & C:\\Git\\bash -c %item_path%", "if exist x C:\\Git\\usr\\bin\\bash -c %item_path%", //without extension
         "if exist x cmd/c\"C:\\x.exe\" %item_path%", "tool.exe \"C:\\Git\\bin\\bash -c ls\" %item_path%", "tool.exe \"C:\\Windows\\cmd.exe /c type\" %item_path%", "robocopy %item_path% env /mir",
+
+        //in any folder, whatever is before it
+        "if exist C:\\x C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell -Command Remove-Item %item_path%", ">log.txt C:\\Windows\\System32\\OpenSSH\\ssh host %item_path%",
+        "tool.exe \"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell -c type\" %item_path%", "if a==b C:\\tools\\cmd /c %item_path%", "if exist x (echo y) else C:\\tools\\ssh host %item_path%",
+        "2>log.txt C:\\Git\\git-bash -c %item_path%", "tool.exe \"C:\\Program Files\\PowerShell\\7\\pwsh\" -c %item_path%", "tool.exe C:\\tools\\zsh -c %item_path%", "C:\\tools\\cmd/c %item_path%",
+        "tool.exe C:\\tools\\powershell/c %item_path%", "tool.exe C:/tools/ssh host %item_path%", "robocopy %item_path% \"D:\\my cmd\\ssh\" /mir", "robocopy %item_path% D:\\scripts\\powershell /mir",
+        //the names of everyday folders, where they could be programs
+        "if exist x C:\\tools\\env tool %item_path%", "if a==b C:\\tools\\fish -c %item_path%", "if exist x (echo y) else C:\\tools\\env tool %item_path%", ">log.txt C:\\tools\\env tool %item_path%",
+        "2>log.txt C:\\tools\\env tool %item_path%", "2>&1 C:\\tools\\env tool %item_path%", "echo a&C:\\tools\\debian run %item_path%", "(C:\\tools\\ubuntu run %item_path%)", "@if exist x C:\\tools\\env tool %item_path%",
+        "tool.exe C:\\cygwin64\\bin\\env bash %item_path%", "tool.exe C:\\Users\\x\\AppData\\Local\\Microsoft\\WindowsApps\\ubuntu run %item_path%", "tool.exe C:\\tools\\env.exe bash %item_path%",
+        "tool.exe D:\\iso\\ubuntu2404.exe run %item_path%", "tool.exe /usr/local/env bash %item_path%", "tool.exe fish -c %item_path%",
         "echo backup for %item_path%", //harmless, but refused as well: MANUAL.md
     };
     Macros macrosRef = macros;
@@ -793,9 +804,14 @@ TEST_CASE(syncWinCommandTemplates)
     checkAccepted("start \"\" \"C:\\my tools\\a.exe\" %item_path%",   "start \"\" \"C:\\my tools\\a.exe\" @@");
     checkAccepted("start \"title\" /wait /D \"C:\\my x\" a.exe %item_path%", "start \"title\" /wait /D \"C:\\my x\" a.exe @@");
     checkAccepted("start \"\" /max %item_path%",                 "start \"\" /max @@");
-    checkAccepted("robocopy %local_path% D:\\env /mir",          "robocopy @@ D:\\env /mir"); //a folder with the name of such a program
+    for (const Zstring name : {"env", "fish", "debian", "ubuntu", "ubuntu-24.04", "kali", "opensuse", "opensuse-leap", "opensuse-tumbleweed", "sles", "suse-linux-enterprise", "fedora", "fedoraremix",
+                               "almalinux", "oraclelinux"}) //an everyday folder with the name of such a program
+        checkAccepted("robocopy %local_path% D:\\my\\" + name + " /mir", "robocopy @@ D:\\my\\" + name + " /mir");
+    checkAccepted("robocopy %local_path% \"D:\\my cmd\\ubuntu backup\" /mir", "robocopy @@ \"D:\\my cmd\\ubuntu backup\" /mir");
     checkAccepted("robocopy %local_path% D:/bash/env /mir",      "robocopy @@ D:/bash/env /mir");
-    checkAccepted("robocopy %local_path% \"D:\\my cmd\\ssh\" /mir", "robocopy @@ \"D:\\my cmd\\ssh\" /mir");
+    checkAccepted("2>&1 >log.txt robocopy %local_path% D:\\env", "2>&1 >log.txt robocopy @@ D:\\env");
+    checkAccepted("tool.exe C:\\ssh\\x.txt %item_path%",         "tool.exe C:\\ssh\\x.txt @@"); //a folder in the middle
+    checkAccepted("robocopy %local_path% D:\\backup\\ssh\\ /mir", "robocopy @@ D:\\backup\\ssh\\ /mir"); //clearly a folder: MANUAL.md
     checkAccepted("powershell -File C:/bash/env/my-script.ps1 %item_path%", "powershell -File C:/bash/env/my-script.ps1 @@");
     checkAccepted("powershell -File bash/my-script.ps1 %item_path%", "powershell -File bash/my-script.ps1 @@");
     checkAccepted("C:/cmd/ssh/tool.exe %item_path%",             "C:/cmd/ssh/tool.exe @@");
@@ -811,6 +827,9 @@ TEST_CASE(syncWinCommandTemplates)
     CHECK(expandCommandTemplate("if \"%change_action%\"==\"delete\" echo x", {{"%change_action%", {"delete"}}}) == "if \"delete\"==\"delete\" echo x");
 
     CHECK_EQUAL(expandCommandTemplate("robocopy %item_path% %csidl_Resources%\\y", {{"%item_path%", {"a&b"}}}), "robocopy \"a&b\" " + expandMacros("%csidl_Resources%") + "\\y");
+    for (const Zstring templ : {"robocopy %item_path% %csidl_Documnets%\\y /mir", "robocopy C:\\x %csidl_Documnets%\\y /mir", "echo %CSIDL_x", "echo \"%csidl_Resources% %csidl_%\""}) //cmd.exe would leave it as it is
+        CHECK_THROWS(SysError, expandCommandTemplate(templ, macros));
+    CHECK_EQUAL(expandCommandTemplate("echo %item_path%", {{"%item_path%", {"C:\\%csidl_x"}}}), "echo " + escapeCommandArg("C:\\%csidl_x")); //only in the text of the user
 
     //macros in the value of a variable: cmd.exe must never see %change_path%
     ::SetEnvironmentVariableW(L"FFS_TEST_VAR", L"echo %change_path%");

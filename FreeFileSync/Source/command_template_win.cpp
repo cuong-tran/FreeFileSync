@@ -123,6 +123,11 @@ const char* const commandInterpreters[]
 const char* const linuxLaunchers[] {"ubuntu", "kali", "opensuse", "opensuse-leap", "opensuse-tumbleweed", "sles", "suse-linux-enterprise", "fedora", "fedoraremix", "almalinux", "oraclelinux"}; //also with a version: ubuntu2404.exe
 
 
+/*  These names, and those of linuxLaunchers, are also everyday names of folders: "D:\env" (settings, Python), "D:\Photos\fish", "D:\iso\ubuntu-24.04".
+    Only for them, and only without an extension, a path is accepted as the argument of another program: isProgramArgument()
+    All other names are refused in every place, whatever is before them: also a folder "D:\backup\ssh"                            */
+const char* const everydayNames[] {"env", "fish", "debian"};
+
 const char* const programExtensions[] {".exe", ".com", ".cmd", ".bat"};
 
 Zstring getProgramName(Zstring name) //without extension
@@ -135,29 +140,34 @@ Zstring getProgramName(Zstring name) //without extension
 }
 
 
-std::optional<Zstring> findInterpreter(const Zstring& programFileName)
+struct Interpreter
+{
+    Zstring name;
+    bool isEverydayName = false;
+};
+std::optional<Interpreter> findInterpreter(const Zstring& programFileName)
 {
     const Zstring name = getProgramName(programFileName);
     for (const Zstring interpreter : commandInterpreters)
         if (equalAsciiNoCase(name, interpreter))
-            return interpreter;
+            return Interpreter{interpreter, std::find(std::begin(everydayNames), std::end(everydayNames), interpreter) != std::end(everydayNames)};
 
     for (const Zstring launcher : linuxLaunchers)
         if (startsWithAsciiNoCase(name, launcher) &&
             std::all_of(name.begin() + launcher.size(), name.end(), [](Zchar c) { return isDigit(c) || contains(".-_", c); }))
-            return launcher;
+            return Interpreter{launcher, true};
 
     for (const Zstring shortName : {"powers~", "pwsh-p~"}) //8.3 names of the long ones
         if (startsWithAsciiNoCase(name, shortName))
-            return name;
+            return Interpreter{name, false};
     return std::nullopt;
 }
 
 
 /*  "cmd", "@cmd", "'cmd", "C:\Windows\System32\CMD.exe", "C:/Git/bin/bash", "/usr/bin/bash", "cmd/c", and in quotation marks: "cmd /c type"
-    A name alone counts wherever it stands. In a path, only what is a program: not the folders ("C:/bash/my.ps1"), and not "D:\env" as the argument
-    of another program                                                                                                                     */
-std::optional<Zstring> getCommandInterpreter(Zstring word, bool firstOfCommand) //no value if it is none
+    The last name of a path counts, whatever its folder is and wherever the path stands, but not a folder in the middle: "C:/bash/my.ps1"
+    isArgument: see isProgramArgument(); matters for everydayNames only                                                                    */
+std::optional<Zstring> getCommandInterpreter(Zstring word, bool isArgument) //no value if it is none
 {
     trim(word, TrimSide::left, [](Zchar c) { return c == Zstr('@') || c == Zstr('\'') || c == Zstr('`') || c == Zstr(' ') || c == Zstr('\t'); });
 
@@ -172,31 +182,30 @@ std::optional<Zstring> getCommandInterpreter(Zstring word, bool firstOfCommand) 
         const Zstring name(word.c_str() + pos, posEnd - pos);
         const Zchar next = posEnd < word.size() ? word[posEnd] : Zstr('\0');
 
-        if (const std::optional<Zstring> interpreter = findInterpreter(name);
+        if (const std::optional<Interpreter> interpreter = findInterpreter(name);
             interpreter && next != Zstr('\\'))
         {
-            const bool haveExtension = std::any_of(std::begin(programExtensions), std::end(programExtensions), [&](const char* ext) { return endsWithAsciiNoCase(name, ext); });
-            const bool isBareName    = pos == 0;
+            const bool haveExtension   = std::any_of(std::begin(programExtensions), std::end(programExtensions), [&](const char* ext) { return endsWithAsciiNoCase(name, ext); });
             const bool inProgramFolder = [&]
             {
-                for (const char* folderName : {"bin", "sbin", "System32", "SysWOW64", "Sysnative"})
+                for (const char* folderName : {"bin", "sbin", "System32", "SysWOW64", "Sysnative", "WindowsApps"})
                     if (equalAsciiNoCase(folder, folderName))
                         return true;
                 return false;
             }();
             if (haveExtension || inProgramFolder)
-                return interpreter;
+                return interpreter->name;
 
             if (next != Zstr('/')) //the end of the path, or a blank inside of quotation marks
             {
-                if (isBareName || unixPath || (firstOfCommand && next == Zstr('\0')))
-                    return interpreter;
+                if (!interpreter->isEverydayName || !isArgument || pos == 0 /*no path*/ || unixPath)
+                    return interpreter->name;
             }
-            else if (isBareName) //"cmd/c", "bash/my.ps1"
+            else if (pos == 0 || word[pos - 1] != Zstr('/')) //"cmd/c", "C:\x\cmd/c", "bash/my.ps1"; not "C:/bash/my.ps1"
             {
-                const bool isShell = *interpreter == "cmd" || startsWith(*interpreter, "powershell") || startsWith(*interpreter, "pwsh");
-                if (firstOfCommand || isShell || std::none_of(word.begin() + posEnd, word.end(), [](Zchar c) { return c == Zstr('.') || c == Zstr('\\'); }))
-                    return interpreter;
+                const bool isShell = interpreter->name == "cmd" || startsWith(interpreter->name, "powershell") || startsWith(interpreter->name, "pwsh");
+                if (!isArgument || isShell || std::none_of(word.begin() + posEnd, word.end(), [](Zchar c) { return c == Zstr('.') || c == Zstr('\\'); }))
+                    return interpreter->name;
             }
         }
         folder = next == Zstr('\\') || next == Zstr('/') ? name : Zstring();
@@ -212,6 +221,29 @@ bool isBuiltIn(Zstring word, const char* name) //commands of cmd.exe itself: "st
     word = beforeFirst(word, Zstr('/'), IfNotFoundReturn::all);
     trim(word, TrimSide::right, [](Zchar c) { return c == Zstr('.') || c == Zstr(':'); });
     return equalAsciiNoCase(word, name);
+}
+
+
+/*  Is there an ordinary program before this word, in the same command? "robocopy C:\x D:\env"
+    If in doubt, it is none: the word may be the program itself after "if exist x", "else", ">log.txt", "2>&1", or a bracket  */
+bool isProgramArgument(const std::vector<Word>& words, std::vector<Word>::const_iterator itWord)
+{
+    auto isNewStart    = [](const Word& w) { return w.isNewCommand() || contains(w.separators, Zstr('(')) || contains(w.separators, Zstr(')')); };
+    auto isRedirection = [&](std::vector<Word>::const_iterator it) //the file of ">log.txt", the numbers of "2>&1"
+    {
+        if (contains(it->separators, Zstr('<')) || contains(it->separators, Zstr('>')))
+            return true;
+        return std::all_of(it->text.begin(), it->text.end(), [](Zchar c) { return isDigit(c); }) &&
+               it + 1 != words.end() && (startsWith((it + 1)->separators, Zstr('<')) || startsWith((it + 1)->separators, Zstr('>')));
+    };
+    auto it = itWord;
+    while (it != words.begin() && !isNewStart(*it))
+        --it;
+
+    for (; it != itWord; ++it)
+        if (!isRedirection(it))
+            return !isBuiltIn(it->text, "if") && !isBuiltIn(it->text, "else"); //their command comes later, who knows where
+    return false;
 }
 
 
@@ -288,7 +320,8 @@ bool startsProgram(const std::vector<Word>::const_iterator itFirst, const std::v
 
 /*  Our quotation marks and carets are right for one pass through cmd.exe and the program's C runtime. A program that reads its command line as a
     command once more would run parts of a name: "a&b", "$(b)". Such a program is refused wherever it stands in a template with a macro: also
-    if it is harmless there. That is on purpose: where exactly a command begins is up to cmd.exe, and a mistake here would run a file's name  */
+    if it is harmless there. That is on purpose: where exactly a command begins is up to cmd.exe, and a mistake here would run a file's name
+    The only exception are paths that end with one of everydayNames                                                                      */
 void checkSecondInterpreter(const Zstring& markedTemplate, const Zstring& macroName) //throw SysError
 {
     auto refuseProgram = [&](const std::wstring& program)
@@ -303,9 +336,7 @@ void checkSecondInterpreter(const Zstring& markedTemplate, const Zstring& macroN
     const std::vector<Word> words = getWords(markedTemplate);
     for (auto it = words.begin(); it != words.end(); ++it)
     {
-        const bool firstOfCommand = it == words.begin() || it->isNewCommand() || contains(it->separators, Zstr('(')) || contains(it->separators, Zstr(')'));
-
-        if (const std::optional<Zstring> interpreter = getCommandInterpreter(it->text, firstOfCommand))
+        if (const std::optional<Zstring> interpreter = getCommandInterpreter(it->text, isProgramArgument(words, it)))
         {
             Zstring programName = getProgramName(afterLast(afterLast(it->text, Zstr('\\'), IfNotFoundReturn::all), Zstr('/'), IfNotFoundReturn::all));
             trim(programName, TrimSide::left, [](Zchar c) { return c == Zstr('@'); });
@@ -398,6 +429,14 @@ Zstring fff::expandCommandTemplate(const Zstring& cmdTemplate, const std::vector
                 throw SysError(L"An environment variable refers to itself in a Windows command.");
             text = textExp;
         }
+
+    for (const Zstring& text : texts) //misspelled, or not available: cmd.exe would leave it as it is => e.g. a folder with this name
+        for (size_t pos = 0; pos < text.size(); ++pos)
+            if (startsWithAsciiNoCase(ZstringView(text.c_str() + pos, text.size() - pos), "%csidl_"))
+            {
+                const Zstring macroName = beforeFirst(Zstring(text.c_str() + pos + 1, text.size() - pos - 1), Zstr('%'), IfNotFoundReturn::all);
+                throw SysError(L"The special folder macro is not known: %" + utfTo<std::wstring>(macroName) + L"%");
+            }
 
     if (!usedMacros.empty())
     {
