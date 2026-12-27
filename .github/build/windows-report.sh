@@ -265,7 +265,7 @@ check_imports() {
     # an allow-list: the UCRT's api-ms-win-* sets and DLLs that are part of every Windows; anything else (libc++, libwinpthread,
     # libssp, libintl, libiconv, a library of the prefix) should have been linked statically
     local foreign
-    foreign="$(grep -viE '^(api-ms-win-[a-z0-9-]+|kernel32|user32|gdi32|shell32|advapi32|ws2_32|crypt32|bcrypt|ncrypt|ole32|oleaut32|comctl32|comdlg32|uxtheme|oleacc|shlwapi|version|winspool|winspool\.drv|imm32|rpcrt4|winmm|msimg32|iphlpapi|secur32|ntdll|dwmapi|userenv|wininet|winhttp|normaliz|dnsapi|mpr|netapi32|setupapi|cfgmgr32|gdiplus|shcore|propsys|wtsapi32|powrprof)\.(dll|drv)$' <<<"$imports")"
+    foreign="$(grep -viE '^(api-ms-win-[a-z0-9-]+|kernel32|user32|gdi32|shell32|advapi32|ws2_32|crypt32|bcrypt|ncrypt|ole32|oleaut32|comctl32|comdlg32|uxtheme|oleacc|shlwapi|version|winspool|winspool\.drv|imm32|rpcrt4|winmm|msimg32|iphlpapi|secur32|ntdll|dwmapi|userenv|wininet|winhttp|normaliz|dnsapi|mpr|netapi32|setupapi|cfgmgr32|gdiplus|shcore|propsys|wtsapi32|powrprof|dbghelp)\.(dll|drv)$' <<<"$imports")"
     if [ -n "$foreign" ]; then
         echo "error: $out imports DLLs that are not part of Windows (they should have been linked statically):" >&2
         while IFS= read -r dll; do echo "    $dll"; done <<<"$foreign" >&2

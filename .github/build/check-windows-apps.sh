@@ -180,8 +180,8 @@ if [ -f "$install/Bin/crashpad_handler.exe" ]; then
     if [ ${#runner[@]} -gt 0 ]; then appData="$(echo "${WINEPREFIX:-$HOME/.wine}"/drive_c/users/*/AppData/Roaming/FreeFileSync)"; else appData="$(cygpath "$APPDATA")/FreeFileSync"; fi
     dumps() { find "$appData/CrashReports/FreeFileSync/reports" -name '*.dmp' 2> /dev/null | wc -l | tr -d ' '; }
     dumpCountIs() { [ "$(dumps)" -eq "$1" ]; }
-    # crash <settings> <segv or abort>: a batch job that crashes on purpose
-    crash() { local exitCode=0; FFS_TEST_CRASH="$2" run "$install/Bin/FreeFileSync_x64.exe" "$(native "$work")\\mirror.ffs_batch" "$(native "$work")\\$1" 2> "$work/crash.txt" || exitCode=$?; echo "   $2: exit code $exitCode"; [ "$exitCode" -ne 0 ]; }
+    # crash <settings> <segv or abort>: a batch job that crashes on purpose. Wine returns 0 for a program that another one (the handler) ended
+    crash() { local exitCode=0; FFS_TEST_CRASH="$2" run "$install/Bin/FreeFileSync_x64.exe" "$(native "$work")\\mirror.ffs_batch" "$(native "$work")\\$1" 2> "$work/crash.txt" || exitCode=$?; echo "   $2: exit code $exitCode"; [ "$exitCode" -ne 0 ] || [ ${#runner[@]} -gt 0 ]; }
     failed() { echo "::error::$1; dumps: $(dumps)"; sed 's/^/   stderr: /' "$work/crash.txt"; ls -lR "$appData/CrashReports" | head -40; result=1; }
     rm -rf "$appData/CrashReports"
     echo "== crash reporting: crashes before the user has answered are kept"
