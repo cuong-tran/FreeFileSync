@@ -9,6 +9,7 @@
 #   build machine, and uploads the build log with a manifest. Then the informational toolchain report, a compile of every
 #   zen/ source for Windows, the engine library, both apps, the toolchain check program (.github/build/windows-check.cpp, all libraries
 #   linked statically) and the network check program (.github/build/windows-net-check.cpp: zen's sockets, HTTP and OpenSSL code).
+# - "Sentry build": sentry-native with Crashpad (.github/build/build-sentry-native.sh) for builds with crash reporting (FFS_SENTRY=1).
 # - "Wine": runs the check programs under Ubuntu's Wine (.github/build/run-windows-check.sh), including an HTTPS request whose
 #   certificate must verify against the Windows certificate store (Wine's comes from the host's CA certificates) and one to a
 #   local TLS server with a self-signed certificate, which must be refused.
@@ -50,6 +51,8 @@ jobs:
     name: Libraries (x86_64)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    outputs:
+      deps-key: ${{ steps.keys.outputs.deps }}
     defaults:
       run:
         shell: bash # pipefail, so that tee doesn't hide a failed build
@@ -256,6 +259,82 @@ jobs:
             windows-check.exe
             windows-net-check.exe
           if-no-files-found: error
+
+  # crash reporting (FFS_SENTRY=1): sentry-native with Crashpad, cross-compiled against the libraries above, cached on its own
+  sentry:
+    name: Sentry build
+    needs: libraries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      FFS_TARGET: win-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make cmake pkg-config curl xz-utils unzip
+
+      - name: Fetch llvm-mingw
+        run: .github/build/fetch-llvm-mingw.sh
+
+      # built or restored by the "Libraries" job of this run, under the same key
+      - name: Restore libraries
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/deps/win-x86_64
+          key: ${{ needs.libraries.outputs.deps-key }}
+          fail-on-cache-miss: true
+
+      - name: Restore sentry-native
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/sentry/win-x86_64
+          key: sentry-${{ needs.libraries.outputs.deps-key }}-${{ hashFiles('.github/build/build-sentry-native.sh') }}
+
+      - name: Build sentry-native
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: .github/build/build-sentry-native.sh 2>&1 | tee sentry-native.log
+
+      - name: Save sentry-native
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build/sentry/win-x86_64
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      # also on a cache hit: static libraries of x86-64 COFF objects, programs that need Windows' own DLLs only, no path of the build machine
+      - name: Check sentry-native
+        run: |
+          prefix=".build/sentry/win-x86_64"
+          objdump=".build/toolchains/llvm-mingw-$(sed -nE 's/^FFS_LLVM_MINGW_VERSION=([0-9]+).*/\1/p' .github/build/common.sh)-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-objdump"
+          ls -l "$prefix/lib" "$prefix/bin"
+          cat "$prefix/lib/pkgconfig/sentry-native.pc"
+          for file in "$prefix"/lib/lib{sentry,crashpad_client,crashpad_util,mini_chromium}.a "$prefix"/bin/crashpad_handler.exe "$prefix"/bin/crashpad_wer.dll; do
+            test -f "$file" || { echo "::error::$file is missing"; exit 1; }
+            formats="$("$objdump" -f "$file" | sed -n 's/.*file format //p' | sort -u | tr '\n' ' ')"
+            echo "$(basename "$file"): $formats"
+            [[ -n "$formats" && "$formats" =~ ^((pe|coff)-x86-64\ )+$ ]] || { echo "::error::$file holds objects of format $formats"; exit 1; }
+            # /home/runner/work/llvm-mingw: libc++abi's asserts, from the machine that built the llvm-mingw release
+            paths="$(grep -aoE "($GITHUB_WORKSPACE|/home/runner)[[:print:]]{0,80}" "$file" | grep -v '^/home/runner/work/llvm-mingw/' | sort -u || true)"
+            if [ -n "$paths" ]; then echo "::error::$file contains a path of the build machine:"; sed -n 1,20p <<< "$paths"; exit 1; fi
+          done
+          .github/build/windows-report.sh check-imports "$prefix/bin/crashpad_handler.exe"
+          .github/build/windows-report.sh check-imports "$prefix/bin/crashpad_wer.dll"
+
+      - name: Upload the build log
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          path: sentry-native.log
+          archive: false
+          if-no-files-found: ignore
 
   wine:
     name: Wine

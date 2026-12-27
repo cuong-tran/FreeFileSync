@@ -6,7 +6,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 
 if [ "${FFS_TARGET:-}" = win-x86_64 ]; then
-    [ "${FFS_SENTRY:-}" != 1 ] || { echo "error: FFS_SENTRY=1 is not supported for Windows yet (M4 step 5 of docs/PORTING_PLAN.md)" >&2; exit 1; }
     "$SCRIPT_DIR/fetch-llvm-mingw.sh"
     "$SCRIPT_DIR/build-zlib.sh" # Windows only; Linux and macOS use the system's zlib
 fi
