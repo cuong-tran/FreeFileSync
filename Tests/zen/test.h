@@ -26,6 +26,8 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 #include <zen/build_info.h>
 #include <zen/file_error.h>
@@ -178,6 +180,21 @@ inline bool pathExists(const Zstring& itemPath) //does not follow symlinks
     std::error_code ec;
     return std::filesystem::exists(std::filesystem::symlink_status(toPath(itemPath), ec));
 }
+
+/*  the cleanup after a test. Windows: a deleted item keeps its place in the folder, and a program file can't be deleted, while another process still has
+    it open: a virus scanner, or a test program that is just ending => try again for some seconds. An item that our own code keeps open stays, and fails */
+inline void removeAllForCleanup(const std::filesystem::path& itemPath, std::error_code& ec)
+{
+    std::filesystem::remove_all(itemPath, ec);
+#ifdef ZEN_WIN
+    for (int i = 0; ec && i < 50; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::filesystem::remove_all(itemPath, ec);
+    }
+#endif
+}
+
 
 inline time_t getModTime(const Zstring& itemPath) //follows symlinks
 {
