@@ -62,7 +62,9 @@ jobs:
   toolchain:
     name: Toolchain report
     # self-hosted for trusted events (push, manual run, pull request from this repository), unless MACOS_RUNNER=hosted;
-    # GitHub's macos-15 for pull requests from forks
+    # GitHub's macos-15 for pull requests from forks. This only routes honest forks: a fork's pull request runs the workflow files of
+    # the fork, which may say anything here. The real barrier is the repository's approval setting for outside contributors
+    # (CONTRIBUTING.md, "Trust rule")
     runs-on: &macos-runner ${{ (vars.MACOS_RUNNER != 'hosted' && !inputs.hosted && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'))) && fromJSON('["self-hosted","macOS"]') || 'macos-15' }}
     timeout-minutes: 30
     defaults:
