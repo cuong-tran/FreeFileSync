@@ -5,6 +5,7 @@
 #include <zen/file_access.h>
 #include <zen/file_io.h>
 #include <zen/process_exec.h>
+#include <zen/resolve_path.h>
 #include <zen/scope_guard.h>
 #include <zen/sys_info.h>
 #include <zen/win.h>
@@ -635,6 +636,16 @@ TEST_CASE(syncWinCommandTemplates)
         }
     }
 
+    //the console of MANUAL.md, "Open a console in the folder": /D takes the folder, also a drive root and one with special characters
+    if (!wineLacks("start /D with quotation marks (Wine's start.exe)"))
+        for (const Zstring& folderPath : {Zstring("C:\\"), exeDir})
+        {
+            const auto& [exitCode, output] = consoleExecute(expandCommandTemplate("start \"\" /D %parent_path% /b /wait " + escapeCommandArg(exePath) + " --print-cwd", //throw SysError
+                                                                                  {{"%parent_path%", {folderPath}}}), 10'000 /*timeoutMs*/); //throw SysError, SysErrorTimeOut
+            CHECK_EQUAL(exitCode, 0);
+            CHECK_EQUAL(trimCpy(output), folderPath);
+        }
+
     //a batch file that passes its argument on, as %1 and as MANUAL.md shows it: "%~1"
     const Zstring batchPath = appendPath(exeDir, "pass on.cmd");
     makeFile(exeDir, "pass on.cmd", "@\"%~dp0print args.exe\" --print-args %1 \"%~1\"\r\n", t0);
@@ -723,6 +734,32 @@ TEST_CASE(syncWinCommandTemplates)
         "pwsh-preview -c %item_path%", "git-bash -c %item_path%", "fish -c %item_path%", "csh -c %item_path%", "tcsh -c %item_path%", "zsh -c %item_path%", "ubuntu run %item_path%",
         "ubuntu2404.exe run %item_path%", "debian run %item_path%", "kali run %item_path%", "opensuse-leap-15.6 run %item_path%", "adb shell %item_path%", "sudo tool %item_path%", "gsudo tool %item_path%",
         "mintty -e %item_path%", "env tool %item_path%", "busybox sh %item_path%", "conhost tool %item_path%", "psexec tool %item_path%", "psexec64.exe tool %item_path%",
+        "pwsh-preview.cmd -c %item_path%", "\"C:\\Program Files\\x\\pwsh-preview.cmd\" -c %item_path%", "ssh.bat x %item_path%",
+        "C:\\Git\\bash -c %item_path%", "C:/Git/bash -c %item_path%", "echo a & C:\\Git\\bash -c %item_path%", "if exist x C:\\Git\\usr\\bin\\bash -c %item_path%", //without extension
+        "if exist x cmd/c\"C:\\x.exe\" %item_path%", "tool.exe \"C:\\Git\\bin\\bash -c ls\" %item_path%", "tool.exe \"C:\\Windows\\cmd.exe /c type\" %item_path%", "robocopy %item_path% env /mir",
+
+        //in any folder, whatever is before it
+        "if exist C:\\x C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell -Command Remove-Item %item_path%", ">log.txt C:\\Windows\\System32\\OpenSSH\\ssh host %item_path%",
+        "tool.exe \"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell -c type\" %item_path%", "if a==b C:\\tools\\cmd /c %item_path%", "if exist x (echo y) else C:\\tools\\ssh host %item_path%",
+        "2>log.txt C:\\Git\\git-bash -c %item_path%", "tool.exe \"C:\\Program Files\\PowerShell\\7\\pwsh\" -c %item_path%", "tool.exe C:\\tools\\zsh -c %item_path%", "C:\\tools\\cmd/c %item_path%",
+        "tool.exe C:\\tools\\powershell/c %item_path%", "tool.exe C:/tools/ssh host %item_path%", "robocopy %item_path% \"D:\\my cmd\\ssh\" /mir", "robocopy %item_path% D:\\scripts\\powershell /mir",
+        "\"C:/Program Files/PowerShell/7/pwsh\"/c Remove-Item %item_path%", "\"C:/tools/cmd\"/c type %item_path%", "@\"C:/tools/cmd\"/c type %item_path%", "\"C:/tools/cmd/c\" type %item_path%",
+        "C:/tools/cmd/s/c type %item_path%", "tool.exe \"C:/tools/cmd/c type\" %item_path%", "\"C:/tools/bash\"/x.y %item_path%", "C:/tools/\"cmd\"/c type %item_path%",
+        "tool.exe \"cd x&&powershell -c type\" %item_path%", "tool.exe \"cd x&cmd /c type\" %item_path%", "tool.exe \"(cmd /c type)\" %item_path%", "tool.exe \"type x|ssh host\" %item_path%",
+        "tool.exe \"cd x && env tool\" %item_path%", "tool.exe \"cd x&&C:\\t\\env tool\" %item_path%", "tool.exe \"cd x&&C:\\my t\\env tool\" %item_path%", "tool.exe \"(C:\\t\\env tool)\" %item_path%",
+        "tool.exe \"cd x&&@powershell -c type\" %item_path%", "tool.exe \"cd x&&'powershell' -c type\" %item_path%", "tool.exe \"cd x && `cmd /c type`\" %item_path%",
+        "\"C:/Program Files/PowerShell/7/\"pwsh/command Remove-Item %item_path%", "\"C:/tools/\"cmd/v:on/c type %item_path%", "\"C:/tools/\"cmd/c\"type\" %item_path%", "\"C:/tools/cm\"d/v:on/c type %item_path%",
+        "C:/tools/cmd/v:on/c type %item_path%", "C:/tools/cmd/e:on/c type %item_path%", "C:/tools/cmd/t:0a/c type %item_path%", "C:/tools/cmd/ctype %item_path%", "C:/tools/pwsh/command type %item_path%",
+        "\"C:/tools/\"cmd/cC:/x.exe %item_path%", "\"C:/Git/\"bash/x.y -c %item_path%", "\"C:/tools/\"env/x.y tool %item_path%", "C:/tools/cmd^/v:on/c type %item_path%",
+        //harmless folders, refused as well: MANUAL.md
+        "robocopy %item_path% \"D:\\Backup (ssh)\" /mir", "robocopy %item_path% \"D:\\Photos (fish)\"", "robocopy %item_path% \"D:\\iso (ubuntu-24.04)\"", "\"C:\\Program Files (x86)\\Git (ssh)\\tool.exe\" %item_path%",
+        "\"C:\\Program Files\\My SSH Client\\client.exe\" %item_path%", "@ C:\\tools\\cmd /c %item_path%",
+        //the names of everyday folders, where they could be programs
+        "@ C:\\tools\\env tool %item_path%", "@ @ C:\\tools\\env tool %item_path%", "\"\" C:\\tools\\env tool %item_path%", "\"C:/tools/env\"/x tool %item_path%",
+        "if exist x C:\\tools\\env tool %item_path%", "if a==b C:\\tools\\fish -c %item_path%", "if exist x (echo y) else C:\\tools\\env tool %item_path%", ">log.txt C:\\tools\\env tool %item_path%",
+        "2>log.txt C:\\tools\\env tool %item_path%", "2>&1 C:\\tools\\env tool %item_path%", "echo a&C:\\tools\\debian run %item_path%", "(C:\\tools\\ubuntu run %item_path%)", "@if exist x C:\\tools\\env tool %item_path%",
+        "tool.exe C:\\cygwin64\\bin\\env bash %item_path%", "tool.exe C:\\Users\\x\\AppData\\Local\\Microsoft\\WindowsApps\\ubuntu run %item_path%", "tool.exe C:\\tools\\env.exe bash %item_path%",
+        "tool.exe D:\\iso\\ubuntu2404.exe run %item_path%", "tool.exe /usr/local/env bash %item_path%", "tool.exe fish -c %item_path%",
         "echo backup for %item_path%", //harmless, but refused as well: MANUAL.md
     };
     Macros macrosRef = macros;
@@ -779,6 +816,22 @@ TEST_CASE(syncWinCommandTemplates)
     checkAccepted("start \"\" \"C:\\my tools\\a.exe\" %item_path%",   "start \"\" \"C:\\my tools\\a.exe\" @@");
     checkAccepted("start \"title\" /wait /D \"C:\\my x\" a.exe %item_path%", "start \"title\" /wait /D \"C:\\my x\" a.exe @@");
     checkAccepted("start \"\" /max %item_path%",                 "start \"\" /max @@");
+    for (const Zstring name : {"env", "fish", "debian", "ubuntu", "ubuntu-24.04", "kali", "opensuse", "opensuse-leap", "opensuse-tumbleweed", "sles", "suse-linux-enterprise", "fedora", "fedoraremix",
+                               "almalinux", "oraclelinux"}) //an everyday folder with the name of such a program
+        checkAccepted("robocopy %local_path% D:\\my\\" + name + " /mir", "robocopy @@ D:\\my\\" + name + " /mir");
+    checkAccepted("robocopy %local_path% \"D:\\my cmd\\ubuntu backup\" /mir", "robocopy @@ \"D:\\my cmd\\ubuntu backup\" /mir");
+    checkAccepted("robocopy %local_path% D:/bash/env /mir",      "robocopy @@ D:/bash/env /mir");
+    checkAccepted("2>&1 >log.txt robocopy %local_path% D:\\env", "2>&1 >log.txt robocopy @@ D:\\env");
+    checkAccepted("tool.exe C:\\ssh\\x.txt %item_path%",         "tool.exe C:\\ssh\\x.txt @@"); //a folder in the middle
+    checkAccepted("robocopy %local_path% D:\\backup\\ssh\\. /mir", "robocopy @@ D:\\backup\\ssh\\. /mir"); //clearly a folder: MANUAL.md
+    checkAccepted("robocopy %local_path% \"D:\\my backup\\ssh\\.\" /mir", "robocopy @@ \"D:\\my backup\\ssh\\.\" /mir");
+    checkAccepted("robocopy %local_path% D:\\backup\\ssh\\ /mir", "robocopy @@ D:\\backup\\ssh\\ /mir");
+    checkAccepted("\"C:\\Program Files (x86)\\R&D (new)\\tool.exe\" %item_path%", "\"C:\\Program Files (x86)\\R&D (new)\\tool.exe\" @@");
+    checkAccepted("powershell -File C:/bash/env/my-script.ps1 %item_path%", "powershell -File C:/bash/env/my-script.ps1 @@");
+    checkAccepted("powershell -File bash/my-script.ps1 %item_path%", "powershell -File bash/my-script.ps1 @@");
+    checkAccepted("powershell -File C:/cmd/my-script.ps1 %item_path%", "powershell -File C:/cmd/my-script.ps1 @@");
+    checkAccepted("robocopy %local_path% \"D:\\Photos (new)\\fish\"", "robocopy @@ \"D:\\Photos (new)\\fish\"");
+    checkAccepted("C:/cmd/ssh/tool.exe %item_path%",             "C:/cmd/ssh/tool.exe @@");
     checkAccepted("start \"\" /b tool.exe %local_paths%",        "start \"\" /b tool.exe @@ @@");
     checkAccepted("\"C:/Program Files/x/tool.exe\" /bin %item_path%", "\"C:/Program Files/x/tool.exe\" /bin @@");
     checkAccepted("7z.exe a C:\\ubuntu-24.04.iso.7z %item_path%", "7z.exe a C:\\ubuntu-24.04.iso.7z @@");
@@ -790,7 +843,10 @@ TEST_CASE(syncWinCommandTemplates)
     //a value that the user has quoted stays quoted
     CHECK(expandCommandTemplate("if \"%change_action%\"==\"delete\" echo x", {{"%change_action%", {"delete"}}}) == "if \"delete\"==\"delete\" echo x");
 
-    CHECK_THROWS(SysError, expandCommandTemplate("robocopy C:\\x %csidl_Desktop%\\y", {})); //not supported yet
+    CHECK_EQUAL(expandCommandTemplate("robocopy %item_path% %csidl_Resources%\\y", {{"%item_path%", {"a&b"}}}), "robocopy \"a&b\" " + expandMacros("%csidl_Resources%") + "\\y");
+    for (const Zstring templ : {"robocopy %item_path% %csidl_Documnets%\\y /mir", "robocopy C:\\x %csidl_Documnets%\\y /mir", "echo %CSIDL_x", "echo \"%csidl_Resources% %csidl_%\""}) //cmd.exe would leave it as it is
+        CHECK_THROWS(SysError, expandCommandTemplate(templ, macros));
+    CHECK_EQUAL(expandCommandTemplate("echo %item_path%", {{"%item_path%", {"C:\\%csidl_x"}}}), "echo " + escapeCommandArg("C:\\%csidl_x")); //only in the text of the user
 
     //macros in the value of a variable: cmd.exe must never see %change_path%
     ::SetEnvironmentVariableW(L"FFS_TEST_VAR", L"echo %change_path%");
@@ -844,8 +900,8 @@ TEST_CASE(syncWinTempFiles)
 }
 
 
-//path phrases of the official version that this build doesn't support: an error, never a folder with that name below the current one
-TEST_CASE(syncWinUnsupportedPathPhrases)
+//a volume that is not there, an unknown macro: an error, never a folder with that name below the current one
+TEST_CASE(syncWinUnresolvedPathPhrases)
 {
     const Zstring left = appendPath(testDir, "left");
     makeFile(left, "file.txt", "x", t0);
@@ -856,15 +912,18 @@ TEST_CASE(syncWinUnsupportedPathPhrases)
     std::filesystem::current_path(std::filesystem::path(utfTo<std::wstring>(currentFolder)));
     ZEN_ON_SCOPE_EXIT(std::filesystem::current_path(oldFolder));
 
-    for (const Zstring phrase : {"%csidl_Desktop%\\backup", "%CSIDL_mydocuments%", "[Backup]\\folder", "[Backup]:\\folder", "[Backup]", "[Backup]/folder"})
+    const bool volumesKnown = !wineLacks("a volume GUID for each drive (not always: Tests/zen, windowsSpecialFolders)"); //else: "It is not certain which drive has..."
+    for (const Zstring phrase : {"%csidl_unknown%\\backup", "%CSIDL_x%", "[No such volume]\\folder", "[No such volume]:\\folder", "[No such volume]", "[No such volume]/folder"})
     {
         const RunResult res = runSync({.left = left, .right = phrase});
         CHECK(!res.errors.empty() || !res.warnings.empty());
-        CHECK(countMessages(res.errors, "not supported by this Windows build") > 0);
+        const std::string reason = !startsWith(phrase, '[') ? "special folder macro is not known" :
+                                   volumesKnown ? "no local drive with the volume name \"No such volume\"" : "the volume name \"No such volume\"";
+        CHECK(countMessages(res.errors, reason) > 0);
         CHECK(readTree(currentFolder).empty());
         CHECK_THROWS(FileError, AFS::createFolderIfMissingRecursion(createAbstractPath(phrase)));
         CHECK(readTree(currentFolder).empty());
-        if (countMessages(res.errors, "not supported by this Windows build") == 0)
+        if (countMessages(res.errors, reason) == 0)
             std::cerr << "      " << toPrintable(phrase) << '\n' << res.toString();
     }
     //an ordinary folder name with such characters is no problem

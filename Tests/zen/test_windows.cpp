@@ -7,7 +7,11 @@
 #include <zen/build_info.h>
 #ifdef ZEN_WIN
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
+#include <map>
+#include <mutex>
+#include <set>
 #include <thread>
 #include <zen/file_access.h>
 #include <zen/file_io.h>
@@ -16,6 +20,8 @@
 #include <zen/extra_log.h>
 #include <zen/process_exec.h>
 #include <zen/recycler.h>
+#include <zen/resolve_path.h>
+#include <zen/resolve_path_win.h>
 #include <zen/scope_guard.h>
 #include <zen/shutdown.h>
 #include <zen/symlink_target.h>
@@ -24,6 +30,9 @@
 #include <shellapi.h> //ShellExecuteEx
 #include <objbase.h> //CoInitializeEx, CoGetApartmentType
 #include <shlobj.h>  //SHGetKnownFolderPath
+#include <winioctl.h> //IOCTL_STORAGE_GET_DEVICE_NUMBER
+#include <cfgmgr32.h> //CM_Query_And_Remove_SubTree
+#include <virtdisk.h>
 #include "test.h"
 #include "watcher_helper.h"
 
@@ -857,8 +866,8 @@ void writeSparseFile(const Zstring& filePath, uint64_t fileSize) //throw SysErro
 class TestVolume
 {
 public:
-    TestVolume(const Zstring& folderPath, int megaBytes, const std::string& fileSystem) : //throw SysError
-        folderPath_(folderPath), selectDisk_("select vdisk file=\"" + utfTo<std::string>(appendPath(folderPath, "volume " + numberTo<Zstring>(megaBytes) + ".vhdx")) + "\"\n")
+    TestVolume(const Zstring& folderPath, int megaBytes, const std::string& fileSystem, const std::string& label = "ZENTEST") : //throw SysError
+        folderPath_(folderPath), imagePath_(appendPath(folderPath, "volume " + numberTo<Zstring>(megaBytes) + ".vhdx")), selectDisk_("select vdisk file=\"" + utfTo<std::string>(appendPath(folderPath, "volume " + numberTo<Zstring>(megaBytes) + ".vhdx")) + "\"\n")
     {
         const std::optional<char> letter = getFreeDriveLetter();
         if (!letter)
@@ -868,7 +877,7 @@ public:
         const std::string imagePath = utfTo<std::string>(appendPath(folderPath, "volume " + numberTo<Zstring>(megaBytes) + ".vhdx"));
         ZEN_ON_SCOPE_FAIL(try { runDiskpart(selectDisk_ + "detach vdisk\n"); } catch (const SysError&) {}); //no destructor call: may be attached already
         runDiskpart("create vdisk file=\"" + imagePath + "\" maximum=" + std::to_string(megaBytes) + " type=expandable\n" + selectDisk_ + "attach vdisk\n"
-                    "create partition primary\nformat fs=" + fileSystem + " quick label=ZENTEST\nassign letter=" + *letter + '\n'); //throw SysError
+                    "create partition primary\nformat fs=" + fileSystem + " quick label=\"" + label + "\"\nassign letter=" + *letter + '\n'); //throw SysError
         attached_ = true;
 
         std::wstring volumeName(100, L'\0');
@@ -893,6 +902,23 @@ public:
         attached_ = false;
     }
 
+    void detachRemoved() //throw SysError; after safelyRemove(): there is no disk anymore that diskpart could detach
+    {
+        const std::wstring imagePath = utfTo<std::wstring>(imagePath_);
+        VIRTUAL_STORAGE_TYPE type = {.DeviceId = VIRTUAL_STORAGE_TYPE_DEVICE_VHDX,
+                                     .VendorId = {0xec984aec, 0xa0f9, 0x47e9, {0x90, 0x1f, 0x71, 0x41, 0x5a, 0x66, 0x34, 0x5b}}}; //VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT
+        HANDLE hDisk = nullptr;
+        if (const DWORD ec = ::OpenVirtualDisk(&type, imagePath.c_str(), VIRTUAL_DISK_ACCESS_DETACH, OPEN_VIRTUAL_DISK_FLAG_NONE, nullptr, &hDisk);
+            ec != ERROR_SUCCESS)
+            throw SysError(formatSystemError("OpenVirtualDisk", ec));
+        ZEN_ON_SCOPE_EXIT(::CloseHandle(hDisk));
+
+        if (const DWORD ec = ::DetachVirtualDisk(hDisk, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
+            ec != ERROR_SUCCESS)
+            throw SysError(formatSystemError("DetachVirtualDisk", ec));
+        attached_ = false;
+    }
+
     const Zstring& getDrive() const { return drive_; }
     const std::wstring& getSettingsKey() const { return settingsKey_; } //of the recycle bin
 
@@ -907,6 +933,7 @@ private:
     }
 
     const Zstring folderPath_;
+    const Zstring imagePath_;
     const std::string selectDisk_;
     Zstring drive_;
     std::wstring settingsKey_;
@@ -1212,8 +1239,135 @@ SANDBOX_TEST_CASE(windowsVolume)
         writeFile(outsidePath, "x");
         CHECK_THROWS(RecycleBinUnavailable, moveToRecycleBin(outsidePath));
         CHECK(pathExists(outsidePath));
-        fs::remove_all(toPath(redirectedPath)); //including its recycle bin
+        std::error_code ec; //including its recycle bin; the shell may still be busy with it
+        for (int i = 0; i < 50; ++i)
+            if (fs::remove_all(toPath(redirectedPath), ec); !ec)
+                break;
+            else
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(!ec);
     }
+}
+
+
+namespace
+{
+std::optional<DWORD> getDiskNumber(const std::wstring& devicePath)
+{
+    const HANDLE hDevice = ::CreateFileW(devicePath.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hDevice == INVALID_HANDLE_VALUE)
+        return {};
+    ZEN_ON_SCOPE_EXIT(::CloseHandle(hDevice));
+
+    STORAGE_DEVICE_NUMBER number = {};
+    DWORD bytesReturned = 0;
+    if (!::DeviceIoControl(hDevice, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &number, sizeof(number), &bytesReturned, nullptr))
+        return {};
+    return number.DeviceNumber;
+}
+
+
+//what "Safely Remove Hardware" does for the disk of a drive: ask all programs, then remove; returns who refused, empty if removed
+std::wstring safelyRemove(const Zstring& drive) //"E:\"; throw SysError
+{
+    const std::optional<DWORD> diskNumber = getDiskNumber(L"\\\\.\\" + utfTo<std::wstring>(drive).substr(0, 2));
+    if (!diskNumber)
+        throw SysError(L"no disk number");
+
+    GUID diskGuid = {0x53f56307, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}}; //GUID_DEVINTERFACE_DISK
+    ULONG length = 0;
+    CHECK(::CM_Get_Device_Interface_List_SizeW(&length, &diskGuid, nullptr, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS);
+    std::wstring interfaces(length, L'\0');
+    CHECK(::CM_Get_Device_Interface_ListW(&diskGuid, nullptr, interfaces.data(), length, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS);
+
+    for (const wchar_t* path = interfaces.c_str(); *path; path += std::wstring(path).size() + 1)
+        if (getDiskNumber(path) == diskNumber)
+        {
+            const DEVPROPKEY instanceIdKey = {{0x78c34fc8, 0x104a, 0x4aca, {0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57}}, 256}; //DEVPKEY_Device_InstanceId
+            DEVPROPTYPE type = 0;
+            wchar_t instanceId[500] = {};
+            ULONG size = sizeof(instanceId);
+            CHECK(::CM_Get_Device_Interface_PropertyW(path, &instanceIdKey, &type, reinterpret_cast<BYTE*>(instanceId), &size, 0) == CR_SUCCESS);
+
+            DEVINST device = 0;
+            CHECK(::CM_Locate_DevNodeW(&device, instanceId, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS);
+
+            PNP_VETO_TYPE vetoType = PNP_VetoTypeUnknown;
+            wchar_t vetoName[MAX_PATH] = {};
+            const CONFIGRET rv = ::CM_Query_And_Remove_SubTreeW(device, &vetoType, vetoName, MAX_PATH, CM_REMOVE_NO_RESTART);
+            return rv == CR_SUCCESS ? L"" : L"CONFIGRET " + numberTo<std::wstring>(rv) + L", veto type " + numberTo<std::wstring>(static_cast<int>(vetoType)) + L": " + vetoName;
+        }
+    throw SysError(L"disk not found");
+}
+}
+
+
+SANDBOX_TEST_CASE(windowsSafelyRemove) //a USB drive with a folder that RealTimeSync watches
+{
+    if (wineLacks("virtual hard disks: \"safely remove\" of a drive"))
+        return;
+    if (const char* allowed = std::getenv("ZEN_TEST_VHD"); !allowed || std::string(allowed) != "1")
+    {
+        std::cout << "   SKIPPED: attaches a virtual hard disk (ZEN_TEST_VHD=1 is not set)" << std::endl;
+        return;
+    }
+    TestVolume volume(testDir, 42, "ntfs"); //throw SysError
+    const Zstring folderPath = volume.getDrive() + "watched";
+    createDirectory(folderPath); //throw FileError
+
+    auto watcher = std::make_unique<DirWatcher>(folderPath); //throw FileError
+    auto fetch = [&] { return watcher->fetchChanges([] {}, std::chrono::milliseconds(10)); }; //throw FileError
+    /*  Windows has to tell the watcher how the removal ended. Without that it would give up after 20 s (DRIVE_REMOVAL_TIME_LIMIT in dir_watcher_win.cpp),
+        counted from the start of the removal => clearly less                                                                               */
+    auto waitForUnavailable = [&](std::chrono::steady_clock::time_point removalStart)
+    {
+        for (;;)
+        {
+            const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - removalStart;
+            if (elapsed > std::chrono::seconds(15))
+                return false;
+            for (const DirWatcher::Change& change : fetch())
+                if (change.type == DirWatcher::ChangeType::baseFolderUnavailable)
+                {
+                    std::cout << "   unavailable after " << elapsed.count() << " s" << std::endl;
+                    return true;
+                }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    };
+    auto removalStart = std::chrono::steady_clock::now();
+
+    //another program that doesn't let go: the drive stays, and the watcher tells that it has to be started again
+    {
+        const HANDLE hDir = ::CreateFileW(toWinApiPath(folderPath).c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        CHECK(hDir != INVALID_HANDLE_VALUE);
+        ZEN_ON_SCOPE_EXIT(::CloseHandle(hDir));
+
+        const std::wstring veto = safelyRemove(volume.getDrive()); //throw SysError
+        std::cout << "   with an open folder: " << utfTo<std::string>(veto) << std::endl;
+        CHECK(!veto.empty());
+    }
+    CHECK(waitForUnavailable(removalStart));
+    CHECK(pathExists(folderPath));
+
+    watcher = std::make_unique<DirWatcher>(folderPath); //throw FileError
+    writeFile(appendPath(folderPath, "file"), "x");
+    bool changeSeen = false;
+    for (int i = 0; i < 100 && !changeSeen; ++i, std::this_thread::sleep_for(std::chrono::milliseconds(50)))
+        for (const DirWatcher::Change& change : fetch())
+            changeSeen = changeSeen || change.type == DirWatcher::ChangeType::create;
+    CHECK(changeSeen);
+
+    //only watched: the drive can be removed
+    removalStart = std::chrono::steady_clock::now();
+    const std::wstring veto = safelyRemove(volume.getDrive()); //throw SysError
+    CHECK(veto.empty());
+    if (!veto.empty())
+        std::cerr << "      " << utfTo<std::string>(veto) << std::endl;
+    CHECK(waitForUnavailable(removalStart));
+    CHECK(!pathExists(folderPath));
+    if (veto.empty())
+        volume.detachRemoved(); //throw SysError
 }
 
 
@@ -1511,12 +1665,16 @@ TEST_CASE(windowsOpenItem)
         ::ShellExecuteExW(&execInfo);
     };
     //the test sees a started program, and the shell does start the wrong one
+    const auto startTime = std::chrono::steady_clock::now();
     openWithDefaultApp(appendPath(rootPath, "Photos.exe")); //throw FileError
-    CHECK(programStarted(10'000));
+    CHECK(programStarted(60'000)); //a new program: may be checked for viruses first
+    const int startMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count());
+    std::cout << "   program started after " << startMs << " ms" << std::endl;
+    const int waitMs = std::max(5000, 2 * startMs); //long enough to see that no program is started
     for (const char* name : {"Photos", "report"})
     {
         openByPath(appendPath(rootPath, name));
-        const bool started = programStarted(5000);
+        const bool started = programStarted(waitMs);
         std::cout << "   by path, \"" << name << "\": " << (started ? "the program next to it was started" : "no program started") << std::endl;
         if (std::string(name) == "Photos")
             CHECK(started);
@@ -1540,10 +1698,10 @@ TEST_CASE(windowsOpenItem)
         openWithDefaultApp(appendPath(rootPath, name)); //throw FileError
     };
     CHECK_NO_THROW(openByItemId("Photos")); //throw FileError
-    CHECK(!programStarted(5000));
+    CHECK(!programStarted(waitMs));
     try { openByItemId("report"); /*throw FileError*/ } //no program for files without extension: an error, or Windows asks
     catch (const FileError& e) { std::cout << "   " << utfTo<std::string>(e.toString()) << std::endl; }
-    CHECK(!programStarted(5000));
+    CHECK(!programStarted(waitMs));
 }
 
 
@@ -1560,6 +1718,539 @@ TEST_CASE(windowsMarkOfTheWeb)
     CHECK_EQUAL(readFile(filePath), std::string("content"));
     CHECK_EQUAL(getModTime(filePath), time_t(1'600'000'000));
     CHECK_THROWS(FileError, setMarkOfTheWeb(appendPath(testDir, "missing folder\\file")));
+}
+
+
+TEST_CASE(windowsSpecialFolders)
+{
+    CHECK_EQUAL(getResolvedFilePath("%csidl_Desktop%\\a\\b"), appendPath(*getSpecialFolder("csidl_Desktop"), "a\\b"));
+    CHECK_EQUAL(getResolvedFilePath(" %CSIDL_documents%/a "), appendPath(*getSpecialFolder("csidl_Documents"), "a"));
+    CHECK_EQUAL(expandMacros("x %csidl_Resources% %csidl_unknown% y"), "x " + *getSpecialFolder("csidl_Resources") + " %csidl_unknown% y");
+
+    //names of FreeFileSync 7.6 and of the manual
+    for (const char* name : {"Desktop", "PublicDesktop", "Favorites", "MyDocuments", "PublicDocuments", "MyMusic", "PublicMusic", "MyPictures", "PublicPictures", "MyVideos", "PublicVideos",
+                             "Nethood", "Programs", "PublicPrograms", "Resources", "StartMenu", "PublicStartMenu", "Startup", "PublicStartup", "Templates", "PublicTemplates",
+                             "Downloads", "PublicDownloads", "QuickLaunch", "Documents", "Music", "Pictures", "Videos"})
+    {
+        if (std::string(name) == "QuickLaunch" && wineLacks("the folder Quick Launch"))
+            continue;
+        const std::optional<Zstring> folderPath = getSpecialFolder(Zstring("csidl_") + name);
+        CHECK(folderPath && parsePathComponents(*folderPath));
+        if (!folderPath)
+            std::cerr << "      csidl_" << name << std::endl;
+    }
+    CHECK(getSpecialFolder("csidl_MyDocuments") == getSpecialFolder("csidl_Documents"));
+    CHECK(!getSpecialFolder("csidl_"));
+    CHECK(!getSpecialFolder("csidl_unknown"));
+
+    const Zstring filePath = appendPath(*getSpecialFolder("csidl_Desktop"), "file.txt");
+    const std::vector<Zstring> aliases = getPathPhraseAliases(filePath);
+    CHECK(std::find(aliases.begin(), aliases.end(), "%csidl_Desktop%\\file.txt") != aliases.end());
+    for (const Zstring& alias : aliases)
+        CHECK_EQUAL(getResolvedFilePath(alias), filePath);
+
+    //not found: a path that can't be accessed, never one below the current folder
+    CHECK_EQUAL(getResolvedFilePath("%csidl_unknown%\\a"), Zstring("?:\\%csidl_unknown%\\a"));
+    CHECK_EQUAL(getResolvedFilePath("[zen no such volume]\\a"), Zstring("?:\\[zen no such volume]\\a"));
+    CHECK_EQUAL(getResolvedFilePath("[]\\a"), Zstring("?:\\[]\\a"));
+    CHECK_EQUAL(getResolvedFilePath("[a"),    Zstring("?:\\[a"));
+    CHECK(contains(getUnresolvedPathError("%csidl_unknown%\\a"), L"%csidl_unknown%"));
+    //how the drives of this computer are found; Wine doesn't always have a GUID for Z:, and can't read a name through the device path
+    const impl::VolumeApi api = impl::setVolumeApi({});
+    impl::setVolumeApi(api);
+    bool allHaveGuid = true;
+    for (const impl::LocalDrive& drive : api.getDrives())
+    {
+        const bool haveGuid = startsWith(drive.volumePath, L"\\\\?\\Volume{");
+        std::cout << "   " << (drive.rootPath.empty() ? "no letter," : utfTo<std::string>(drive.rootPath)) << (haveGuid ? " volume GUID" : drive.volumePath.empty() ? " not known" : " device path");
+        if (!drive.volumePath.empty())
+        {
+            const auto startTime = std::chrono::steady_clock::now();
+            const impl::VolumeInfo info = api.readVolumeInfo(drive.volumePath);
+            std::cout << ", error code " << info.ec << (info.removable ? ", removable" : "") << ", " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startTime).count() << " ms";
+        }
+        std::cout << std::endl;
+        if (!drive.rootPath.empty())
+            allHaveGuid = allHaveGuid && haveGuid;
+    }
+    if (allHaveGuid || !wineLacks("a volume GUID for each drive"))
+    {
+        CHECK_EQUAL(getResolvedFilePath("[zen no such volume]\\a"), Zstring("?:\\[zen no such volume]\\a"));
+        CHECK(contains(getUnresolvedPathError("[zen no such volume]\\a"), L"no local drive with the volume name \"zen no such volume\""));
+    }
+}
+
+
+SANDBOX_TEST_CASE(windowsVolumeName)
+{
+    if (wineLacks("virtual hard disks: paths by volume name"))
+        return;
+    if (const char* allowed = std::getenv("ZEN_TEST_VHD"); !allowed || std::string(allowed) != "1")
+    {
+        std::cout << "   SKIPPED: attaches virtual hard disks (ZEN_TEST_VHD=1 is not set)" << std::endl;
+        return;
+    }
+    TestVolume volume(testDir, 40, "ntfs", "Zen & Test 1"); //throw SysError
+    const Zstring drive = volume.getDrive();
+    const Zstring folderPath = drive + "a\\b";
+
+    for (const char* phrase : {"[Zen & Test 1]\\a\\b", "[ZEN & test 1]\\a\\b", "[Zen & Test 1]:\\a\\b", "[Zen & Test 1]a\\b", "  [Zen & Test 1]/a/b "})
+        CHECK_EQUAL(getResolvedFilePath(phrase), folderPath);
+    CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]"),   drive);
+    CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\"), drive);
+    CHECK_EQUAL(getResolvedFilePath("C:\\[Zen & Test 1]\\a"), Zstring("C:\\[Zen & Test 1]\\a")); //only at the beginning
+
+    //a volume can be read through its GUID and, if it has none, through its device: the same answer. When it is gone, neither leads to another one
+    const impl::VolumeApi api = impl::setVolumeApi({});
+    impl::setVolumeApi(api);
+    std::wstring guidPath;
+    for (const impl::LocalDrive& d : api.getDrives())
+        if (utfTo<Zstring>(d.rootPath) == drive)
+            guidPath = d.volumePath;
+    CHECK(startsWith(guidPath, L"\\\\?\\Volume{"));
+    std::wstring device(1000, L'\0');
+    CHECK(::QueryDosDeviceW(utfTo<std::wstring>(drive).substr(0, 2).c_str(), device.data(), static_cast<DWORD>(device.size())) != 0);
+    const std::wstring devicePath = L"\\\\?\\GLOBALROOT" + std::wstring(device.c_str()) + L"\\";
+    const impl::VolumeInfo volumeInfo = api.readVolumeInfo(guidPath);
+    CHECK(volumeInfo.ec == ERROR_SUCCESS && volumeInfo.name == L"Zen & Test 1" && volumeInfo.serial != 0);
+    CHECK(api.readVolumeInfo(devicePath) == volumeInfo);
+    if (!(api.readVolumeInfo(devicePath) == volumeInfo))
+        std::cerr << "      " << utfTo<std::string>(devicePath) << ": error code " << api.readVolumeInfo(devicePath).ec << std::endl;
+
+    auto haveAlias = [&]
+    {
+        const std::vector<Zstring> aliases = getPathPhraseAliases(folderPath);
+        return std::find(aliases.begin(), aliases.end(), "[Zen & Test 1]\\a\\b") != aliases.end();
+    };
+    CHECK(haveAlias());
+
+    //another name for a folder of this drive: the same volume
+    const auto freeLetter = [&]
+    {
+        for (char c = 'Z'; c >= 'D'; --c)
+            if ((::GetLogicalDrives() & (1u << (c - 'A'))) == 0)
+                return c;
+        throw SysError(L"no free drive letter");
+    }();
+    createDirectory(drive + "a"); //throw FileError
+    const std::wstring substDrive{static_cast<wchar_t>(freeLetter), L':'}, substTarget = utfTo<std::wstring>(drive + "a");
+    CHECK(::DefineDosDeviceW(0, substDrive.c_str(), substTarget.c_str()));
+    CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), folderPath);
+    CHECK(::DefineDosDeviceW(DDD_REMOVE_DEFINITION, substDrive.c_str(), nullptr));
+
+    //a drive that can't be read, or that has no GUID yet: may be the right one. A network drive isn't asked
+    const std::pair<std::wstring /*device*/, std::wstring /*error*/> devices[]
+    {
+        {L"\\Device\\zen no such device",     L"The name of the volume " + substDrive + L"\\ cannot be read"},
+        {L"\\Device\\HarddiskVolume987654",   L"The volume of the drive " + substDrive + L"\\ is not known"},
+        {L"\\Device\\Mup\\zen-no-such-server\\share", L""},
+        {L"\\Device\\zen no such redirector\\;" + substDrive + L"0\\server\\share", L""},
+    };
+    for (const auto& [device, error] : devices)
+    {
+        CHECK(::DefineDosDeviceW(DDD_RAW_TARGET_PATH, substDrive.c_str(), device.c_str()));
+        CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), !error.empty() ? Zstring("?:\\[Zen & Test 1]\\a\\b") : folderPath);
+        if (!error.empty())
+            CHECK(contains(getUnresolvedPathError("[Zen & Test 1]\\a\\b"), error));
+        CHECK(::DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION, substDrive.c_str(), device.c_str()));
+    }
+    CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), folderPath);
+
+    {
+        TestVolume volume2(testDir, 41, "ntfs", "zen & test 1"); //two with this name: an error, whichever comes first
+        CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), Zstring("?:\\[Zen & Test 1]\\a\\b"));
+        const std::wstring error = getUnresolvedPathError("[Zen & Test 1]\\a\\b");
+        CHECK(contains(error, L"Several volumes") && contains(error, utfTo<std::wstring>(drive)) && contains(error, utfTo<std::wstring>(volume2.getDrive())));
+        CHECK(haveAlias()); //a field for a folder asks its own drive only; the alias leads to the error above, never to the wrong drive
+    }
+    CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), folderPath);
+
+    volume.detach(); //throw SysError; e.g. a USB stick that RealTimeSync waits for
+    CHECK(api.readVolumeInfo(guidPath)  .ec != ERROR_SUCCESS);
+    CHECK(api.readVolumeInfo(devicePath).ec != ERROR_SUCCESS);
+    CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), Zstring("?:\\[Zen & Test 1]\\a\\b"));
+}
+
+
+//drives that hang, fail, go away or are replaced while somebody asks for a volume name: never the wrong drive, a mirror job would delete files there
+TEST_CASE(windowsVolumeNameIncomplete)
+{
+    struct Disk
+    {
+        std::wstring name{};
+        DWORD ec = ERROR_SUCCESS;
+        bool hangs = false; //doesn't answer as long as it is connected
+        uint32_t serial = 1;
+        bool removable = false;
+        int questions = 0;
+        int answers = 0;
+    };
+    struct Computer
+    {
+        std::map<int /*ID*/, Disk> disks; //also without drive letter: not connected
+        std::map<wchar_t, int /*disk ID*/> letters;
+        std::set<int /*disk ID*/> withoutLetter; //connected, too
+        std::function<void(Computer& pc)> onSecondQuestion; //to the disk of F:, after E: has answered twice
+        std::chrono::milliseconds secondAnswerDelay{};
+
+        void connect(wchar_t letter, int id, const Disk& disk) { disks[id] = disk; letters[letter] = id; }
+    };
+    struct Fake //outlives the test: a thread may still be using it
+    {
+        std::mutex lock;
+        std::condition_variable changed;
+        Computer pc;
+        bool finished = false;
+
+        //like Windows: a drive letter ("E:\") leads to the disk that has it now, a volume path only to its own disk, and to nothing when it is gone
+        std::optional<int> getDisk(const std::wstring& path) const
+        {
+            for (const auto& [letter, id] : pc.letters)
+                if (path == getVolumePath(id) || path == std::wstring{letter, L':', L'\\'})
+                    return id;
+            for (const int id : pc.withoutLetter)
+                if (path == getVolumePath(id))
+                    return id;
+            return {};
+        }
+        static std::wstring getVolumePath(int id) { return L"\\\\?\\Volume{" + numberTo<std::wstring>(id) + L"}\\"; }
+    };
+    auto fake = std::make_shared<Fake>();
+    auto change = [&](const std::function<void(Computer& pc)>& f)
+    {
+        std::lock_guard dummy(fake->lock);
+        f(fake->pc);
+        fake->changed.notify_all();
+    };
+    auto questions = [&](int id) { std::lock_guard dummy(fake->lock); return fake->pc.disks[id].questions; };
+
+    constexpr std::chrono::milliseconds timeLimit(1500);
+    const impl::VolumeApi oldApi = impl::setVolumeApi({[fake]
+    {
+        std::lock_guard dummy(fake->lock);
+        std::vector<impl::LocalDrive> drives;
+        for (const auto& [letter, id] : fake->pc.letters)
+            drives.push_back({{letter, L':', L'\\'}, id == 0 ? L"" : Fake::getVolumePath(id)});
+        for (const int id : fake->pc.withoutLetter)
+            drives.push_back({L"", Fake::getVolumePath(id)});
+        return drives;
+    },
+    [fake](const std::wstring& path) -> impl::VolumeInfo
+    {
+        std::unique_lock dummy(fake->lock);
+        if (const std::optional<int> id = fake->getDisk(path))
+        {
+            if (++fake->pc.disks[*id].questions == 2 && fake->pc.onSecondQuestion && fake->getDisk(L"F:\\") == id)
+            {
+                const int idE = fake->getDisk(L"E:\\").value_or(0);
+                fake->changed.wait_for(dummy, std::chrono::seconds(1), [&] { return fake->pc.disks[idE].answers >= 2; });
+                std::exchange(fake->pc.onSecondQuestion, nullptr)(fake->pc);
+                fake->changed.notify_all();
+                fake->changed.wait_for(dummy, std::exchange(fake->pc.secondAnswerDelay, {}), [&] { return fake->finished; });
+            }
+            fake->changed.wait(dummy, [&] { return fake->finished || fake->getDisk(path) != id || !fake->pc.disks[*id].hangs; }); //still before the name is read
+        }
+        const std::optional<int> idNow = fake->getDisk(path);
+        if (!idNow)
+            return {.ec = ERROR_PATH_NOT_FOUND};
+        Disk& disk = fake->pc.disks[*idNow];
+        ++disk.answers;
+        fake->changed.notify_all();
+        return disk.ec != ERROR_SUCCESS ? impl::VolumeInfo{.ec = disk.ec, .removable = disk.removable} : impl::VolumeInfo{.removable = disk.removable, .name = disk.name, .serial = disk.serial};
+    }, timeLimit});
+    ZEN_ON_SCOPE_EXIT(impl::setVolumeApi(oldApi); std::lock_guard dummy(fake->lock); fake->finished = true; fake->changed.notify_all());
+
+    const Zstring phrase = "[Backup]\\mirror", unresolved = "?:\\[Backup]\\mirror", onE = "E:\\mirror";
+    auto resolveTimed = [&](const Zstring& pathPhrase) -> std::pair<Zstring, std::chrono::steady_clock::duration>
+    {
+        const auto startTime = std::chrono::steady_clock::now();
+        const Zstring path = getResolvedFilePath(pathPhrase);
+        return {path, std::chrono::steady_clock::now() - startTime};
+    };
+    //C: System, E: Backup, G: without name
+    enum { SYSTEM = 1, BACKUP, NAMELESS };
+    int newId = 10;
+    int diskIdF = 0; //another disk each time: a question to the last one may still be running
+    auto reset = [&](const Disk& diskF)
+    {
+        change([&](Computer& pc)
+        {
+            pc.letters.clear();
+            pc.withoutLetter.clear();
+            pc.connect(L'C', SYSTEM,   {.name = L"System"});
+            pc.connect(L'E', BACKUP,   {.name = L"Backup"});
+            pc.connect(L'F', diskIdF = ++newId, diskF);
+            pc.connect(L'G', NAMELESS, {});
+        });
+    };
+    //all drives answer
+    reset({.name = L"Other"});
+    CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+    CHECK_EQUAL(getResolvedFilePath("[Nobody]\\a"), Zstring("?:\\[Nobody]\\a"));
+
+    //one hangs: the same name as E:, but nobody knows
+    reset({.name = L"Backup", .hangs = true});
+    {
+        const auto [path, duration] = resolveTimed(phrase);
+        CHECK_EQUAL(path, unresolved);
+        CHECK(duration >= timeLimit - std::chrono::milliseconds(100));
+    }
+    //...still: it isn't asked, and waited for, again and again, not by several threads either
+    for (int i = 0; i < 20; ++i)
+    {
+        const auto [path, duration] = resolveTimed(phrase);
+        CHECK_EQUAL(path, unresolved);
+        CHECK(duration < timeLimit / 2);
+    }
+    {
+        std::vector<std::thread> threads;
+        std::atomic<int> unresolvedCount = 0;
+        for (int i = 0; i < 10; ++i)
+            threads.emplace_back([&] { if (getResolvedFilePath(phrase) == unresolved) ++unresolvedCount; });
+        for (std::thread& t : threads)
+            t.join();
+        CHECK_EQUAL(unresolvedCount.load(), 10);
+    }
+    CHECK_EQUAL(questions(diskIdF), 1);
+    const std::wstring errorHangs = getUnresolvedPathError(phrase);
+    CHECK(contains(errorHangs, L"F:\\ does not answer") && !contains(errorHangs, L"E:\\"));
+
+    //an ordinary path: only its own drive, and not for long
+    {
+        const int questionsC = questions(SYSTEM), questionsG = questions(NAMELESS);
+        const std::vector<Zstring> aliases = getPathPhraseAliases("E:\\mirror");
+        CHECK(std::find(aliases.begin(), aliases.end(), phrase) != aliases.end());
+        const auto startTime = std::chrono::steady_clock::now();
+        const std::vector<Zstring> aliasesF = getPathPhraseAliases("F:\\mirror");
+        CHECK(std::chrono::steady_clock::now() - startTime < timeLimit / 2);
+        CHECK(std::none_of(aliasesF.begin(), aliasesF.end(), [](const Zstring& alias) { return startsWith(alias, '['); }));
+        CHECK(questions(SYSTEM) == questionsC && questions(NAMELESS) == questionsG && questions(diskIdF) == 1);
+    }
+
+    //something happens while F:, a sleeping disk, is waking up
+    auto resolveDuring = [&](const Disk& diskF, const std::function<void(Computer& pc)>& event)
+    {
+        reset(diskF);
+        ++newId;
+        std::thread t([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); change(event); });
+        const Zstring path = getResolvedFilePath(phrase);
+        t.join();
+        return path;
+    };
+    const Disk sleepingBackup{.name = L"Backup", .hangs = true};
+    const Disk sleepingOther {.name = L"Other",  .hangs = true};
+    const auto wakeUp = [&](Computer& pc) { pc.disks[diskIdF].hangs = false; };
+
+    CHECK_EQUAL(resolveDuring(sleepingOther,  wakeUp), onE);
+    CHECK_EQUAL(resolveDuring(sleepingBackup, wakeUp), unresolved);
+    CHECK(contains(getUnresolvedPathError(phrase), L"Several volumes"));
+
+    //it comes back as another device, or another disk gets its letter: the first one may still come back, too
+    CHECK_EQUAL(resolveDuring(sleepingBackup, [&](Computer& pc) { pc.connect(L'F', newId, {.name = L"Backup"}); }), unresolved);
+    CHECK_EQUAL(resolveDuring(sleepingBackup, [&](Computer& pc) { pc.connect(L'F', newId, {.name = L"Backup", .hangs = true}); }), unresolved);
+    CHECK_EQUAL(resolveDuring(sleepingBackup, [&](Computer& pc) { pc.connect(L'F', newId, {.name = L"Other"}); }), unresolved);
+    //the reason is the one of the failed lookup, and there is no hint at the drive that may be the wrong one
+    const std::wstring errorReplaced = getUnresolvedPathError(phrase);
+    CHECK(contains(errorReplaced, L"F:\\ has just been removed or replaced") && !contains(errorReplaced, L"E:\\"));
+    CHECK_EQUAL(getResolvedFilePath(phrase), onE); //it didn't come back
+    CHECK(getUnresolvedPathError(phrase) == errorReplaced);
+
+    //no other "Backup": another disk with this name has the letter for a moment
+    reset(sleepingOther);
+    change([](Computer& pc) { pc.disks[BACKUP].name = L"Archive"; pc.disks[NAMELESS].hangs = true; });
+    {
+        std::thread t([&]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            change([&](Computer& pc) { pc.connect(L'F', ++newId, {.name = L"Backup"}); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            change([&](Computer& pc) { pc.letters[L'F'] = diskIdF; pc.disks[diskIdF].hangs = false; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            change([](Computer& pc) { pc.disks[NAMELESS].hangs = false; });
+        });
+        CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+        t.join();
+        CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+        CHECK(contains(getUnresolvedPathError(phrase), L"no local drive"));
+    }
+
+    //...the same after F: has answered, while G: is still waking up
+    auto resolveDuringG = [&](const std::function<void(Computer& pc)>& event)
+    {
+        reset({.name = L"Backup"});
+        change([](Computer& pc) { pc.disks[NAMELESS].hangs = true; });
+        ++newId;
+        std::thread t([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); change([&](Computer& pc) { event(pc); pc.disks[NAMELESS].hangs = false; }); });
+        const Zstring path = getResolvedFilePath(phrase);
+        t.join();
+        return path;
+    };
+    CHECK_EQUAL(resolveDuringG([&](Computer& pc) { pc.connect(L'F', newId, {.name = L"Other"}); }), unresolved);
+    CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+    CHECK_EQUAL(resolveDuringG([&](Computer& pc) { pc.letters.erase(L'F'); }), unresolved);
+    CHECK_EQUAL(resolveDuringG([&](Computer& pc) { pc.disks[diskIdF].name = L"Other"; pc.disks[diskIdF].serial = 2; }), unresolved); //another card in a card reader
+    CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+    CHECK_EQUAL(resolveDuringG([&](Computer& pc) { std::swap(pc.letters[L'E'], pc.letters[L'F']); pc.disks[diskIdF].name = L"Other"; }), unresolved);
+    CHECK_EQUAL(getResolvedFilePath(phrase), Zstring("F:\\mirror"));
+
+    //another card in the reader E:, which keeps its volume path, while C: is waking up; the first card was the only "Backup"
+    const Disk card{.name = L"Backup", .serial = 1, .removable = true};
+    auto resolveDuringC = [&](const Disk& newCard)
+    {
+        reset({.name = L"Other"});
+        change([&](Computer& pc) { pc.disks[BACKUP] = card; pc.disks[SYSTEM].hangs = true; });
+        std::thread t([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); change([&](Computer& pc) { pc.disks[BACKUP] = newCard; pc.disks[SYSTEM].hangs = false; }); });
+        const Zstring path = getResolvedFilePath(phrase);
+        t.join();
+        return path;
+    };
+    CHECK_EQUAL(resolveDuringC(card), onE);
+    CHECK_EQUAL(resolveDuringC({.name = L"Photos", .serial = 2, .removable = true}), unresolved);
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+    CHECK(contains(getUnresolvedPathError(phrase), L"no local drive"));
+    CHECK_EQUAL(resolveDuringC({.name = L"Backup", .serial = 2, .removable = true}), unresolved); //the same name: only the serial number tells
+    CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+    CHECK_EQUAL(resolveDuringC({.ec = ERROR_NOT_READY, .removable = true}), unresolved);
+
+    //...the same during the second question
+    for (const Disk& newCard : {Disk{.name = L"Photos", .serial = 2, .removable = true}, Disk{.name = L"Backup", .serial = 2, .removable = true}, Disk{.ec = ERROR_NOT_READY, .removable = true}})
+    {
+        reset({.name = L"Other"});
+        change([&](Computer& pc) { pc.disks[BACKUP] = card; pc.onSecondQuestion = [newCard](Computer& pc2) { pc2.disks[BACKUP] = newCard; }; });
+        CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+        CHECK(contains(getUnresolvedPathError(phrase), L"E:\\ has just been removed or replaced"));
+    }
+    //...its letter gets another disk: the volume itself still answers
+    reset({.name = L"Other"});
+    change([&](Computer& pc) { pc.onSecondQuestion = [id = ++newId](Computer& pc2) { pc2.connect(L'E', id, {.name = L"Photos"}); pc2.withoutLetter.insert(BACKUP); }; });
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+
+    //F:, empty at the first question, has got a second "Backup" at the second one
+    const Disk emptyReader{.ec = ERROR_NOT_READY, .removable = true};
+    auto insertBackup = [&](Computer& pc) { pc.disks[diskIdF] = {.name = L"Backup", .serial = 2, .removable = true}; };
+    reset(emptyReader);
+    change([&](Computer& pc) { pc.onSecondQuestion = insertBackup; });
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+    CHECK(contains(getUnresolvedPathError(phrase), L"F:\\ has just been removed or replaced"));
+
+    //...and needs some time to read it
+    reset(emptyReader);
+    change([&](Computer& pc) { pc.onSecondQuestion = insertBackup; pc.secondAnswerDelay = std::chrono::milliseconds(500); });
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+    CHECK(contains(getUnresolvedPathError(phrase), L"F:\\ does not answer"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+    CHECK(contains(getUnresolvedPathError(phrase), L"Several volumes"));
+
+    //a drive that is slow at the second question: nobody knows what it has now, whatever it has answered before
+    reset({.name = L"Other"});
+    change([&](Computer& pc) { pc.onSecondQuestion = [](Computer&) {}; pc.secondAnswerDelay = std::chrono::milliseconds(500); });
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+
+    //a volume that has got no drive letter: counts if it has the name, and doesn't get in the way otherwise
+    auto resolveWithout = [&](const Disk& disk)
+    {
+        reset({.name = L"Other"});
+        change([&](Computer& pc) { pc.disks[++newId] = disk; pc.withoutLetter.insert(newId); });
+        return resolveTimed(phrase);
+    };
+    CHECK_EQUAL(resolveWithout({.name = L"Backup"}).first, unresolved);
+    CHECK(contains(getUnresolvedPathError(phrase), L"Several volumes") && contains(getUnresolvedPathError(phrase), L"E:\\, a volume without drive letter"));
+    CHECK_EQUAL(resolveWithout({.name = L"Recovery"}).first, onE);
+    CHECK_EQUAL(resolveWithout({.ec = ERROR_ACCESS_DENIED}).first, onE);
+    {
+        const auto [path, duration] = resolveWithout(sleepingBackup);
+        CHECK_EQUAL(path, onE);
+        CHECK(duration < timeLimit / 2);
+    }
+
+    //F: is just being removed when the drives are listed: its volume isn't known anymore
+    reset({.name = L"Backup"});
+    change([](Computer& pc) { pc.letters[L'F'] = 0; pc.disks[NAMELESS].hangs = true; });
+    {
+        std::thread t([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); change([](Computer& pc) { pc.letters.erase(L'F'); pc.disks[NAMELESS].hangs = false; }); });
+        CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+        t.join();
+        CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+    }
+
+    //a new disk
+    CHECK_EQUAL(resolveDuring(sleepingOther, [&](Computer& pc) { wakeUp(pc); pc.connect(L'H', newId, {.name = L"Backup"}); }), unresolved);
+    CHECK_EQUAL(resolveDuring(sleepingOther, [&](Computer& pc) { wakeUp(pc); pc.connect(L'H', newId, {.name = L"Backup", .hangs = true}); }), unresolved);
+    CHECK_EQUAL(resolveDuring(sleepingOther, [&](Computer& pc) { wakeUp(pc); pc.connect(L'H', newId, {.name = L"New"}); }), onE);
+    CHECK_EQUAL(resolveDuring(sleepingOther, [&](Computer& pc) { wakeUp(pc); pc.connect(L'H', BACKUP, {.name = L"Backup"}); }), onE); //two letters for one volume
+
+    //gone: maybe only for a moment
+    CHECK_EQUAL(resolveDuring(sleepingBackup, [&](Computer& pc) { pc.letters.erase(L'F'); }), unresolved);
+    CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+
+    //drives change all the time
+    {
+        reset({.name = L"Other"});
+        std::atomic<bool> stop = false;
+        std::thread t([&] { while (!stop) { change([&](Computer& pc) { pc.connect(L'H', ++newId, {.name = L"New"}); }); std::this_thread::sleep_for(std::chrono::microseconds(50)); } });
+        const auto [path, duration] = resolveTimed(phrase);
+        stop = true;
+        t.join();
+        CHECK(path == unresolved || path == onE); //two looks at the drives without a change in between: possible
+        CHECK(duration < timeLimit + std::chrono::seconds(1));
+    }
+
+    //errors: "no disk in the drive" is an answer, if the drive can be empty. All others are not; a hard disk that isn't ready may be starting
+    for (const DWORD ec : {ERROR_NOT_READY, ERROR_NO_MEDIA_IN_DRIVE})
+    {
+        reset({.ec = ec, .removable = true});
+        CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+        reset({.ec = ec, .removable = false});
+        CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+        CHECK(contains(getUnresolvedPathError(phrase), L"F:\\ cannot be read"));
+    }
+    for (const DWORD ec : {ERROR_ACCESS_DENIED, ERROR_UNRECOGNIZED_VOLUME, ERROR_IO_DEVICE, ERROR_FILE_CORRUPT})
+    {
+        reset({.ec = ec});
+        CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+        const std::wstring error = getUnresolvedPathError(phrase);
+        CHECK(contains(error, L"F:\\ cannot be read") && contains(error, formatSystemError("GetVolumeInformation", ec)));
+        CHECK(contains(error, L"F:\\") && !contains(afterFirst(error, L"F:\\", IfNotFoundReturn::none), L"F:\\")); //one reason for each drive
+    }
+    reset({});
+    change([](Computer& pc) { pc.letters[L'F'] = 0; }); //Windows doesn't tell the volume
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+
+    //an error that came too late: don't wait as long the next time
+    reset({.ec = ERROR_IO_DEVICE, .hangs = true});
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    change(wakeUp);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    change([&](Computer& pc) { pc.disks[diskIdF].hangs = true; });
+    {
+        const auto [path, duration] = resolveTimed(phrase);
+        CHECK_EQUAL(path, unresolved);
+        CHECK(duration < timeLimit / 2);
+    }
+    change(wakeUp);
+
+    //the name for a folder field: a hanging drive blocks the GUI once, not for each field
+    change([&](Computer& pc) { pc.connect(L'F', ++newId, sleepingBackup); });
+    {
+        auto startTime = std::chrono::steady_clock::now();
+        CHECK(getVolumeName("F:\\").empty());
+        CHECK(std::chrono::steady_clock::now() - startTime >= std::chrono::milliseconds(400));
+
+        startTime = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20; ++i)
+            CHECK(getVolumeName("F:\\").empty());
+        CHECK(std::chrono::steady_clock::now() - startTime < std::chrono::milliseconds(300));
+        CHECK_EQUAL(questions(newId), 1);
+    }
+    CHECK_EQUAL(getVolumeName("E:\\"), Zstring("Backup"));
+
+    //the unresolved path is no alias: it would stay unresolved when the volume is back
+    CHECK(getPathPhraseAliases(unresolved) == std::vector<Zstring>{phrase});
+    CHECK(getPathPhraseAliases("?:\\%csidl_x%\\a") == std::vector<Zstring>{"%csidl_x%\\a"});
 }
 
 

@@ -8,12 +8,14 @@
 #include "dir_watcher.h"
 #include <cstddef> //offsetof
 #include <cstring>
+#include <mutex>
 #include "file_access.h"
 #include "scope_guard.h"
 #include "build_info.h"
 
 #if defined ZEN_WIN
 #include "win.h"
+#include <cfgmgr32.h> //CM_Register_Notification
 
 using namespace zen;
 
@@ -28,11 +30,14 @@ using namespace zen;
     - the watched folder itself: removal ends the read with an error. Renaming it (or a parent) is NOT notified: the folder handle follows
       the folder to its new name => check once per second that the path is still the folder being watched
     - the folder handle doesn't prevent the watched folder from being removed or renamed (FILE_SHARE_DELETE), but, like any open handle, it
-      does prevent its *parent* folders from being renamed or removed ("access denied"), and probably "safely removing" its drive        */
+      does prevent its *parent* folders from being renamed or removed ("access denied"), and "safely removing" its drive
+    - "safely remove": Windows asks first (CM_Register_Notification()), on a thread of its own: close the folder handle there, but report the folder as
+      unavailable only after the drive is gone or could not be removed. The caller tries to watch the folder again, which would stop the removal */
 
 namespace
 {
 constexpr std::chrono::seconds BASE_FOLDER_CHECK_INTERVAL(1);
+constexpr std::chrono::seconds DRIVE_REMOVAL_TIME_LIMIT(20); //if Windows never tells how it ended
 
 const DWORD CHANGE_BUFFER_SIZE     = 256 * 1024; //non-paged kernel memory => not too big; > 600 changes with names of 200 characters
 const DWORD CHANGE_BUFFER_SIZE_NET =  64 * 1024; //limit for network folders: "ERROR_INVALID_PARAMETER when the buffer length is greater than 64 KB"
@@ -196,6 +201,8 @@ struct DirWatcher::Impl
 {
     ~Impl()
     {
+        if (removalNotification)
+            ::CM_Unregister_Notification(removalNotification); //waits for a running callback => don't hold "lock"
         stop();
         if (readDone)
             ::CloseHandle(readDone);
@@ -240,6 +247,29 @@ struct DirWatcher::Impl
         ::CloseHandle(hDir);
         hDir = INVALID_HANDLE_VALUE;
     }
+
+    static DWORD CALLBACK onDeviceEvent(HCMNOTIFICATION, void* context, CM_NOTIFY_ACTION action, CM_NOTIFY_EVENT_DATA*, DWORD) //on a thread of the system
+    {
+        Impl& impl = *static_cast<Impl*>(context);
+        std::lock_guard dummy(impl.lock);
+
+        if (action == CM_NOTIFY_ACTION_DEVICEQUERYREMOVE) //another program may still refuse
+        {
+            impl.stop();
+            impl.removal = Removal::requested;
+            impl.removalTime = std::chrono::steady_clock::now();
+        }
+        else if (action == CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED || action == CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE)
+            if (impl.removal == Removal::requested)
+                impl.removal = Removal::ended;
+        return ERROR_SUCCESS; //nothing against it
+    }
+
+    std::mutex lock; //all below: onDeviceEvent()
+
+    HCMNOTIFICATION removalNotification = nullptr; //set before the first fetchChanges()
+    enum class Removal { none, requested, ended } removal = Removal::none; //"safely remove" of the drive
+    std::chrono::steady_clock::time_point removalTime;
 
     HANDLE hDir = INVALID_HANDLE_VALUE; //neither handle is inheritable => no lockFdInheritance() needed
     HANDLE readDone = nullptr;          //manual-reset event
@@ -294,6 +324,15 @@ DirWatcher::DirWatcher(const Zstring& dirPath) : //throw FileError
     if (const DWORD ec = pimpl_->startRead();
         ec != ERROR_SUCCESS)
         throw FileError(errorMsg, formatSystemError("ReadDirectoryChangesW", ec));
+
+    //not supported, e.g. by network folders: watch without; the drive just can't be "safely removed" then
+    CM_NOTIFY_FILTER filter = {};
+    filter.cbSize = sizeof(filter);
+    filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE;
+    filter.u.DeviceHandle.hTarget = pimpl_->hDir;
+    if (HCMNOTIFICATION notification = nullptr;
+        ::CM_Register_Notification(&filter, pimpl_.get(), Impl::onDeviceEvent, &notification) == CR_SUCCESS)
+        pimpl_->removalNotification = notification;
 }
 
 
@@ -302,6 +341,15 @@ DirWatcher::~DirWatcher() {}
 
 std::vector<DirWatcher::Change> DirWatcher::fetchChanges(const std::function<void()>& requestUiUpdate, std::chrono::milliseconds cbInterval) //throw FileError
 {
+    std::lock_guard dummy(pimpl_->lock);
+
+    if (pimpl_->removal != Impl::Removal::none && !pimpl_->baseFolderUnavailable)
+    {
+        if (pimpl_->removal == Impl::Removal::requested && std::chrono::steady_clock::now() < pimpl_->removalTime + DRIVE_REMOVAL_TIME_LIMIT)
+            return {}; //don't touch the drive
+        pimpl_->baseFolderUnavailable = true;
+    }
+
     if (pimpl_->watchError) //the watch doesn't come back: the caller has to start a new one
         throw* pimpl_->watchError;
     if (pimpl_->baseFolderUnavailable)

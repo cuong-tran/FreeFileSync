@@ -1,4 +1,5 @@
 // Windows resources of both apps, compiled by the makefiles' win block (windres), which define APP_NAME (FreeFileSync or RealTimeSync),
+// APP_IS_LAUNCHER for the launchers in the top folder of the package (launcher.cpp),
 // APP_VERSION (14.14, from version/version.h), APP_VERSION_MAJOR and APP_VERSION_MINOR.
 // The icons are those of FreeFileSync 7.6, the last source release that has them; the logo hasn't changed.
 
@@ -17,8 +18,10 @@ AAAA_APP_ICON ICON "FreeFileSync.ico"
 1 24 "app.manifest"
 
 // wxWidgets' cursors; not its manifest
+#ifndef APP_IS_LAUNCHER
 #define wxUSE_NO_MANIFEST 1
 #include <wx/msw/wx.rc>
+#endif
 
 1 VERSIONINFO
 FILEVERSION     APP_VERSION_MAJOR,APP_VERSION_MINOR,0,0

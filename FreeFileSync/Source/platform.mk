@@ -97,14 +97,18 @@ else ifeq ($(TARGET_OS),win)
     winPathFlags := -ffile-prefix-map=$(abspath $(platformMkDir)../..)=.
     exeSuffix := .exe
 
-    #resources of an app (win/app.rc): $(call winResCommand,<app name>,<output>), with icon, manifest and version
+    #resources of an app (win/app.rc): $(call winResCommand,<app name>,<output>[,launcher]), with icon, manifest and version
     winAppVersion := $(shell sed -nE 's/^.*ffsVersion\[\] = "([0-9.]+)".*/\1/p' $(platformMkDir)version/version.h)
     winResDir     := $(platformMkDir)win
     winResFiles   := $(winResDir)/app.rc $(winResDir)/app.manifest $(winResDir)/FreeFileSync.ico $(winResDir)/RealTimeSync.ico $(platformMkDir)version/version.h
     winResCommand  = $(winWindres) -O coff -I $(winResDir) $(filter -I%,$(shell $(winWxConfig) --cxxflags)) \
-                     -D APP_NAME=$(1) -D APP_FILE_NAME=$(1)_x64.exe $(if $(filter RealTimeSync,$(1)),-D APP_IS_REALTIMESYNC) -D APP_VERSION=$(winAppVersion) \
+                     -D APP_NAME=$(1) -D APP_FILE_NAME=$(1)$(if $(3),,_x64).exe $(if $(3),-D APP_IS_LAUNCHER) $(if $(filter RealTimeSync,$(1)),-D APP_IS_REALTIMESYNC) -D APP_VERSION=$(winAppVersion) \
                      -D APP_VERSION_MAJOR=$(word 1,$(subst ., ,$(winAppVersion))) -D APP_VERSION_MINOR=$(word 2,$(subst ., ,$(winAppVersion))) \
                      $(winResDir)/app.rc -o $(2)
+
+    #the launcher in the top folder of the package: $(call winLauncherCommand,<app name>,<resources>,<output>); -s: no symbols
+    winLauncherCommand = $(CXX) $(winTargetFlags) $(winPathFlags) -std=c++20 -Os -Wall -Wextra -DLAUNCHED_APP='L"$(1)_x64.exe"' $(winResDir)/launcher.cpp $(2) \
+                         -static -municode -mwindows -s -o $(3)
 else
     $(error TARGET_OS must be "linux", "mac" or "win", not "$(TARGET_OS)")
 endif

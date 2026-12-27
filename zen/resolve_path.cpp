@@ -12,6 +12,7 @@
     #include <zen/sys_info.h>
 #if defined ZEN_WIN
     #include "win.h" //GetFullPathNameW
+    #include "resolve_path_win.h"
 #else
     #include <unistd.h> //getcwd()
 #endif
@@ -141,6 +142,10 @@ std::optional<Zstring> tryResolveMacro(const ZstringView macro) //macro without 
     if (std::optional<Zstring> value = getEnvironmentVar(macro))
         return *value;
 
+#if defined ZEN_WIN
+    if (startsWithAsciiNoCase(macro, "csidl_")) //special folders
+        return getSpecialFolder(macro);
+#endif
     return {};
 }
 
@@ -183,13 +188,27 @@ Zstring tryExpandVolumeName(Zstring pathPhrase)  // [volname]:\folder    [volnam
     if (startsWith(pathPhrase, Zstr('[')))
     {
 #if defined ZEN_WIN
-        return "?:\\" + pathPhrase; //like FreeFileSync 7.6 for a volume it doesn't find: every access fails, instead of a folder "[volname]" below the current one
+        if (const size_t posEnd = std::find(pathPhrase.begin(), pathPhrase.end(), Zstr(']')) - pathPhrase.begin();
+            posEnd != pathPhrase.size())
+        {
+            const Zstring volumeName(pathPhrase.c_str() + 1, posEnd - 1);
+            Zstring rest(pathPhrase.c_str() + posEnd + 1, pathPhrase.size() - posEnd - 1);
+            if (startsWith(rest, Zstr(':')))
+                rest = afterFirst(rest, Zstr(':'), IfNotFoundReturn::none);
+            trim(rest, TrimSide::left, [](Zchar c) { return c == Zstr('\\') || c == Zstr('/'); });
+
+            //two volumes with this name, or a drive that may be a second one: never guess which one to synchronize
+            if (const std::optional<Zstring> rootPath = getVolumeByName(volumeName)) //may block for slow USB sticks!
+                return *rootPath + rest;
+        }
+        //not found: every access fails (afs/native.cpp), instead of a folder "[volname]" below the current one
+        return "?:\\" + pathPhrase;
 #else
         return "/.../" + pathPhrase;
 #endif
     }
 #if defined ZEN_WIN
-    if (startsWithAsciiNoCase(pathPhrase, "%csidl_")) //special folder macros, e.g. %csidl_Desktop% in settings of the official version: the same
+    if (startsWithAsciiNoCase(pathPhrase, "%csidl_")) //unknown to tryResolveMacro(): the same
         return "?:\\" + pathPhrase;
 #endif
     return pathPhrase;
@@ -200,6 +219,13 @@ Zstring tryExpandVolumeName(Zstring pathPhrase)  // [volname]:\folder    [volnam
 std::vector<Zstring> zen::getPathPhraseAliases(const Zstring& itemPath)
 {
     assert(!itemPath.empty());
+#if defined ZEN_WIN
+    if (startsWith(itemPath, "?:\\")) //unresolved: not as "?:\[name]\folder", which would stay unresolved when the volume is back
+    {
+        const Zstring pathPhrase = afterFirst(itemPath, Zstr('\\'), IfNotFoundReturn::none);
+        return startsWith(pathPhrase, Zstr('[')) || startsWith(pathPhrase, Zstr('%')) ? std::vector<Zstring>{makePathPhrase(pathPhrase)} : std::vector<Zstring>();
+    }
+#endif
     std::vector<Zstring> pathAliases{makePathPhrase(itemPath)};
 
     {
@@ -223,6 +249,17 @@ std::vector<Zstring> zen::getPathPhraseAliases(const Zstring& itemPath)
              })
             if (const std::optional<Zstring> envPath = getEnvironmentVar(envName))
                 substByMacro(envName, *envPath);
+
+#if defined ZEN_WIN
+        for (const auto& [macroName, folderPath] : getSpecialFolders()) //C:\Users\<user>\Desktop -> %csidl_Desktop%
+            substByMacro(macroName, folderPath);
+
+        if (const std::optional<PathComponents> pc = parsePathComponents(itemPath); //C:\folder -> [SYSTEM]\folder
+            pc && pc->rootPath.size() == 3 && isAsciiAlpha(pc->rootPath[0]))
+            if (const Zstring volumeName = getVolumeName(pc->rootPath); //may block for slow USB sticks!
+                !volumeName.empty())
+                pathAliases.push_back(makePathPhrase(Zstr('[') + volumeName + Zstr("]\\") + pc->relPath));
+#endif
 
     }
     //removeDuplicates()? should not be needed...

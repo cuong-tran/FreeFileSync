@@ -89,7 +89,7 @@ ifneq ($(platformOnlyClean),yes)
 CXXFLAGS += $(shell $(winWxConfig) --cxxflags)
 LDFLAGS  += $(shell $(winWxConfig) --libs std aui richtext)
 endif
-LDFLAGS  += -lpowrprof -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -lbcrypt
+LDFLAGS  += -lpowrprof -lcfgmgr32 -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -lbcrypt
 endif
 
 #wxWidgets without the wxColorHook patch from Bugs.txt (e.g. stock release or distro packages): let wx+/darkmode.cpp declare the hook itself
@@ -160,6 +160,7 @@ ifeq ($(TARGET_OS),win)
 cppFiles := $(filter-out ../../../zen/dir_watcher.cpp ../base/icon_loader.cpp ../../../wx+/taskbar.cpp,$(cppFiles))
 cppFiles += ../../../zen/dir_watcher_win.cpp
 cppFiles += ../../../zen/file_io_win.cpp
+cppFiles += ../../../zen/resolve_path_win.cpp
 cppFiles += ../../../zen/file_traverser_win.cpp
 cppFiles += ../../../zen/process_exec_win.cpp
 cppFiles += ../../../zen/sys_info_win.cpp
@@ -207,6 +208,14 @@ winResObj := $(objPath)/app.res.o
 $(winResObj): $(winResFiles)
 	mkdir -p $(dir $@)
 	$(call winResCommand,RealTimeSync,$@)
+
+#in the top folder of the package, next to Bin
+winLauncher := ../../Build/RealTimeSync.exe
+all: $(winLauncher)
+$(winLauncher): $(winResDir)/launcher.cpp $(winResFiles)
+	mkdir -p $(dir $@) $(objPath)
+	$(call winResCommand,RealTimeSync,$(objPath)/launcher.res.o,launcher)
+	$(call winLauncherCommand,RealTimeSync,$(objPath)/launcher.res.o,$@)
 
 #+=, not :=, because crash_report.mk below still adds libraries
 ../../Build/Bin/$(exeName)$(exeSuffix): private LDFLAGS += $(winResObj) -mwindows
@@ -257,6 +266,9 @@ $(wxColorHookStamp): FORCE
 clean:
 	rm -rf $(objPath)
 	rm -f ../../Build/Bin/$(exeName)$(exeSuffix) $(crashReportStamp)
+ifeq ($(TARGET_OS),win)
+	rm -f $(winLauncher)
+endif
 ifeq ($(TARGET_OS),mac)
 	rm -rf $(macBundle)
 endif

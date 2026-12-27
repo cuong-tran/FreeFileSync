@@ -156,9 +156,9 @@ Append `2` (e.g. `%local_path2%`) to refer to the item on the other side, or `s`
 
 In the Windows build of this repository, names of files are quoted automatically, so put the macros into the command without quotation marks of your own. This also applies to post-sync commands and to RealTimeSync's `%change_path%`.
 
-**What you can rely on:** the program that your command starts gets the name as exactly one argument, unchanged, and no part of the name runs as a command, even if a file is named `a&b.txt` or `%PATH%.txt`. A batch file gets it as `%1`; write `"%~1"` to pass it on to another program.
+**What you can rely on:** the program that your command starts gets the name as exactly one argument, and no part of the name runs as a command, even if a file is named `a&b.txt` or `%PATH%.txt`. The name arrives unchanged at every program that reads its arguments in the usual way, as nearly all do (Microsoft's C runtime rules); a program with rules of its own may see the quotation marks. A batch file gets it as `%1`; write `"%~1"` to pass it on to another program.
 
-**What you can't rely on:** some programs take an argument for code, for example `cmd /c`, `powershell -Command`, `bash -c` or `python -c`. A file named `$(b).txt` could then run `b`. FreeFileSync refuses a command with a macro if it finds a program of this kind anywhere in it as a word of its own (`cmd`, `call`, `for`, PowerShell, `wscript`, `cscript`, `mshta`, `forfiles`, `runas`, `wt`, `bash`, `wsl`, `ssh` and others), or a macro inside quotation marks with other text (`"--file=%item_path%"`). It knows only the common ones: if you pass the name of a file to `python -c`, `perl -e` or a tool's own `--exec` option, you have to make sure yourself that this is safe.
+**What you can't rely on:** some programs take an argument for code, for example `cmd /c`, `powershell -Command`, `bash -c` or `python -c`. A file named `$(b).txt` could then run `b`. FreeFileSync refuses a command with a macro if it finds a program of this kind anywhere in it as a word of its own (`cmd`, `call`, `for`, PowerShell, `wscript`, `cscript`, `mshta`, `forfiles`, `runas`, `wt`, `bash`, `wsl`, `ssh` and others), or a macro inside quotation marks with other text (`"--file=%item_path%"`). It also refuses variables that only `cmd.exe` replaces, too late to be checked, together with a macro: `%name:~0,3%`, `%name:a=b%`, `%CMDCMDLINE%` and `%__APPDIR__%`. It knows only the common ones: if you pass the name of a file to `python -c`, `perl -e` or a tool's own `--exec` option, you have to make sure yourself that this is safe.
 
 Safe alternatives:
 
@@ -166,7 +166,7 @@ Safe alternatives:
 - **A PowerShell script:** `powershell -File C:\my-script.ps1 %item_path%`. Only `-File` works, not `-Command`; options such as `-NoProfile` and `-ExecutionPolicy Bypass` go before it.
 - **`start`:** only with a title and a program with its extension (`start "" notepad.exe %item_path%`), not with a script.
 
-A harmless command can be refused, too, if it contains one of these words: `echo backup for %change_path%` because of `for`. Use another word (`echo backup of %change_path%`) or put the command into a script.
+A harmless command can be refused, too, if it contains one of these words: `echo backup for %change_path%` because of `for`. Use another word (`echo backup of %change_path%`) or put the command into a script. The same goes for a folder with such a name at the end of a path (`D:\backup\ssh`): write `D:\backup\ssh\.`, with a dot, which also works in quotation marks (`"D:\my backup\ssh\."`). If such a word is a part of a folder name with blanks (`"C:\Program Files\My SSH Client\client.exe"`, `"D:\Backup (ssh)"`), put the command into a script. Only the names of Linux distributions, `env` and `fish` are accepted as a folder at the end of a path (`robocopy %local_path% D:\iso\ubuntu`), unless the path could be the program itself.
 
 ## Macros
 
@@ -181,7 +181,7 @@ Folder paths can contain `%…%` macros, which are expanded when a sync runs. Th
 - `%Hour%`, `%Min%`, `%Sec%`
 - `%WeekDay%` (1–7; the week start depends on locale), `%WeekDayName%` (Mon–Sun), `%Week%` (calendar week)
 
-Environment variables work as well. On Windows, for example, `%AppData%`, `%LocalAppData%`, `%ProgramData%`, `%ProgramFiles%`, `%UserProfile%`, `%UserName%`, `%ComputerName%`, `%Temp%` and `%WinDir%`. There are also special-folder macros such as `%csidl_Desktop%`, `%csidl_Documents%`, `%csidl_Pictures%`, `%csidl_Music%`, `%csidl_Videos%`, `%csidl_Downloads%`, `%csidl_StartMenu%` and `%csidl_Startup%`; most have a public variant, e.g. `%csidl_PublicDocuments%`. (The Windows build of this repository doesn't support the `%csidl_…%` macros yet: paths and commands with them fail with an error.)
+Environment variables work as well. On Windows, for example, `%AppData%`, `%LocalAppData%`, `%ProgramData%`, `%ProgramFiles%`, `%UserProfile%`, `%UserName%`, `%ComputerName%`, `%Temp%` and `%WinDir%`. There are also special-folder macros such as `%csidl_Desktop%`, `%csidl_Documents%`, `%csidl_Pictures%`, `%csidl_Music%`, `%csidl_Videos%`, `%csidl_Downloads%`, `%csidl_StartMenu%` and `%csidl_Startup%`; most have a public variant, e.g. `%csidl_PublicDocuments%`.
 
 A batch config can refer to a variable that a wrapper script sets, for example a target folder written as `%MyVar%`:
 

@@ -10,6 +10,9 @@
 #include <zen/file_io.h>
 #include <zen/stl_tools.h>
 #include <zen/resolve_path.h>
+#if defined ZEN_WIN
+    #include <zen/resolve_path_win.h> //getUnresolvedPathError
+#endif
 #include <zen/recycler.h>
 #include <zen/thread.h>
 #include <zen/guid.h>
@@ -662,7 +665,7 @@ public:
     {
         if (startsWith(rootPath_, Zstr("?:"))) //zen/resolve_path.cpp
             throw FileError(replaceCpy(_("Cannot read file attributes of %x."), L"%x", fmtPath(getNativePathUnchecked(itemPath))),
-                            L"Paths that begin with a volume name ([name]) or a special folder macro (%csidl_...%) are not supported by this Windows build yet.");
+                            getUnresolvedPathError(itemPath.value)); //no volume with this name, two of them, unknown macro
 
         if (contains(itemPath.value, Zstr(':')))
             throw FileError(replaceCpy(_("Cannot read file attributes of %x."), L"%x", fmtPath(getNativePathUnchecked(itemPath))),

@@ -322,7 +322,8 @@ void Application::onEnterEventLoop()
             if (!warningMsg.empty())
                 throw FileError(warningMsg);
 
-            checkMonitorConfig(cfg); //throw FileError
+            try { checkMonitorConfig(cfg); /*throw FileError*/ }
+            catch (const FileError& e) { throw FileError(e.toString(), fmtPath(cfgFilePath)); } //the log file is all that anybody will see
         }
 #endif
         MainDialog::create(cfgFilePath);

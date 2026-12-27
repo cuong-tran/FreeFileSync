@@ -9,3 +9,5 @@ FreeFileSync/Build/Obj/
 /FreeFileSync/Source/*/*.d
 # disk images made locally with .github/build/wrap-mac-dmg.sh next to the build output
 /FreeFileSync/Build/*.dmg
+# launchers of the Windows package
+/FreeFileSync/Build/*.exe

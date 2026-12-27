@@ -272,6 +272,7 @@ endif
 ifeq ($(TARGET_OS),win)
 cppFiles := $(filter-out ../../zen/recycler.cpp base/icon_loader.cpp ../../wx+/taskbar.cpp,$(cppFiles))
 cppFiles += ../../zen/file_io_win.cpp
+cppFiles += ../../zen/resolve_path_win.cpp
 cppFiles += ../../zen/file_traverser_win.cpp
 cppFiles += ../../zen/process_exec_win.cpp
 cppFiles += ../../zen/recycler_win.cpp
@@ -342,6 +343,14 @@ $(winResObj): $(winResFiles)
 	mkdir -p $(dir $@)
 	$(call winResCommand,FreeFileSync,$@)
 
+#in the top folder of the package, next to Bin
+winLauncher := $(buildRoot)/FreeFileSync.exe
+all: $(winLauncher)
+$(winLauncher): $(winResDir)/launcher.cpp $(winResFiles)
+	mkdir -p $(dir $@) $(objPath)
+	$(call winResCommand,FreeFileSync,$(objPath)/launcher.res.o,launcher)
+	$(call winLauncherCommand,FreeFileSync,$(objPath)/launcher.res.o,$@)
+
 #+=, not :=, because crash_report.mk below still adds libraries
 $(target): private LDFLAGS += $(winResObj) -mwindows
 $(target): $(winResObj)
@@ -399,6 +408,9 @@ $(wxColorHookStamp): FORCE
 clean:
 	rm -rf $(objPath)
 	rm -f $(target) $(crashReportStamp)
+ifeq ($(TARGET_OS),win)
+	rm -f $(winLauncher)
+endif
 ifeq ($(TARGET_OS),mac)
 	rm -rf $(macBundle)
 endif
