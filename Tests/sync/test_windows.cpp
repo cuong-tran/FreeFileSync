@@ -743,7 +743,12 @@ TEST_CASE(syncWinCommandTemplates)
         "tool.exe \"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell -c type\" %item_path%", "if a==b C:\\tools\\cmd /c %item_path%", "if exist x (echo y) else C:\\tools\\ssh host %item_path%",
         "2>log.txt C:\\Git\\git-bash -c %item_path%", "tool.exe \"C:\\Program Files\\PowerShell\\7\\pwsh\" -c %item_path%", "tool.exe C:\\tools\\zsh -c %item_path%", "C:\\tools\\cmd/c %item_path%",
         "tool.exe C:\\tools\\powershell/c %item_path%", "tool.exe C:/tools/ssh host %item_path%", "robocopy %item_path% \"D:\\my cmd\\ssh\" /mir", "robocopy %item_path% D:\\scripts\\powershell /mir",
+        "\"C:/Program Files/PowerShell/7/pwsh\"/c Remove-Item %item_path%", "\"C:/tools/cmd\"/c type %item_path%", "@\"C:/tools/cmd\"/c type %item_path%", "\"C:/tools/cmd/c\" type %item_path%",
+        "C:/tools/cmd/s/c type %item_path%", "tool.exe \"C:/tools/cmd/c type\" %item_path%", "\"C:/tools/bash\"/x.y %item_path%", "C:/tools/\"cmd\"/c type %item_path%",
+        "tool.exe \"cd x&&powershell -c type\" %item_path%", "tool.exe \"cd x&cmd /c type\" %item_path%", "tool.exe \"(cmd /c type)\" %item_path%", "tool.exe \"type x|ssh host\" %item_path%",
+        "tool.exe \"cd x && env tool\" %item_path%", "@ C:\\tools\\cmd /c %item_path%",
         //the names of everyday folders, where they could be programs
+        "@ C:\\tools\\env tool %item_path%", "@ @ C:\\tools\\env tool %item_path%", "\"\" C:\\tools\\env tool %item_path%", "\"C:/tools/env\"/x tool %item_path%",
         "if exist x C:\\tools\\env tool %item_path%", "if a==b C:\\tools\\fish -c %item_path%", "if exist x (echo y) else C:\\tools\\env tool %item_path%", ">log.txt C:\\tools\\env tool %item_path%",
         "2>log.txt C:\\tools\\env tool %item_path%", "2>&1 C:\\tools\\env tool %item_path%", "echo a&C:\\tools\\debian run %item_path%", "(C:\\tools\\ubuntu run %item_path%)", "@if exist x C:\\tools\\env tool %item_path%",
         "tool.exe C:\\cygwin64\\bin\\env bash %item_path%", "tool.exe C:\\Users\\x\\AppData\\Local\\Microsoft\\WindowsApps\\ubuntu run %item_path%", "tool.exe C:\\tools\\env.exe bash %item_path%",
@@ -811,7 +816,10 @@ TEST_CASE(syncWinCommandTemplates)
     checkAccepted("robocopy %local_path% D:/bash/env /mir",      "robocopy @@ D:/bash/env /mir");
     checkAccepted("2>&1 >log.txt robocopy %local_path% D:\\env", "2>&1 >log.txt robocopy @@ D:\\env");
     checkAccepted("tool.exe C:\\ssh\\x.txt %item_path%",         "tool.exe C:\\ssh\\x.txt @@"); //a folder in the middle
-    checkAccepted("robocopy %local_path% D:\\backup\\ssh\\ /mir", "robocopy @@ D:\\backup\\ssh\\ /mir"); //clearly a folder: MANUAL.md
+    checkAccepted("robocopy %local_path% D:\\backup\\ssh\\. /mir", "robocopy @@ D:\\backup\\ssh\\. /mir"); //clearly a folder: MANUAL.md
+    checkAccepted("robocopy %local_path% \"D:\\my backup\\ssh\\.\" /mir", "robocopy @@ \"D:\\my backup\\ssh\\.\" /mir");
+    checkAccepted("robocopy %local_path% D:\\backup\\ssh\\ /mir", "robocopy @@ D:\\backup\\ssh\\ /mir");
+    checkAccepted("\"C:\\Program Files (x86)\\R&D (new)\\tool.exe\" %item_path%", "\"C:\\Program Files (x86)\\R&D (new)\\tool.exe\" @@");
     checkAccepted("powershell -File C:/bash/env/my-script.ps1 %item_path%", "powershell -File C:/bash/env/my-script.ps1 @@");
     checkAccepted("powershell -File bash/my-script.ps1 %item_path%", "powershell -File bash/my-script.ps1 @@");
     checkAccepted("C:/cmd/ssh/tool.exe %item_path%",             "C:/cmd/ssh/tool.exe @@");

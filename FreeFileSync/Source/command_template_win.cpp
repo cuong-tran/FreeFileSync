@@ -69,6 +69,7 @@ struct Word //of the command template, as cmd.exe sees it
     Zstring text; //without quotes and carets
     bool quoted = false; //anywhere in the word
     Zstring separators;  //before it: blanks, or what else cmd.exe takes for one, brackets, operators
+    std::vector<size_t> quoteEnds {}; //where a closing quotation mark was: position in "text"
 
     bool isNewCommand() const { return contains(separators, Zstr('&')) || contains(separators, Zstr('|')) || contains(separators, Zstr('\n')); }
     bool afterBlanks () const { return std::all_of(separators.begin(), separators.end(), [](Zchar c) { return c == Zstr(' ') || c == Zstr('\t'); }); }
@@ -98,6 +99,8 @@ std::vector<Word> getWords(const Zstring& cmdLine)
         {
             insideQuotes = !insideQuotes;
             word->quoted = true;
+            if (!insideQuotes)
+                word->quoteEnds.push_back(word->text.size());
         }
         else if (c == Zstr('^') && !insideQuotes)
         {
@@ -166,19 +169,41 @@ std::optional<Interpreter> findInterpreter(const Zstring& programFileName)
 
 /*  "cmd", "@cmd", "'cmd", "C:\Windows\System32\CMD.exe", "C:/Git/bin/bash", "/usr/bin/bash", "cmd/c", and in quotation marks: "cmd /c type"
     The last name of a path counts, whatever its folder is and wherever the path stands, but not a folder in the middle: "C:/bash/my.ps1"
+    Quoted text may be a command line for another program: "cd x&&cmd /c type"
     isArgument: see isProgramArgument(); matters for everydayNames only                                                                    */
-std::optional<Zstring> getCommandInterpreter(Zstring word, bool isArgument) //no value if it is none
+std::optional<Zstring> getCommandInterpreter(const Word& cmdWord, bool isArgument) //no value if it is none
 {
+    Zstring word = cmdWord.text;
     trim(word, TrimSide::left, [](Zchar c) { return c == Zstr('@') || c == Zstr('\'') || c == Zstr('`') || c == Zstr(' ') || c == Zstr('\t'); });
 
     const bool unixPath = startsWith(word, Zstr('/'));
     if (unixPath && std::none_of(word.begin() + 1, word.end(), [](Zchar c) { return c == Zstr('/') || c == Zstr('\\'); }))
         return std::nullopt; //an option
 
+    auto afterOperator = [&](size_t pos) //"cd x && env tool"
+    {
+        while (pos > 0 && (word[pos - 1] == Zstr(' ') || word[pos - 1] == Zstr('\t')))
+            --pos;
+        return pos > 0 && contains("&|()", word[pos - 1]);
+    };
+    auto isProgramEnd = [&](size_t pos) //"C:/tools/cmd"/c, C:/tools/cmd/c, C:/tools/cmd/s/c: no folder, other than "C:/bash/my.ps1"
+    {
+        const size_t trimmed = cmdWord.text.size() - word.size();
+        if (std::find(cmdWord.quoteEnds.begin(), cmdWord.quoteEnds.end(), pos + trimmed) != cmdWord.quoteEnds.end())
+            return true;
+        size_t letters = 0;
+        for (++pos; pos < word.size() && word[pos] != Zstr(' ') && word[pos] != Zstr('\t'); ++pos)
+            if (word[pos] == Zstr('/'))
+                letters = 0;
+            else if (!isAsciiAlpha(word[pos]) || ++letters > 2)
+                return false;
+        return true;
+    };
+
     Zstring folder; //of the current name
     for (size_t pos = 0; pos <= word.size();)
     {
-        const size_t posEnd = std::find_if(word.begin() + pos, word.end(), [](Zchar c) { return contains("\\/ \t", c); }) - word.begin();
+        const size_t posEnd = std::find_if(word.begin() + pos, word.end(), [](Zchar c) { return contains("\\/ \t&|()", c); }) - word.begin();
         const Zstring name(word.c_str() + pos, posEnd - pos);
         const Zchar next = posEnd < word.size() ? word[posEnd] : Zstr('\0');
 
@@ -198,9 +223,11 @@ std::optional<Zstring> getCommandInterpreter(Zstring word, bool isArgument) //no
 
             if (next != Zstr('/')) //the end of the path, or a blank inside of quotation marks
             {
-                if (!interpreter->isEverydayName || !isArgument || pos == 0 /*no path*/ || unixPath)
+                if (!interpreter->isEverydayName || !isArgument || pos == 0 /*no path*/ || unixPath || afterOperator(pos))
                     return interpreter->name;
             }
+            else if (isProgramEnd(posEnd))
+                return interpreter->name;
             else if (pos == 0 || word[pos - 1] != Zstr('/')) //"cmd/c", "C:\x\cmd/c", "bash/my.ps1"; not "C:/bash/my.ps1"
             {
                 const bool isShell = interpreter->name == "cmd" || startsWith(interpreter->name, "powershell") || startsWith(interpreter->name, "pwsh");
@@ -241,7 +268,7 @@ bool isProgramArgument(const std::vector<Word>& words, std::vector<Word>::const_
         --it;
 
     for (; it != itWord; ++it)
-        if (!isRedirection(it))
+        if (!isRedirection(it) && std::any_of(it->text.begin(), it->text.end(), [](Zchar c) { return c != Zstr('@'); })) //"@ tool"
             return !isBuiltIn(it->text, "if") && !isBuiltIn(it->text, "else"); //their command comes later, who knows where
     return false;
 }
@@ -336,7 +363,7 @@ void checkSecondInterpreter(const Zstring& markedTemplate, const Zstring& macroN
     const std::vector<Word> words = getWords(markedTemplate);
     for (auto it = words.begin(); it != words.end(); ++it)
     {
-        if (const std::optional<Zstring> interpreter = getCommandInterpreter(it->text, isProgramArgument(words, it)))
+        if (const std::optional<Zstring> interpreter = getCommandInterpreter(*it, isProgramArgument(words, it)))
         {
             Zstring programName = getProgramName(afterLast(afterLast(it->text, Zstr('\\'), IfNotFoundReturn::all), Zstr('/'), IfNotFoundReturn::all));
             trim(programName, TrimSide::left, [](Zchar c) { return c == Zstr('@'); });
