@@ -1,0 +1,33 @@
+# Checks the workflows themselves: no job that can run on the self-hosted Mac may print a path before the private names are masked
+# (.github/build/check-workflows.py; "Self-hosted macOS runner" in CONTRIBUTING.md). Runs on GitHub's Ubuntu, never on the Mac.
+name: Workflow lint
+
+on:
+  push:
+    branches: [dev, main, "try/**"]
+    paths: &lint-paths
+      - '.github/workflows/**'
+      - '.github/build/check-workflows.py'
+  pull_request:
+    paths: *lint-paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Workflow lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Self-test
+        run: python3 .github/build/check-workflows.py --self-test
+      - name: Check the workflows
+        if: ${{ !cancelled() }}
+        run: python3 .github/build/check-workflows.py
