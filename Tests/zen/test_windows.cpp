@@ -1886,7 +1886,8 @@ TEST_CASE(windowsVolumeNameIncomplete)
         std::map<int /*ID*/, Disk> disks; //also without drive letter: not connected
         std::map<wchar_t, int /*disk ID*/> letters;
         std::set<int /*disk ID*/> withoutLetter; //connected, too
-        std::function<void(Computer& pc)> onSecondQuestion; //to the disk of F:, after E: has answered twice; then the disk needs some time
+        std::function<void(Computer& pc)> onSecondQuestion; //to the disk of F:, after E: has answered twice
+        std::chrono::milliseconds secondAnswerDelay{};
 
         void connect(wchar_t letter, int id, const Disk& disk) { disks[id] = disk; letters[letter] = id; }
     };
@@ -1941,7 +1942,7 @@ TEST_CASE(windowsVolumeNameIncomplete)
                 fake->changed.wait_for(dummy, std::chrono::seconds(1), [&] { return fake->pc.disks[idE].answers >= 2; });
                 std::exchange(fake->pc.onSecondQuestion, nullptr)(fake->pc);
                 fake->changed.notify_all();
-                fake->changed.wait_for(dummy, std::chrono::milliseconds(500), [&] { return fake->finished; });
+                fake->changed.wait_for(dummy, std::exchange(fake->pc.secondAnswerDelay, {}), [&] { return fake->finished; });
             }
             fake->changed.wait(dummy, [&] { return fake->finished || fake->getDisk(path) != id || !fake->pc.disks[*id].hangs; }); //still before the name is read
         }
@@ -2107,7 +2108,7 @@ TEST_CASE(windowsVolumeNameIncomplete)
     CHECK_EQUAL(getResolvedFilePath(phrase), onE);
     CHECK_EQUAL(resolveDuringC({.ec = ERROR_NOT_READY, .removable = true}), unresolved);
 
-    //...the same during the second question, while F: takes its time
+    //...the same during the second question
     for (const Disk& newCard : {Disk{.name = L"Photos", .serial = 2, .removable = true}, Disk{.name = L"Backup", .serial = 2, .removable = true}, Disk{.ec = ERROR_NOT_READY, .removable = true}})
     {
         reset({.name = L"Other"});
@@ -2120,9 +2121,28 @@ TEST_CASE(windowsVolumeNameIncomplete)
     change([&](Computer& pc) { pc.onSecondQuestion = [id = ++newId](Computer& pc2) { pc2.connect(L'E', id, {.name = L"Photos"}); pc2.withoutLetter.insert(BACKUP); }; });
     CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
 
-    //a drive that is slow at the second question has answered before: no problem
+    //F:, empty at the first question, has got a second "Backup" at the second one
+    const Disk emptyReader{.ec = ERROR_NOT_READY, .removable = true};
+    auto insertBackup = [&](Computer& pc) { pc.disks[diskIdF] = {.name = L"Backup", .serial = 2, .removable = true}; };
+    reset(emptyReader);
+    change([&](Computer& pc) { pc.onSecondQuestion = insertBackup; });
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+    CHECK(contains(getUnresolvedPathError(phrase), L"F:\\ has just been removed or replaced"));
+
+    //...and needs some time to read it
+    reset(emptyReader);
+    change([&](Computer& pc) { pc.onSecondQuestion = insertBackup; pc.secondAnswerDelay = std::chrono::milliseconds(500); });
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+    CHECK(contains(getUnresolvedPathError(phrase), L"F:\\ does not answer"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+    CHECK(contains(getUnresolvedPathError(phrase), L"Several volumes"));
+
+    //a drive that is slow at the second question: nobody knows what it has now, whatever it has answered before
     reset({.name = L"Other"});
-    change([&](Computer& pc) { pc.onSecondQuestion = [](Computer&) {}; });
+    change([&](Computer& pc) { pc.onSecondQuestion = [](Computer&) {}; pc.secondAnswerDelay = std::chrono::milliseconds(500); });
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
     CHECK_EQUAL(getResolvedFilePath(phrase), onE);
 
     //a volume that has got no drive letter: counts if it has the name, and doesn't get in the way otherwise

@@ -263,15 +263,15 @@ std::wstring replaceName(const std::wstring& text, const std::wstring& name) { r
     disk may get its letter:
     - A volume is known by its volume path, and its name is read through this path, never through a drive letter, which may lead to another disk by now.
     - All drives are asked, and the list of drives must be the same afterwards (else: ask again).
-    - The one that was found is confirmed: all volumes are asked once more, without waiting for slow ones, then the one that was found, last the list
-      of drives. Everything must be as before, also serial numbers: a card reader keeps its volume path when another card is put in.
+    - The one that was found is confirmed: all volumes are asked once more, then the one that was found, last the list of drives. All are awake now
+      and have to answer quickly. Everything must be as before, also serial numbers: a card reader keeps its volume path when another card is put in.
     - "doubts": a volume that may have the name (no answer, an error), or that had it for a moment, and then went away or changed. The next lookup
       starts from scratch, and succeeds if things have settled.
 
     What remains:
     - the letter gets another disk, or the drive another card, after the last check: as for any path with a drive letter
     - a disk that has its letter only between two looks at the list of drives is never seen
-    - another card with this name that is put into a slow drive while it is asked for the second time
+    - another card with this name that is put into a drive after its second answer: some milliseconds, at most twice the quick time limit
     - a volume without drive letter (not assigned, or mounted in a folder) counts if it has the name, but is ignored if it doesn't answer at once or
       with an error: system partitions must not get in the way
     - a drive that the mount manager doesn't know has no GUID, only a device name, which another one may get after it is gone
@@ -359,18 +359,18 @@ VolumeLookup lookUpVolume(const Zstring& volumeName)
     {
         const VolumeAnswers answers2 = askVolumes(drivesAll, timeLimitQuick, std::chrono::steady_clock::now() + timeLimitQuick);
         for (const impl::LocalDrive& drive : drivesAll)
-            if (const std::optional<impl::VolumeInfo> answer = getAnswer(answers2, drive); answer)
+            if (const std::optional<impl::VolumeInfo> answer = getAnswer(answers2, drive);
+                drive.rootPath.empty())
             {
-                if (!drive.rootPath.empty())
-                {
-                    if (answer != getAnswer(answers, drive))
-                        addDoubt(drive, textReplaced);
-                }
-                else if (hasName(answer))
+                if (hasName(answer))
                     output.foundWithoutLetter = true;
             }
+            else if (!answer) //e.g. a drive that was empty before, and is reading a card now
+                addDoubt(drive, _("The drive %x does not answer."));
+            else if (answer != getAnswer(answers, drive))
+                addDoubt(drive, textReplaced);
 
-        if (getAnswer(askVolumes({driveFound}, api.timeLimit, std::max(deadline, std::chrono::steady_clock::now() + timeLimitQuick)), driveFound) != getAnswer(answers, driveFound))
+        if (getAnswer(askVolumes({driveFound}, timeLimitQuick, std::chrono::steady_clock::now() + timeLimitQuick), driveFound) != getAnswer(answers, driveFound))
             addDoubt(driveFound, textReplaced);
 
         if (api.getDrives() != drivesAll)
