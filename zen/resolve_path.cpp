@@ -197,10 +197,9 @@ Zstring tryExpandVolumeName(Zstring pathPhrase)  // [volname]:\folder    [volnam
                 rest = afterFirst(rest, Zstr(':'), IfNotFoundReturn::none);
             trim(rest, TrimSide::left, [](Zchar c) { return c == Zstr('\\') || c == Zstr('/'); });
 
-            //two volumes with this name, or a drive that doesn't answer and may be a second one: never guess which one to synchronize
-            if (const VolumesByName volumes = getVolumesByName(volumeName); //may block for slow USB sticks!
-                volumes.rootPaths.size() == 1 && volumes.unknownDrives.empty())
-                return volumes.rootPaths[0] + rest;
+            //two volumes with this name, or a drive that may be a second one: never guess which one to synchronize
+            if (const std::optional<Zstring> rootPath = getVolumeByName(volumeName)) //may block for slow USB sticks!
+                return *rootPath + rest;
         }
         //not found: every access fails (afs/native.cpp), instead of a folder "[volname]" below the current one
         return "?:\\" + pathPhrase;

@@ -1819,68 +1819,104 @@ SANDBOX_TEST_CASE(windowsVolumeName)
 }
 
 
-//drives that hang, fail or go away while somebody asks for a volume name: one that didn't answer may be the right one
+//drives that hang, fail, go away or are replaced while somebody asks for a volume name: never the wrong drive, a mirror job would delete files there
 TEST_CASE(windowsVolumeNameIncomplete)
 {
-    struct FakeDrive
+    struct Disk
     {
         std::wstring name{};
         DWORD ec = ERROR_SUCCESS;
-        bool hangs = false;
-        int device = 0;
+        bool hangs = false; //doesn't answer as long as it is connected
+        uint32_t serial = 1;
         int questions = 0;
+    };
+    struct Computer
+    {
+        std::map<int /*ID*/, Disk> disks; //also without drive letter: not connected
+        std::map<wchar_t, int /*disk ID*/> letters;
+
+        void connect(wchar_t letter, int id, const Disk& disk) { disks[id] = disk; letters[letter] = id; }
     };
     struct Fake //outlives the test: a thread may still be using it
     {
         std::mutex lock;
         std::condition_variable changed;
-        std::map<std::wstring /*root path*/, FakeDrive> drives;
+        Computer pc;
         bool finished = false;
+
+        //like Windows: a drive letter ("E:\") leads to the disk that has it now, a volume path only to its own disk, and to nothing when it is gone
+        std::optional<int> getDisk(const std::wstring& path) const
+        {
+            for (const auto& [letter, id] : pc.letters)
+                if (path == getVolumePath(id) || path == std::wstring{letter, L':', L'\\'})
+                    return id;
+            return {};
+        }
+        static std::wstring getVolumePath(int id) { return L"\\\\?\\Volume{" + numberTo<std::wstring>(id) + L"}\\"; }
     };
     auto fake = std::make_shared<Fake>();
-    auto change = [&](const std::function<void(std::map<std::wstring, FakeDrive>& drives)>& f)
+    auto change = [&](const std::function<void(Computer& pc)>& f)
     {
         std::lock_guard dummy(fake->lock);
-        f(fake->drives);
+        f(fake->pc);
         fake->changed.notify_all();
     };
-    auto questions = [&](const wchar_t* rootPath) { std::lock_guard dummy(fake->lock); return fake->drives[rootPath].questions; };
+    auto questions = [&](int id) { std::lock_guard dummy(fake->lock); return fake->pc.disks[id].questions; };
 
-    constexpr std::chrono::milliseconds timeLimit(2000);
+    constexpr std::chrono::milliseconds timeLimit(1500);
     const impl::VolumeApi oldApi = impl::setVolumeApi({[fake]
     {
         std::lock_guard dummy(fake->lock);
         std::vector<impl::LocalDrive> drives;
-        for (const auto& [rootPath, drive] : fake->drives)
-            drives.push_back({rootPath, rootPath + L" zen test device " + numberTo<std::wstring>(drive.device)});
+        for (const auto& [letter, id] : fake->pc.letters)
+            drives.push_back({{letter, L':', L'\\'}, id == 0 ? L"" : Fake::getVolumePath(id)});
         return drives;
     },
-    [fake](const std::wstring& rootPath, std::wstring& volumeName) -> uint32_t
+    [fake](const std::wstring& path) -> impl::VolumeInfo
     {
         std::unique_lock dummy(fake->lock);
-        ++fake->drives[rootPath].questions;
-        const int device = fake->drives[rootPath].device;
-        fake->changed.wait(dummy, [&] { return fake->finished || !fake->drives.contains(rootPath) || fake->drives[rootPath].device != device || !fake->drives[rootPath].hangs; });
-        if (!fake->drives.contains(rootPath) || fake->drives[rootPath].device != device) //removed
-            return ERROR_NO_SUCH_DEVICE;
-        volumeName = fake->drives[rootPath].name;
-        return fake->drives[rootPath].ec;
+        if (const std::optional<int> id = fake->getDisk(path))
+        {
+            ++fake->pc.disks[*id].questions;
+            fake->changed.wait(dummy, [&] { return fake->finished || fake->getDisk(path) != id || !fake->pc.disks[*id].hangs; }); //still before the name is read
+        }
+        const std::optional<int> idNow = fake->getDisk(path);
+        if (!idNow)
+            return {.ec = ERROR_PATH_NOT_FOUND};
+        const Disk& disk = fake->pc.disks[*idNow];
+        return disk.ec != ERROR_SUCCESS ? impl::VolumeInfo{.ec = disk.ec} : impl::VolumeInfo{.name = disk.name, .serial = disk.serial};
     }, timeLimit});
-    ZEN_ON_SCOPE_EXIT(impl::setVolumeApi(oldApi); change([&](auto&) { fake->finished = true; }));
+    ZEN_ON_SCOPE_EXIT(impl::setVolumeApi(oldApi); std::lock_guard dummy(fake->lock); fake->finished = true; fake->changed.notify_all());
 
-    const Zstring phrase = "[Backup]\\mirror", unresolved = "?:\\[Backup]\\mirror";
+    const Zstring phrase = "[Backup]\\mirror", unresolved = "?:\\[Backup]\\mirror", onE = "E:\\mirror";
     auto resolveTimed = [&](const Zstring& pathPhrase) -> std::pair<Zstring, std::chrono::steady_clock::duration>
     {
         const auto startTime = std::chrono::steady_clock::now();
         const Zstring path = getResolvedFilePath(pathPhrase);
         return {path, std::chrono::steady_clock::now() - startTime};
     };
+    //C: System, E: Backup, G: without name
+    enum { SYSTEM = 1, BACKUP, NAMELESS };
+    int newId = 10;
+    int diskIdF = 0; //another disk each time: a question to the last one may still be running
+    auto reset = [&](const Disk& diskF)
+    {
+        change([&](Computer& pc)
+        {
+            pc.letters.clear();
+            pc.connect(L'C', SYSTEM,   {.name = L"System"});
+            pc.connect(L'E', BACKUP,   {.name = L"Backup"});
+            pc.connect(L'F', diskIdF = ++newId, diskF);
+            pc.connect(L'G', NAMELESS, {});
+        });
+    };
     //all drives answer
-    change([](auto& drives) { drives = {{L"C:\\", {.name = L"System"}}, {L"E:\\", {.name = L"Backup"}}, {L"F:\\", {.name = L"Other"}}, {L"G:\\", {}}}; });
-    CHECK_EQUAL(getResolvedFilePath(phrase), Zstring("E:\\mirror"));
+    reset({.name = L"Other"});
+    CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+    CHECK_EQUAL(getResolvedFilePath("[Nobody]\\a"), Zstring("?:\\[Nobody]\\a"));
 
-    //one hangs: the same name as E:, but nobody knows => a mirror job would delete files on E:
-    change([](auto& drives) { drives[L"F:\\"] = {.name = L"Backup", .hangs = true}; });
+    //one hangs: the same name as E:, but nobody knows
+    reset({.name = L"Backup", .hangs = true});
     {
         const auto [path, duration] = resolveTimed(phrase);
         CHECK_EQUAL(path, unresolved);
@@ -1902,105 +1938,154 @@ TEST_CASE(windowsVolumeNameIncomplete)
             t.join();
         CHECK_EQUAL(unresolvedCount.load(), 10);
     }
-    CHECK_EQUAL(questions(L"F:\\"), 1);
+    CHECK_EQUAL(questions(diskIdF), 1);
     const std::wstring errorHangs = getUnresolvedPathError(phrase);
     CHECK(contains(errorHangs, L"F:\\ does not answer") && !contains(errorHangs, L"E:\\"));
 
     //an ordinary path: only its own drive, and not for long
     {
-        const int questionsC = questions(L"C:\\"), questionsG = questions(L"G:\\");
+        const int questionsC = questions(SYSTEM), questionsG = questions(NAMELESS);
         const std::vector<Zstring> aliases = getPathPhraseAliases("E:\\mirror");
         CHECK(std::find(aliases.begin(), aliases.end(), phrase) != aliases.end());
         const auto startTime = std::chrono::steady_clock::now();
         const std::vector<Zstring> aliasesF = getPathPhraseAliases("F:\\mirror");
         CHECK(std::chrono::steady_clock::now() - startTime < timeLimit / 2);
         CHECK(std::none_of(aliasesF.begin(), aliasesF.end(), [](const Zstring& alias) { return startsWith(alias, '['); }));
-        CHECK(questions(L"C:\\") == questionsC && questions(L"G:\\") == questionsG && questions(L"F:\\") == 1);
+        CHECK(questions(SYSTEM) == questionsC && questions(NAMELESS) == questionsG && questions(diskIdF) == 1);
     }
 
-    //it answers while somebody waits
-    change([](auto& drives) { drives[L"F:\\"] = {.name = L"Backup", .hangs = true, .device = 1}; });
+    //something happens while F:, a sleeping disk, is waking up
+    auto resolveDuring = [&](const Disk& diskF, const std::function<void(Computer& pc)>& event)
     {
-        std::thread answer([&] { std::this_thread::sleep_for(std::chrono::milliseconds(500)); change([](auto& drives) { drives[L"F:\\"].hangs = false; }); });
-        CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
-        answer.join();
-        CHECK(contains(getUnresolvedPathError(phrase), L"Several volumes"));
-    }
-    change([](auto& drives) { drives[L"F:\\"].name = L"Other"; });
-    CHECK_EQUAL(getResolvedFilePath(phrase), Zstring("E:\\mirror")); //no old answers
-
-    //the drives change while a sleeping one is waking up: "event" happens while getVolumesByName() waits for F:
-    int device = 10;
-    auto resolveDuring = [&](const std::function<void(std::map<std::wstring, FakeDrive>& drives)>& event)
-    {
-        change([&](auto& drives)
-        {
-            drives[L"F:\\"] = {.name = L"Backup", .hangs = true, .device = ++device};
-            drives.erase(L"H:\\");
-        });
-        std::thread t([&] { std::this_thread::sleep_for(std::chrono::milliseconds(500)); change(event); });
+        reset(diskF);
+        ++newId;
+        std::thread t([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); change(event); });
         const Zstring path = getResolvedFilePath(phrase);
         t.join();
         return path;
     };
-    //it comes back as another device, or another disk gets its letter: is asked, too
-    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"] = {.name = L"Backup", .device = ++device}; }), unresolved);
+    const Disk sleepingBackup{.name = L"Backup", .hangs = true};
+    const Disk sleepingOther {.name = L"Other",  .hangs = true};
+    const auto wakeUp = [&](Computer& pc) { pc.disks[diskIdF].hangs = false; };
+
+    CHECK_EQUAL(resolveDuring(sleepingOther,  wakeUp), onE);
+    CHECK_EQUAL(resolveDuring(sleepingBackup, wakeUp), unresolved);
     CHECK(contains(getUnresolvedPathError(phrase), L"Several volumes"));
-    //another disk gets its letter: the one that was asked may still come back, with another letter
-    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"] = {.name = L"Other",  .device = ++device}; }), unresolved);
-    CHECK_EQUAL(questions(L"F:\\"), 1);
-    CHECK_EQUAL(getResolvedFilePath(phrase), Zstring("E:\\mirror")); //it hasn't
-    //...the same after it has answered, while another drive is still waking up
-    change([&](auto& drives) { drives[L"G:\\"] = {.hangs = true, .device = ++device}; drives[L"F:\\"] = {.name = L"Backup", .device = ++device}; });
+
+    //it comes back as another device, or another disk gets its letter: the first one may still come back, too
+    CHECK_EQUAL(resolveDuring(sleepingBackup, [&](Computer& pc) { pc.connect(L'F', newId, {.name = L"Backup"}); }), unresolved);
+    CHECK_EQUAL(resolveDuring(sleepingBackup, [&](Computer& pc) { pc.connect(L'F', newId, {.name = L"Backup", .hangs = true}); }), unresolved);
+    CHECK_EQUAL(resolveDuring(sleepingBackup, [&](Computer& pc) { pc.connect(L'F', newId, {.name = L"Other"}); }), unresolved);
+    //the reason is the one of the failed lookup, and there is no hint at the drive that may be the wrong one
+    const std::wstring errorReplaced = getUnresolvedPathError(phrase);
+    CHECK(contains(errorReplaced, L"F:\\ has just been removed or replaced") && !contains(errorReplaced, L"E:\\"));
+    CHECK_EQUAL(getResolvedFilePath(phrase), onE); //it didn't come back
+    CHECK(getUnresolvedPathError(phrase) == errorReplaced);
+
+    //no other "Backup": another disk with this name has the letter for a moment
+    reset(sleepingOther);
+    change([](Computer& pc) { pc.disks[BACKUP].name = L"Archive"; pc.disks[NAMELESS].hangs = true; });
     {
         std::thread t([&]
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            change([&](auto& drives) { drives[L"F:\\"] = {.name = L"Other", .device = ++device}; drives[L"G:\\"].hangs = false; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            change([&](Computer& pc) { pc.connect(L'F', ++newId, {.name = L"Backup"}); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            change([&](Computer& pc) { pc.letters[L'F'] = diskIdF; pc.disks[diskIdF].hangs = false; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            change([](Computer& pc) { pc.disks[NAMELESS].hangs = false; });
         });
         CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
         t.join();
-        CHECK_EQUAL(getResolvedFilePath(phrase), Zstring("E:\\mirror"));
+        CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+        CHECK(contains(getUnresolvedPathError(phrase), L"no local drive"));
     }
-    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"] = {.name = L"Backup", .hangs = true, .device = ++device}; }), unresolved);
-    //a new one
-    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"].name = L"Other"; drives[L"F:\\"].hangs = false; drives[L"H:\\"] = {.name = L"Backup", .device = ++device}; }), unresolved);
-    CHECK_EQUAL(questions(L"H:\\"), 1);
-    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"].name = L"Other"; drives[L"F:\\"].hangs = false; drives[L"H:\\"] = {.name = L"New",    .device = ++device}; }), Zstring("E:\\mirror"));
-    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"].name = L"Other"; drives[L"F:\\"].hangs = false; drives[L"H:\\"] = {.name = L"Backup", .hangs = true, .device = ++device}; }), unresolved);
+
+    //...the same after F: has answered, while G: is still waking up
+    auto resolveDuringG = [&](const std::function<void(Computer& pc)>& event)
+    {
+        reset({.name = L"Backup"});
+        change([](Computer& pc) { pc.disks[NAMELESS].hangs = true; });
+        ++newId;
+        std::thread t([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); change([&](Computer& pc) { event(pc); pc.disks[NAMELESS].hangs = false; }); });
+        const Zstring path = getResolvedFilePath(phrase);
+        t.join();
+        return path;
+    };
+    CHECK_EQUAL(resolveDuringG([&](Computer& pc) { pc.connect(L'F', newId, {.name = L"Other"}); }), unresolved);
+    CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+    CHECK_EQUAL(resolveDuringG([&](Computer& pc) { pc.letters.erase(L'F'); }), unresolved);
+    CHECK_EQUAL(resolveDuringG([&](Computer& pc) { pc.disks[diskIdF].name = L"Other"; pc.disks[diskIdF].serial = 2; }), unresolved); //another card in a card reader
+    CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+    CHECK_EQUAL(resolveDuringG([&](Computer& pc) { std::swap(pc.letters[L'E'], pc.letters[L'F']); pc.disks[diskIdF].name = L"Other"; }), unresolved);
+    CHECK_EQUAL(getResolvedFilePath(phrase), Zstring("F:\\mirror"));
+
+    //F: is just being removed when the drives are listed: its volume isn't known anymore
+    reset({.name = L"Backup"});
+    change([](Computer& pc) { pc.letters[L'F'] = 0; pc.disks[NAMELESS].hangs = true; });
+    {
+        std::thread t([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); change([](Computer& pc) { pc.letters.erase(L'F'); pc.disks[NAMELESS].hangs = false; }); });
+        CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+        t.join();
+        CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+    }
+
+    //a new disk
+    CHECK_EQUAL(resolveDuring(sleepingOther, [&](Computer& pc) { wakeUp(pc); pc.connect(L'H', newId, {.name = L"Backup"}); }), unresolved);
+    CHECK_EQUAL(resolveDuring(sleepingOther, [&](Computer& pc) { wakeUp(pc); pc.connect(L'H', newId, {.name = L"Backup", .hangs = true}); }), unresolved);
+    CHECK_EQUAL(resolveDuring(sleepingOther, [&](Computer& pc) { wakeUp(pc); pc.connect(L'H', newId, {.name = L"New"}); }), onE);
+    CHECK_EQUAL(resolveDuring(sleepingOther, [&](Computer& pc) { wakeUp(pc); pc.connect(L'H', BACKUP, {.name = L"Backup"}); }), onE); //two letters for one volume
+
     //gone: maybe only for a moment
-    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives.erase(L"F:\\"); }), unresolved);
-    CHECK_EQUAL(getResolvedFilePath(phrase), Zstring("E:\\mirror"));
+    CHECK_EQUAL(resolveDuring(sleepingBackup, [&](Computer& pc) { pc.letters.erase(L'F'); }), unresolved);
+    CHECK_EQUAL(getResolvedFilePath(phrase), onE);
+
+    //drives change all the time
+    {
+        reset({.name = L"Other"});
+        std::atomic<bool> stop = false;
+        std::thread t([&] { while (!stop) { change([&](Computer& pc) { pc.connect(L'H', ++newId, {.name = L"New"}); }); std::this_thread::sleep_for(std::chrono::microseconds(50)); } });
+        const auto [path, duration] = resolveTimed(phrase);
+        stop = true;
+        t.join();
+        CHECK(path == unresolved || path == onE); //two looks at the drives without a change in between: possible
+        CHECK(duration < timeLimit + std::chrono::seconds(1));
+    }
 
     //errors: "no disk in the drive" is an answer, all others are not
     for (const DWORD ec : {ERROR_NOT_READY, ERROR_NO_MEDIA_IN_DRIVE})
     {
-        change([&](auto& drives) { drives[L"F:\\"] = {.ec = ec, .device = 4}; });
-        CHECK_EQUAL(getResolvedFilePath(phrase), Zstring("E:\\mirror"));
+        reset({.ec = ec});
+        CHECK_EQUAL(getResolvedFilePath(phrase), onE);
     }
     for (const DWORD ec : {ERROR_ACCESS_DENIED, ERROR_UNRECOGNIZED_VOLUME, ERROR_IO_DEVICE, ERROR_FILE_CORRUPT})
     {
-        change([&](auto& drives) { drives[L"F:\\"] = {.ec = ec, .device = 5}; });
+        reset({.ec = ec});
         CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
         const std::wstring error = getUnresolvedPathError(phrase);
         CHECK(contains(error, L"F:\\ cannot be read") && contains(error, formatSystemError("GetVolumeInformation", ec)));
+        CHECK(contains(error, L"F:\\") && !contains(afterFirst(error, L"F:\\", IfNotFoundReturn::none), L"F:\\")); //one reason for each drive
     }
+    reset({});
+    change([](Computer& pc) { pc.letters[L'F'] = 0; }); //Windows doesn't tell the volume
+    CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
 
     //an error that came too late: don't wait as long the next time
-    change([](auto& drives) { drives[L"F:\\"] = {.ec = ERROR_IO_DEVICE, .hangs = true, .device = 6}; });
+    reset({.ec = ERROR_IO_DEVICE, .hangs = true});
     CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    change([](auto& drives) { drives[L"F:\\"].hangs = false; });
+    change(wakeUp);
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    change([](auto& drives) { drives[L"F:\\"].hangs = true; });
+    change([&](Computer& pc) { pc.disks[diskIdF].hangs = true; });
     {
         const auto [path, duration] = resolveTimed(phrase);
         CHECK_EQUAL(path, unresolved);
         CHECK(duration < timeLimit / 2);
     }
+    change(wakeUp);
 
     //the name for a folder field: a hanging drive blocks the GUI once, not for each field
-    change([&](auto& drives) { drives[L"F:\\"] = {.name = L"Backup", .hangs = true, .device = ++device}; });
+    change([&](Computer& pc) { pc.connect(L'F', ++newId, sleepingBackup); });
     {
         auto startTime = std::chrono::steady_clock::now();
         CHECK(getVolumeName("F:\\").empty());
@@ -2010,9 +2095,8 @@ TEST_CASE(windowsVolumeNameIncomplete)
         for (int i = 0; i < 20; ++i)
             CHECK(getVolumeName("F:\\").empty());
         CHECK(std::chrono::steady_clock::now() - startTime < std::chrono::milliseconds(300));
-        CHECK_EQUAL(questions(L"F:\\"), 1);
+        CHECK_EQUAL(questions(newId), 1);
     }
-    change([](auto& drives) { drives[L"F:\\"].hangs = false; });
     CHECK_EQUAL(getVolumeName("E:\\"), Zstring("Backup"));
 
     //the unresolved path is no alias: it would stay unresolved when the volume is back
