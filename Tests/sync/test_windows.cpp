@@ -5,6 +5,7 @@
 #include <zen/file_access.h>
 #include <zen/file_io.h>
 #include <zen/process_exec.h>
+#include <zen/resolve_path.h>
 #include <zen/scope_guard.h>
 #include <zen/sys_info.h>
 #include <zen/win.h>
@@ -809,7 +810,7 @@ TEST_CASE(syncWinCommandTemplates)
     //a value that the user has quoted stays quoted
     CHECK(expandCommandTemplate("if \"%change_action%\"==\"delete\" echo x", {{"%change_action%", {"delete"}}}) == "if \"delete\"==\"delete\" echo x");
 
-    CHECK_THROWS(SysError, expandCommandTemplate("robocopy C:\\x %csidl_Desktop%\\y", {})); //not supported yet
+    CHECK_EQUAL(expandCommandTemplate("robocopy %item_path% %csidl_Resources%\\y", {{"%item_path%", {"a&b"}}}), "robocopy \"a&b\" " + expandMacros("%csidl_Resources%") + "\\y");
 
     //macros in the value of a variable: cmd.exe must never see %change_path%
     ::SetEnvironmentVariableW(L"FFS_TEST_VAR", L"echo %change_path%");
@@ -863,8 +864,8 @@ TEST_CASE(syncWinTempFiles)
 }
 
 
-//path phrases of the official version that this build doesn't support: an error, never a folder with that name below the current one
-TEST_CASE(syncWinUnsupportedPathPhrases)
+//a volume that is not there, an unknown macro: an error, never a folder with that name below the current one
+TEST_CASE(syncWinUnresolvedPathPhrases)
 {
     const Zstring left = appendPath(testDir, "left");
     makeFile(left, "file.txt", "x", t0);
@@ -875,15 +876,16 @@ TEST_CASE(syncWinUnsupportedPathPhrases)
     std::filesystem::current_path(std::filesystem::path(utfTo<std::wstring>(currentFolder)));
     ZEN_ON_SCOPE_EXIT(std::filesystem::current_path(oldFolder));
 
-    for (const Zstring phrase : {"%csidl_Desktop%\\backup", "%CSIDL_mydocuments%", "[Backup]\\folder", "[Backup]:\\folder", "[Backup]", "[Backup]/folder"})
+    for (const Zstring phrase : {"%csidl_unknown%\\backup", "%CSIDL_x%", "[No such volume]\\folder", "[No such volume]:\\folder", "[No such volume]", "[No such volume]/folder"})
     {
         const RunResult res = runSync({.left = left, .right = phrase});
         CHECK(!res.errors.empty() || !res.warnings.empty());
-        CHECK(countMessages(res.errors, "not supported by this Windows build") > 0);
+        const std::string reason = startsWith(phrase, '[') ? "no local drive with the volume name \"No such volume\"" : "special folder macro is not known";
+        CHECK(countMessages(res.errors, reason) > 0);
         CHECK(readTree(currentFolder).empty());
         CHECK_THROWS(FileError, AFS::createFolderIfMissingRecursion(createAbstractPath(phrase)));
         CHECK(readTree(currentFolder).empty());
-        if (countMessages(res.errors, "not supported by this Windows build") == 0)
+        if (countMessages(res.errors, reason) == 0)
             std::cerr << "      " << toPrintable(phrase) << '\n' << res.toString();
     }
     //an ordinary folder name with such characters is no problem

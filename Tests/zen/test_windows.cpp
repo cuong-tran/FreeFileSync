@@ -16,6 +16,8 @@
 #include <zen/extra_log.h>
 #include <zen/process_exec.h>
 #include <zen/recycler.h>
+#include <zen/resolve_path.h>
+#include <zen/resolve_path_win.h>
 #include <zen/scope_guard.h>
 #include <zen/shutdown.h>
 #include <zen/symlink_target.h>
@@ -857,8 +859,8 @@ void writeSparseFile(const Zstring& filePath, uint64_t fileSize) //throw SysErro
 class TestVolume
 {
 public:
-    TestVolume(const Zstring& folderPath, int megaBytes, const std::string& fileSystem) : //throw SysError
-        folderPath_(folderPath), selectDisk_("select vdisk file=\"" + utfTo<std::string>(appendPath(folderPath, "volume " + numberTo<Zstring>(megaBytes) + ".vhdx")) + "\"\n")
+    TestVolume(const Zstring& folderPath, int megaBytes, const std::string& fileSystem, const std::string& label = "ZENTEST") : //throw SysError
+        folderPath_(folderPath), imagePath_(appendPath(folderPath, "volume " + numberTo<Zstring>(megaBytes) + ".vhdx")), selectDisk_("select vdisk file=\"" + utfTo<std::string>(appendPath(folderPath, "volume " + numberTo<Zstring>(megaBytes) + ".vhdx")) + "\"\n")
     {
         const std::optional<char> letter = getFreeDriveLetter();
         if (!letter)
@@ -868,7 +870,7 @@ public:
         const std::string imagePath = utfTo<std::string>(appendPath(folderPath, "volume " + numberTo<Zstring>(megaBytes) + ".vhdx"));
         ZEN_ON_SCOPE_FAIL(try { runDiskpart(selectDisk_ + "detach vdisk\n"); } catch (const SysError&) {}); //no destructor call: may be attached already
         runDiskpart("create vdisk file=\"" + imagePath + "\" maximum=" + std::to_string(megaBytes) + " type=expandable\n" + selectDisk_ + "attach vdisk\n"
-                    "create partition primary\nformat fs=" + fileSystem + " quick label=ZENTEST\nassign letter=" + *letter + '\n'); //throw SysError
+                    "create partition primary\nformat fs=" + fileSystem + " quick label=\"" + label + "\"\nassign letter=" + *letter + '\n'); //throw SysError
         attached_ = true;
 
         std::wstring volumeName(100, L'\0');
@@ -1560,6 +1562,96 @@ TEST_CASE(windowsMarkOfTheWeb)
     CHECK_EQUAL(readFile(filePath), std::string("content"));
     CHECK_EQUAL(getModTime(filePath), time_t(1'600'000'000));
     CHECK_THROWS(FileError, setMarkOfTheWeb(appendPath(testDir, "missing folder\\file")));
+}
+
+
+TEST_CASE(windowsSpecialFolders)
+{
+    CHECK_EQUAL(getResolvedFilePath("%csidl_Desktop%\\a\\b"), appendPath(*getSpecialFolder("csidl_Desktop"), "a\\b"));
+    CHECK_EQUAL(getResolvedFilePath(" %CSIDL_documents%/a "), appendPath(*getSpecialFolder("csidl_Documents"), "a"));
+    CHECK_EQUAL(expandMacros("x %csidl_Resources% %csidl_unknown% y"), "x " + *getSpecialFolder("csidl_Resources") + " %csidl_unknown% y");
+
+    //names of FreeFileSync 7.6 and of the manual
+    for (const char* name : {"Desktop", "PublicDesktop", "Favorites", "MyDocuments", "PublicDocuments", "MyMusic", "PublicMusic", "MyPictures", "PublicPictures", "MyVideos", "PublicVideos",
+                             "Nethood", "Programs", "PublicPrograms", "Resources", "StartMenu", "PublicStartMenu", "Startup", "PublicStartup", "Templates", "PublicTemplates",
+                             "Downloads", "PublicDownloads", "QuickLaunch", "Documents", "Music", "Pictures", "Videos"})
+    {
+        if (std::string(name) == "QuickLaunch" && wineLacks("the folder Quick Launch"))
+            continue;
+        const std::optional<Zstring> folderPath = getSpecialFolder(Zstring("csidl_") + name);
+        CHECK(folderPath && parsePathComponents(*folderPath));
+        if (!folderPath)
+            std::cerr << "      csidl_" << name << std::endl;
+    }
+    CHECK(getSpecialFolder("csidl_MyDocuments") == getSpecialFolder("csidl_Documents"));
+    CHECK(!getSpecialFolder("csidl_"));
+    CHECK(!getSpecialFolder("csidl_unknown"));
+
+    const Zstring filePath = appendPath(*getSpecialFolder("csidl_Desktop"), "file.txt");
+    const std::vector<Zstring> aliases = getPathPhraseAliases(filePath);
+    CHECK(std::find(aliases.begin(), aliases.end(), "%csidl_Desktop%\\file.txt") != aliases.end());
+    for (const Zstring& alias : aliases)
+        CHECK_EQUAL(getResolvedFilePath(alias), filePath);
+
+    //not found: a path that can't be accessed, never one below the current folder
+    CHECK_EQUAL(getResolvedFilePath("%csidl_unknown%\\a"), Zstring("?:\\%csidl_unknown%\\a"));
+    CHECK_EQUAL(getResolvedFilePath("[zen no such volume]\\a"), Zstring("?:\\[zen no such volume]\\a"));
+    CHECK_EQUAL(getResolvedFilePath("[]\\a"), Zstring("?:\\[]\\a"));
+    CHECK_EQUAL(getResolvedFilePath("[a"),    Zstring("?:\\[a"));
+    CHECK(contains(getUnresolvedPathError("%csidl_unknown%\\a"), L"%csidl_unknown%"));
+    CHECK(contains(getUnresolvedPathError("[zen no such volume]\\a"), L"no local drive with the volume name \"zen no such volume\""));
+}
+
+
+SANDBOX_TEST_CASE(windowsVolumeName)
+{
+    if (const char* allowed = std::getenv("ZEN_TEST_VHD"); !allowed || std::string(allowed) != "1")
+    {
+        std::cout << "   SKIPPED: attaches virtual hard disks (ZEN_TEST_VHD=1 is not set)" << std::endl;
+        return;
+    }
+    TestVolume volume(testDir, 40, "ntfs", "Zen & Test 1"); //throw SysError
+    const Zstring drive = volume.getDrive();
+    const Zstring folderPath = drive + "a\\b";
+
+    for (const char* phrase : {"[Zen & Test 1]\\a\\b", "[ZEN & test 1]\\a\\b", "[Zen & Test 1]:\\a\\b", "[Zen & Test 1]a\\b", "  [Zen & Test 1]/a/b "})
+        CHECK_EQUAL(getResolvedFilePath(phrase), folderPath);
+    CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]"),   drive);
+    CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\"), drive);
+    CHECK_EQUAL(getResolvedFilePath("C:\\[Zen & Test 1]\\a"), Zstring("C:\\[Zen & Test 1]\\a")); //only at the beginning
+
+    auto haveAlias = [&]
+    {
+        const std::vector<Zstring> aliases = getPathPhraseAliases(folderPath);
+        return std::find(aliases.begin(), aliases.end(), "[Zen & Test 1]\\a\\b") != aliases.end();
+    };
+    CHECK(haveAlias());
+
+    //another name for a folder of this drive: the same volume
+    const auto freeLetter = [&]
+    {
+        for (char c = 'Z'; c >= 'D'; --c)
+            if ((::GetLogicalDrives() & (1u << (c - 'A'))) == 0)
+                return c;
+        throw SysError(L"no free drive letter");
+    }();
+    createDirectory(drive + "a"); //throw FileError
+    const std::wstring substDrive{static_cast<wchar_t>(freeLetter), L':'}, substTarget = utfTo<std::wstring>(drive + "a");
+    CHECK(::DefineDosDeviceW(0, substDrive.c_str(), substTarget.c_str()));
+    CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), folderPath);
+    CHECK(::DefineDosDeviceW(DDD_REMOVE_DEFINITION, substDrive.c_str(), nullptr));
+
+    {
+        TestVolume volume2(testDir, 41, "ntfs", "zen & test 1"); //two with this name: an error, whichever comes first
+        CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), Zstring("?:\\[Zen & Test 1]\\a\\b"));
+        const std::wstring error = getUnresolvedPathError("[Zen & Test 1]\\a\\b");
+        CHECK(contains(error, L"Several volumes") && contains(error, utfTo<std::wstring>(drive)) && contains(error, utfTo<std::wstring>(volume2.getDrive())));
+        CHECK(!haveAlias());
+    }
+    CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), folderPath);
+
+    volume.detach(); //throw SysError; e.g. a USB stick that RealTimeSync waits for
+    CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), Zstring("?:\\[Zen & Test 1]\\a\\b"));
 }
 
 

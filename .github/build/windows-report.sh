@@ -300,7 +300,7 @@ net_check_exe() {
     cflags="$(pkg-config --cflags libcurl libssh2 libidn2 openssl zlib)" || return 1
     libs="$(pkg-config --static --libs libcurl libssh2 libidn2 openssl zlib)" || return 1
     for name in http open_ssl argon2 thread zstring sys_error sys_info sys_info_win sys_version file_access file_io file_io_win file_path \
-                file_traverser file_traverser_win resolve_path process_exec process_exec_win format_unit legacy_compiler; do
+                file_traverser file_traverser_win resolve_path resolve_path_win process_exec process_exec_win format_unit legacy_compiler; do
         sources+=("$ROOT/zen/$name.cpp")
     done
     # -DNDEBUG like the makefiles' release builds: zen/stream_buffer.h doesn't compile with assert() (isLocked() is missing upstream)

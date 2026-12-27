@@ -181,7 +181,7 @@ Folder paths can contain `%…%` macros, which are expanded when a sync runs. Th
 - `%Hour%`, `%Min%`, `%Sec%`
 - `%WeekDay%` (1–7; the week start depends on locale), `%WeekDayName%` (Mon–Sun), `%Week%` (calendar week)
 
-Environment variables work as well. On Windows, for example, `%AppData%`, `%LocalAppData%`, `%ProgramData%`, `%ProgramFiles%`, `%UserProfile%`, `%UserName%`, `%ComputerName%`, `%Temp%` and `%WinDir%`. There are also special-folder macros such as `%csidl_Desktop%`, `%csidl_Documents%`, `%csidl_Pictures%`, `%csidl_Music%`, `%csidl_Videos%`, `%csidl_Downloads%`, `%csidl_StartMenu%` and `%csidl_Startup%`; most have a public variant, e.g. `%csidl_PublicDocuments%`. (The Windows build of this repository doesn't support the `%csidl_…%` macros yet: paths and commands with them fail with an error.)
+Environment variables work as well. On Windows, for example, `%AppData%`, `%LocalAppData%`, `%ProgramData%`, `%ProgramFiles%`, `%UserProfile%`, `%UserName%`, `%ComputerName%`, `%Temp%` and `%WinDir%`. There are also special-folder macros such as `%csidl_Desktop%`, `%csidl_Documents%`, `%csidl_Pictures%`, `%csidl_Music%`, `%csidl_Videos%`, `%csidl_Downloads%`, `%csidl_StartMenu%` and `%csidl_Startup%`; most have a public variant, e.g. `%csidl_PublicDocuments%`.
 
 A batch config can refer to a variable that a wrapper script sets, for example a target folder written as `%MyVar%`:
 

@@ -272,6 +272,7 @@ endif
 ifeq ($(TARGET_OS),win)
 cppFiles := $(filter-out ../../zen/recycler.cpp base/icon_loader.cpp ../../wx+/taskbar.cpp,$(cppFiles))
 cppFiles += ../../zen/file_io_win.cpp
+cppFiles += ../../zen/resolve_path_win.cpp
 cppFiles += ../../zen/file_traverser_win.cpp
 cppFiles += ../../zen/process_exec_win.cpp
 cppFiles += ../../zen/recycler_win.cpp

@@ -44,7 +44,7 @@ case "$(uname -s)$([ "${FFS_TARGET:-}" != win-x86_64 ] || echo -win)" in
         [ ${#PLATFORM_FLAGS[@]} -gt 0 ] || { echo "no winTargetFlags in FreeFileSync/Source/platform.mk" >&2; exit 2; }
         PLATFORM_FLAGS+=(-I"$PREFIX/include")
         PLATFORM_LIBS+=(-static -municode -L"$PREFIX/lib" -lz -lbcrypt -lshell32 -lole32 -luuid -ladvapi32)
-        ZEN_SOURCES+=("$ROOT"/zen/{file_io_win,file_traverser_win,process_exec_win,sys_info_win}.cpp)
+        ZEN_SOURCES+=("$ROOT"/zen/{file_io_win,file_traverser_win,process_exec_win,resolve_path_win,sys_info_win}.cpp)
         ;;
     Linux)
         CXX="${CXX:-g++}"

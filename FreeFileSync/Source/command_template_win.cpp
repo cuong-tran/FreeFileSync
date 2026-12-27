@@ -388,9 +388,6 @@ Zstring fff::expandCommandTemplate(const Zstring& cmdTemplate, const std::vector
 
             const Zstring textExp = expandMacros(text);
 
-            if (containsAsciiNoCase(textExp, "%csidl_"))
-                throw SysError(L"Special folder macros (%csidl_...%) are not supported by this Windows build yet.");
-
             for (const CommandMacro& macro : macros) //from the value of another variable: must not be expanded, neither here (as it is) nor by cmd.exe
                 if (containsAsciiNoCase(textExp, beforeLast(macro.name, Zstr('%'), IfNotFoundReturn::none)))
                     refuse(L"The macro %x cannot come from the value of an environment variable in a Windows command.", macro.name);
