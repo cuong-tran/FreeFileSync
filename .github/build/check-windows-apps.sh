@@ -2,8 +2,8 @@
 # Checks both Windows apps (CI), on Windows (Git Bash) or under Wine: each one starts, shows its main window without an error popup and ends
 # cleanly (windows-start-check.exe), and FreeFileSync mirrors a folder in batch mode. Screenshots go into <screenshot folder>.
 # Usage: check-windows-apps.sh <folder> <screenshot folder> [runner...]     e.g. "check-windows-apps.sh apps shots wine"
-#   <folder> holds Bin/FreeFileSync_x64.exe, Bin/RealTimeSync_x64.exe, Resources/ (the layout of the official package), and next to them
-#   windows-start-check.exe and sync_test.exe, whose --write-... options write the settings (Tests/sync/main.cpp): the first-start dialogs are
+#   <folder> holds the package (FreeFileSync-<version>-windows-x86_64.zip, package-windows.sh), which is unpacked into a folder with blanks and
+#   non-ASCII characters, and windows-start-check.exe and sync_test.exe, whose --write-... options write the settings (Tests/sync/main.cpp): the first-start dialogs are
 #   answered and the last update check is recent, or a dialog would cover the main window
 set -euo pipefail
 [ $# -ge 2 ] || { echo "usage: $0 <folder> <screenshot folder> [runner...]" >&2; exit 2; }
@@ -12,7 +12,19 @@ runner=("$@")
 if [ ${#runner[@]} -gt 0 ]; then native() { winepath -w "$1"; }; else native() { cygpath -w "$1"; }; fi
 export MSYS_NO_PATHCONV=1
 
-work="$apps/work & more" # the apps have to cope with such a folder
+unpacked="$apps/unpacked Ünï & 名前" # the apps have to cope with such a folder...
+rm -rf "$unpacked"; mkdir -p "$unpacked"
+zips=("$apps"/FreeFileSync-*-windows-x86_64.zip)
+[ ${#zips[@]} -eq 1 ] && [ -f "${zips[0]}" ] || { echo "::error::no package in $apps"; exit 1; }
+if command -v unzip > /dev/null; then unzip -q "${zips[0]}" -d "$unpacked"
+else # Git Bash on Windows has none
+    FFS_ZIP="$(native "${zips[0]}")" FFS_FOLDER="$(native "$unpacked")" powershell.exe -NoProfile -Command '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:FFS_ZIP -DestinationPath $env:FFS_FOLDER'
+fi
+install="$unpacked/FreeFileSync"
+[ -x "$install/Bin/FreeFileSync_x64.exe" ] || chmod +x "$install"/*.exe "$install"/Bin/*.exe
+echo "== package: $(basename "${zips[0]}"), $(find "$install" -type f | wc -l | tr -d ' ') files, $(du -sh "$install" | cut -f1)"
+
+work="$apps/work & more" # ...and with such a one for the data
 rm -rf "$work"; mkdir -p "$work/left/sub" "$work/right" "$work/log"
 printf 'new\n'   > "$work/left/a.txt"
 printf 'x & y\n' > "$work/left/sub/100% & more.txt"
@@ -28,7 +40,8 @@ result=0
 skipped=0
 skip() { skipped=$((skipped + 1)); echo "SKIPPED: $1"; }
 check() { run "$apps/windows-start-check.exe" "$@" || { result=1; echo "::error::start check failed: $2"; }; }
-exe() { native "$apps/Bin/$1_x64.exe"; }
+exe() { native "$install/Bin/$1_x64.exe"; }
+launcher() { native "$install/$1.exe"; }
 
 echo "== FreeFileSync, main window"
 check --screenshot "$(native "$shots")\\FreeFileSync" '^FreeFileSync [0-9.]+ |start' "$(exe FreeFileSync)" "$(native "$work")\\start.ffs_gui" -Edit "$(native "$work")\\GlobalSettings.xml"
@@ -81,9 +94,21 @@ ls "$work/log" | sed 's/^/   log: /'
 grep -rilE 'error' "$work/log" | sed 's/^/::error::errors in the log /' | grep . && { cat "$work/log"/* | sed 's/<[^>]*>/ /g' | grep -v '^ *$' | head -40; result=1; } || true
 echo "== FreeFileSync, error at the start: into the caller's stderr if there is one"
 exitCode=0
-run "$apps/Bin/FreeFileSync_x64.exe" "$(native "$work")\\missing.ffs_batch" 2> "$work/stderr.txt" || exitCode=$?
+run "$install/Bin/FreeFileSync_x64.exe" "$(native "$work")\\missing.ffs_batch" 2> "$work/stderr.txt" || exitCode=$?
 if [ "$exitCode" -ne 0 ] && grep -q 'missing\.ffs_batch' "$work/stderr.txt"; then echo "ok: exit code $exitCode, $(grep -m 1 'missing\.ffs_batch' "$work/stderr.txt")"
 else echo "::error::no message about the missing file in stderr, exit code $exitCode"; cat "$work/stderr.txt"; result=1; fi
+
+echo "== launcher: arguments, exit code and redirected output pass through"
+exitCode=0
+run "$install/FreeFileSync.exe" "$(native "$work")\\missing.ffs_batch" 2> "$work/stderr.txt" || exitCode=$?
+if [ "$exitCode" -eq 4 ] && grep -q 'missing\.ffs_batch' "$work/stderr.txt"; then echo "ok: exit code 4, and the message"; else echo "::error::launcher: exit code $exitCode"; cat "$work/stderr.txt"; result=1; fi
+exitCode=0
+run "$install/RealTimeSync.exe" "$(native "$work")\\wrong.txt" 2> "$work/stderr.txt" || exitCode=$?
+if [ "$exitCode" -eq 4 ] && grep -q 'wrong\.txt' "$work/stderr.txt"; then echo "ok: the same for RealTimeSync"; else echo "::error::RealTimeSync's launcher: exit code $exitCode"; cat "$work/stderr.txt"; result=1; fi
+printf 'newer\n' > "$work/left/by launcher.txt"
+exitCode=0
+run "$install/FreeFileSync.exe" "$(native "$work")\\mirror.ffs_batch" "$(native "$work")\\GlobalSettings.xml" || exitCode=$?
+if [ "$exitCode" -eq 0 ] && [ -f "$work/right/by launcher.txt" ]; then echo "ok: a batch job, finished when the launcher ends"; else echo "::error::launcher, batch job: exit code $exitCode"; result=1; fi
 
 echo "== start with an unreadable configuration in an invisible session: an exit code and a log file, no message box"
 errorLogs() { if [ ${#runner[@]} -gt 0 ]; then find "${WINEPREFIX:-$HOME/.wine}/drive_c/users" -name 'ErrorLog *' 2> /dev/null; else find "$(cygpath "$APPDATA")/FreeFileSync" -name 'ErrorLog *' 2> /dev/null; fi | wc -l | tr -d ' '; }
@@ -124,10 +149,10 @@ cat > "$work/chain.ffs_real" <<XML
         <Item>$(xml "$(native "$work/watched")")</Item>
     </Directories>
     <Delay>1</Delay>
-    <Commandline>$(xml "\"$(exe FreeFileSync)\" \"$(native "$work")\\chain.ffs_batch\" \"$(native "$work")\\GlobalSettings.xml\"")</Commandline>
+    <Commandline>$(xml "\"$(launcher FreeFileSync)\" \"$(native "$work")\\chain.ffs_batch\" \"$(native "$work")\\GlobalSettings.xml\"")</Commandline>
 </FreeFileSync>
 XML
-(cd "$work" && exec ${runner[@]+"${runner[@]}"} "$apps/Bin/RealTimeSync_x64.exe" "$(native "$work")\\chain.ffs_real") & realTimeSync=$!
+(cd "$work" && exec ${runner[@]+"${runner[@]}"} "$install/Bin/RealTimeSync_x64.exe" "$(native "$work")\\chain.ffs_real") & realTimeSync=$!
 waitFor() { for _ in $(seq 60); do "$@" 2> /dev/null && return 0; sleep 0.5; done; return 1; } # 30 s
 postSyncCount() { [ "$(grep -c . "$work/post-sync.txt")" -ge "$1" ]; }
 if waitFor postSyncCount 1; then # RealTimeSync runs its command once at the start
@@ -141,7 +166,15 @@ wait "$realTimeSync" 2> /dev/null || true
 sed 's/^/   post-sync command: /' "$work/post-sync.txt" || true
 if grep -qF "$hostile" "$work/post-sync.txt" && [ -f "$work/right/$hostile" ]; then echo "ok: the post-sync command got the name"
 else echo "::error::the post-sync command did not get the name of the changed file"; result=1; fi
+echo "== RealTimeSync opens the batch job itself: it has to find FreeFileSync's launcher"
+rm -f "$work/post-sync.txt"
+(cd "$work" && exec ${runner[@]+"${runner[@]}"} "$install/Bin/RealTimeSync_x64.exe" "$(native "$work")\\chain.ffs_batch") & realTimeSync=$!
+waitFor postSyncCount 1 || true # 10 s of idle time first, RealTimeSync's default
+kill "$realTimeSync" || true
+wait "$realTimeSync" 2> /dev/null || true
+if [ -s "$work/post-sync.txt" ]; then echo "ok: the batch job ran"; else echo "::error::RealTimeSync did not run the batch job"; result=1; fi
+
 if find "$apps" "$PWD" -name INJECTED | grep .; then echo "::error::the name of a file was run as a command"; result=1; else echo "ok: the name was not run as a command"; fi
-rm -rf "$work"
+rm -rf "$work" "$unpacked"
 echo "== apps: $([ $result -eq 0 ] && echo ok || echo FAILED), $skipped checks skipped"
 exit $result

@@ -209,6 +209,14 @@ $(winResObj): $(winResFiles)
 	mkdir -p $(dir $@)
 	$(call winResCommand,RealTimeSync,$@)
 
+#in the top folder of the package, next to Bin
+winLauncher := ../../Build/RealTimeSync.exe
+all: $(winLauncher)
+$(winLauncher): $(winResDir)/launcher.cpp $(winResFiles)
+	mkdir -p $(dir $@) $(objPath)
+	$(call winResCommand,RealTimeSync,$(objPath)/launcher.res.o,launcher)
+	$(call winLauncherCommand,RealTimeSync,$(objPath)/launcher.res.o,$@)
+
 #+=, not :=, because crash_report.mk below still adds libraries
 ../../Build/Bin/$(exeName)$(exeSuffix): private LDFLAGS += $(winResObj) -mwindows
 ../../Build/Bin/$(exeName)$(exeSuffix): $(winResObj)
@@ -258,6 +266,9 @@ $(wxColorHookStamp): FORCE
 clean:
 	rm -rf $(objPath)
 	rm -f ../../Build/Bin/$(exeName)$(exeSuffix) $(crashReportStamp)
+ifeq ($(TARGET_OS),win)
+	rm -f $(winLauncher)
+endif
 ifeq ($(TARGET_OS),mac)
 	rm -rf $(macBundle)
 endif

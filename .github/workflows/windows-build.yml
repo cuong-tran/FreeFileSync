@@ -1,6 +1,7 @@
 # Windows CI (M4 of docs/PORTING_PLAN.md): Windows x64 (UCRT) is cross-compiled on Linux with llvm-mingw (clang, lld, libc++),
 # tested under Wine on Linux and natively on GitHub's Windows runner. This workflow builds the libraries, zen/, the engine
-# library and both apps; the engine's tests are in sync-tests.yml and zip-sync.yml. There is no package yet (M4 step 5b).
+# library and both apps; the engine's tests are in sync-tests.yml and zip-sync.yml.
+# Artifact: the package FreeFileSync-<version>-windows-x86_64.zip (.github/build/package-windows.sh).
 #
 # - "Libraries": fetches the pinned llvm-mingw (.github/build/fetch-llvm-mingw.sh, checksummed) and builds zlib, OpenSSL,
 #   libssh2, libidn2, libcurl and wxWidgets (wxMSW) as static libraries with the .github/build scripts (FFS_TARGET=win-x86_64),
@@ -12,7 +13,8 @@
 #   certificate must verify against the Windows certificate store (Wine's comes from the host's CA certificates) and one to a
 #   local TLS server with a self-signed certificate, which must be refused.
 # - "Windows": the same on windows-2025, natively.
-# - "Apps (Wine)", "Apps (Windows)": both apps start and show their main window, FreeFileSync runs a batch job (check-windows-apps.sh);
+# - "Apps (Wine)", "Apps (Windows)": the package is unpacked, both apps start from it and show their main window, FreeFileSync runs batch jobs,
+#   also through the launcher and started by RealTimeSync (check-windows-apps.sh);
 #   the screenshots are artifacts.
 name: Windows build
 
@@ -191,7 +193,7 @@ jobs:
             make -C "$dir" -k -j "$(nproc)" TARGET_OS=win "$target" > make.log 2>&1 || { result=1; grep -E 'error:|undefined symbol|Error [0-9]' make.log || cat make.log; }
             grep 'warning:' make.log | sort | uniq -c || true
           done
-          ls -l FreeFileSync/Build/Bin FreeFileSync/Build/Obj/FreeFileSync_x64/libffs_engine.a
+          ls -l FreeFileSync/Build/*.exe FreeFileSync/Build/Bin FreeFileSync/Build/Obj/FreeFileSync_x64/libffs_engine.a
           exit $result
 
       - name: Save ccache
@@ -211,26 +213,32 @@ jobs:
         if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
         run: .github/build/windows-report.sh net-check-exe "$PWD/.build/deps/win-x86_64" windows-net-check.exe
 
-      # what the next jobs start: both apps in the folder layout of the official package, with only DLLs of Windows as imports, the program that
-      # starts and checks them, and Tests/sync's program, which writes their settings
+      # the zip that users get
+      - name: Package
+        id: package
+        if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
+        run: |
+          .github/build/package-windows.sh "$PWD/dist" | tee package.log
+          { echo '### Package'; echo '```'; cat package.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          echo "zip=$(tail -n 1 package.log)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the package
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.zip }}
+          archive: false
+          if-no-files-found: error
+
+      # what the next jobs run: the package, the program that starts and checks the apps, and Tests/sync's program, which writes their settings
       - name: Collect the apps
         id: apps
-        if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         run: |
           .github/build/windows-report.sh start-check-exe "$PWD/.build/deps/win-x86_64" windows-start-check.exe
           SYNC_TEST_RUNNER='' SYNC_TEST_OBJ="$PWD/FreeFileSync/Build/Obj/FreeFileSync_x64" SYNC_TEST_BIN="$PWD/sync-test-bin" bash Tests/sync/run.sh
-          mkdir -p apps/Bin
-          for app in FreeFileSync RealTimeSync; do
-            echo "== $app"
-            cp "FreeFileSync/Build/Bin/${app}_x64.exe" apps/Bin/
-            .github/build/windows-report.sh check-imports "apps/Bin/${app}_x64.exe"
-            # of our checkout; other paths are those of the machine that built llvm-mingw's own libraries
-            grep -aoE '/(home|Users)/[A-Za-z0-9_./+-]{3,}' "apps/Bin/${app}_x64.exe" | sort | uniq -c | sort -rn | sed -n '1,10p' || true
-            if grep -qaF -e "$GITHUB_WORKSPACE" "apps/Bin/${app}_x64.exe"; then echo "::error::$app contains a path of the build machine"; exit 1; fi
-          done
-          cp -r FreeFileSync/Build/Resources apps/
-          [ -f apps/Resources/Animal.dat ] || cp .github/build/resources/Animal.dat apps/Resources/ # missing in upstream's source package: see its README
-          cp windows-start-check.exe sync-test-bin/sync_test.exe apps/
+          mkdir -p apps
+          cp "${{ steps.package.outputs.zip }}" windows-start-check.exe sync-test-bin/sync_test.exe apps/
 
       - name: Upload the apps
         if: ${{ !cancelled() && steps.apps.outcome == 'success' }}
