@@ -8,13 +8,16 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 #include "file_path.h"
 #include "i18n.h"
 #include "scope_guard.h"
 #include "string_tools.h"
+#include "sys_error.h"
 #include "utf.h"
 #include "win.h"
 #include <objbase.h>      //CoTaskMemFree
@@ -70,71 +73,131 @@ Zstring getFolderPath(const KNOWNFOLDERID& folderId) //empty on error
 }
 
 
-bool isLocalDrive(const std::wstring& rootPath) //"E:\"; doesn't access the drive
+std::vector<impl::LocalDrive> getLocalDrives() //doesn't access the drives
 {
-    if (const UINT type = ::GetDriveTypeW(rootPath.c_str());
-        type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_RAMDISK)
-        return false;
+    std::vector<impl::LocalDrive> output;
+    const DWORD drives = ::GetLogicalDrives();
+    for (int i = 0; i < 26; ++i)
+        if ((drives & (1u << i)) != 0)
+        {
+            const std::wstring rootPath = {static_cast<wchar_t>(L'A' + i), L':', L'\\'};
 
-    //"subst X: C:\folder": has the name of the volume of C:, but is no second volume
-    wchar_t target[MAX_PATH] = {};
-    return ::QueryDosDeviceW(rootPath.substr(0, 2).c_str(), target, MAX_PATH) != 0 && !startsWith(std::wstring(target), L"\\??\\");
+            if (const UINT type = ::GetDriveTypeW(rootPath.c_str());
+                type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_RAMDISK)
+                continue;
+
+            //"subst X: C:\folder": has the name of the volume of C:, but is no second volume
+            wchar_t device[MAX_PATH] = {};
+            if (::QueryDosDeviceW(rootPath.substr(0, 2).c_str(), device, MAX_PATH) != 0 && !startsWith(std::wstring(device), L"\\??\\"))
+                output.push_back({rootPath, device});
+        }
+    return output;
 }
 
 
-std::wstring readVolumeName(const std::wstring& rootPath) //empty on error; may block
+uint32_t readVolumeName(const std::wstring& rootPath, std::wstring& volumeName) //returns error code; may block
 {
     ::SetThreadErrorMode(SEM_FAILCRITICALERRORS, nullptr); //card readers: no "there is no disk in the drive"
 
-    wchar_t volumeName[MAX_PATH + 1] = {};
-    return ::GetVolumeInformationW(rootPath.c_str(), volumeName, MAX_PATH + 1, nullptr, nullptr, nullptr, nullptr, 0) ? volumeName : L"";
+    wchar_t buf[MAX_PATH + 1] = {};
+    if (!::GetVolumeInformationW(rootPath.c_str(), buf, MAX_PATH + 1, nullptr, nullptr, nullptr, nullptr, 0))
+        return ::GetLastError();
+    volumeName = buf;
+    return ERROR_SUCCESS;
+}
+
+
+bool isWithoutVolume(uint32_t ec) //e.g. an empty card reader. All other errors: there may be a volume, with any name
+{
+    return ec == ERROR_NOT_READY || ec == ERROR_NO_MEDIA_IN_DRIVE;
+}
+
+
+/*  A thread per drive, because the answer of a drive may take long, or never come: a sleeping hard disk needs some seconds, a broken one hangs
+    - one question per drive at a time: whoever asks while a drive hangs waits for the same answer, and only until the time limit of the first one,
+      so that a hanging drive blocks once, not each time a path is resolved (GUI: for each key; RealTimeSync: each second)
+    - no cache: an answer is used by those who have waited for it, and then forgotten. The drive letter may belong to another volume a moment later */
+struct VolumeQuery
+{
+    std::chrono::steady_clock::time_point startTime = std::chrono::steady_clock::now();
+    std::chrono::milliseconds timeLimit{};
+    bool done = false;
+    uint32_t ec = ERROR_SUCCESS;
+    std::wstring volumeName;
+};
+struct VolumeQueries
+{
+    std::mutex lock;
+    std::condition_variable answered;
+    std::map<impl::LocalDrive, std::shared_ptr<VolumeQuery>> running;
+    std::set<impl::LocalDrive> slowDrives; //the last answer came too late, and was an error: don't wait as long again
+    impl::VolumeApi api{getLocalDrives, readVolumeName, std::chrono::seconds(10)};
+};
+VolumeQueries& getVolumeQueries()
+{
+    static VolumeQueries& queries = *new VolumeQueries; //never destroyed: a drive may answer while the process ends
+    return queries;
 }
 
 
 struct Volume
 {
-    Zstring rootPath;
-    Zstring name;
+    impl::LocalDrive drive;
+    bool answered = false; //in time
+    uint32_t ec = ERROR_SUCCESS;
+    std::wstring name;
 };
-std::vector<Volume> getLocalVolumes()
+std::vector<Volume> getVolumes(const std::vector<impl::LocalDrive>& drives, std::chrono::milliseconds timeLimit)
 {
-    constexpr std::chrono::seconds TIME_LIMIT(10); //a sleeping hard disk needs some seconds
+    VolumeQueries& all = getVolumeQueries();
+    std::unique_lock dummy(all.lock);
 
-    struct Result
+    std::vector<std::pair<impl::LocalDrive, std::shared_ptr<VolumeQuery>>> queries;
+    for (const impl::LocalDrive& drive : drives)
     {
-        std::mutex lock;
-        std::condition_variable changed;
-        size_t pending = 0;
-        std::vector<Volume> volumes;
-    };
-    auto result = std::make_shared<Result>(); //outlives a thread that hangs
-
-    const DWORD drives = ::GetLogicalDrives();
-    for (int i = 0; i < 26; ++i)
-        if (const std::wstring rootPath = {static_cast<wchar_t>(L'A' + i), L':', L'\\'};
-            (drives & (1u << i)) != 0 && isLocalDrive(rootPath))
+        auto it = all.running.find(drive);
+        if (it == all.running.end())
         {
-            {
-                std::lock_guard dummy(result->lock);
-                ++result->pending;
-            }
-            std::thread([rootPath, result]
-            {
-                Volume volume{utfTo<Zstring>(rootPath), utfTo<Zstring>(readVolumeName(rootPath))};
+            auto query = std::make_shared<VolumeQuery>();
+            query->timeLimit = all.slowDrives.contains(drive) ? all.api.timeLimit / 10 : all.api.timeLimit;
 
-                std::lock_guard dummy(result->lock);
-                result->volumes.push_back(std::move(volume));
-                --result->pending;
-                result->changed.notify_all();
-            }).detach();
+            std::thread([drive, query, limit = all.api.timeLimit, readName = all.api.readVolumeName, &all]
+            {
+                std::wstring volumeName;
+                const uint32_t ec = readName(drive.rootPath, volumeName);
+
+                std::lock_guard dummy2(all.lock);
+                query->done = true;
+                query->ec = ec;
+                query->volumeName = std::move(volumeName);
+                all.running.erase(drive);
+
+                if (ec == ERROR_SUCCESS || isWithoutVolume(ec))
+                    all.slowDrives.erase(drive);
+                else if (std::chrono::steady_clock::now() > query->startTime + limit)
+                    all.slowDrives.insert(drive);
+                all.answered.notify_all();
+            }).detach(); //the thread waits for "all.lock" before it needs the entry in "running"
+            it = all.running.emplace(drive, query).first;
         }
+        queries.emplace_back(drive, it->second);
+    }
 
-    std::unique_lock dummy(result->lock);
-    result->changed.wait_for(dummy, TIME_LIMIT, [&] { return result->pending == 0; });
-
-    std::vector<Volume> output = result->volumes;
-    std::sort(output.begin(), output.end(), [](const Volume& lhs, const Volume& rhs) { return lhs.rootPath < rhs.rootPath; });
+    std::vector<Volume> output;
+    for (const auto& [drive, query] : queries)
+    {
+        all.answered.wait_until(dummy, query->startTime + std::min(query->timeLimit, timeLimit), [&q = *query] { return q.done; });
+        output.push_back({drive, query->done, query->ec, query->volumeName});
+    }
     return output;
+}
+
+
+impl::VolumeApi getVolumeApi()
+{
+    VolumeQueries& all = getVolumeQueries();
+    std::lock_guard dummy(all.lock);
+    return all.api;
 }
 
 
@@ -169,25 +232,53 @@ std::vector<std::pair<Zstring, Zstring>> zen::getSpecialFolders()
 }
 
 
-std::vector<Zstring> zen::getVolumesByName(const Zstring& volumeName)
+impl::VolumeApi zen::impl::setVolumeApi(const VolumeApi& api)
 {
-    std::vector<Zstring> output;
-    if (!volumeName.empty())
-        for (const Volume& volume : getLocalVolumes())
-            if (equalNativePath(volume.name, volumeName))
-                output.push_back(volume.rootPath);
+    VolumeQueries& all = getVolumeQueries();
+    std::lock_guard dummy(all.lock);
+    return std::exchange(all.api, api);
+}
+
+
+VolumesByName zen::getVolumesByName(const Zstring& volumeName)
+{
+    if (volumeName.empty())
+        return {};
+    const impl::VolumeApi api = getVolumeApi();
+    const std::vector<Volume> volumes = getVolumes(api.getDrives(), api.timeLimit);
+    const std::vector<impl::LocalDrive> drivesNow = api.getDrives();
+
+    VolumesByName output;
+    for (const Volume& volume : volumes)
+    {
+        if (std::find(drivesNow.begin(), drivesNow.end(), volume.drive) == drivesNow.end())
+            continue; //removed meanwhile, maybe replaced by another one
+
+        const Zstring rootPath = utfTo<Zstring>(volume.drive.rootPath);
+        if (volume.answered && volume.ec == ERROR_SUCCESS)
+        {
+            if (equalNativePath(utfTo<Zstring>(volume.name), volumeName))
+                output.rootPaths.push_back(rootPath);
+        }
+        else if (!volume.answered || !isWithoutVolume(volume.ec))
+            output.unknownDrives.emplace_back(rootPath, volume.answered ?
+                                              L"The name of the volume " + volume.drive.rootPath + L" cannot be read: " + formatSystemError("GetVolumeInformation", static_cast<ErrorCode>(volume.ec)) :
+                                              L"The drive " + volume.drive.rootPath + L" does not answer.");
+    }
     return output;
 }
 
 
 Zstring zen::getVolumeName(const Zstring& rootPath)
 {
-    const std::vector<Volume> volumes = getLocalVolumes();
-    for (const Volume& volume : volumes)
-        if (equalNativePath(volume.rootPath, rootPath) &&
-            !contains(volume.name, Zstr(']'))) //couldn't be found again
-            if (std::count_if(volumes.begin(), volumes.end(), [&](const Volume& v) { return equalNativePath(v.name, volume.name); }) == 1)
-                return volume.name;
+    constexpr std::chrono::milliseconds TIME_LIMIT_DISPLAY(500); //called by the GUI thread
+
+    std::vector<impl::LocalDrive> drives = getVolumeApi().getDrives();
+    std::erase_if(drives, [&](const impl::LocalDrive& drive) { return !equalNativePath(utfTo<Zstring>(drive.rootPath), rootPath); });
+
+    for (const Volume& volume : getVolumes(drives, TIME_LIMIT_DISPLAY))
+        if (volume.answered && volume.ec == ERROR_SUCCESS && !contains(volume.name, L']')) //couldn't be found again
+            return utfTo<Zstring>(volume.name);
     return {};
 }
 
@@ -200,12 +291,21 @@ std::wstring zen::getUnresolvedPathError(const Zstring& pathPhrase)
                L"The special folder macro is not known: " + utfTo<std::wstring>(pathPhrase) :
                L"The volume name is missing: " + utfTo<std::wstring>(pathPhrase);
 
+    const VolumesByName volumes = getVolumesByName(utfTo<Zstring>(name));
     std::wstring drives;
-    for (const Zstring& rootPath : getVolumesByName(utfTo<Zstring>(name)))
+    for (const Zstring& rootPath : volumes.rootPaths)
         drives += (drives.empty() ? L"" : L", ") + utfTo<std::wstring>(rootPath);
 
-    if (contains(drives, L','))
+    if (volumes.rootPaths.size() > 1)
         return L"Several volumes have the name \"" + name + L"\": " + drives + L"\nRename one of them, or use the drive letter.";
+
+    if (!volumes.unknownDrives.empty())
+    {
+        std::wstring msg = L"It is not known which drive has the volume name \"" + name + L"\", because a drive did not tell its name:";
+        for (const auto& [rootPath, reason] : volumes.unknownDrives)
+            msg += L'\n' + reason;
+        return msg + L"\nPlease try again, or use the drive letter.";
+    }
     if (!drives.empty())
         return L"The volume \"" + name + L"\" was not available before, but is now: " + drives + L"\nPlease try again.";
     return L"There is no local drive with the volume name \"" + name + L"\".";

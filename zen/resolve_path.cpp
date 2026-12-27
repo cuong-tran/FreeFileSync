@@ -197,10 +197,10 @@ Zstring tryExpandVolumeName(Zstring pathPhrase)  // [volname]:\folder    [volnam
                 rest = afterFirst(rest, Zstr(':'), IfNotFoundReturn::none);
             trim(rest, TrimSide::left, [](Zchar c) { return c == Zstr('\\') || c == Zstr('/'); });
 
-            //two volumes with this name: never guess which one to synchronize
-            if (const std::vector<Zstring> volumes = getVolumesByName(volumeName); //may block for slow USB sticks!
-                volumes.size() == 1)
-                return volumes[0] + rest;
+            //two volumes with this name, or a drive that doesn't answer and may be a second one: never guess which one to synchronize
+            if (const VolumesByName volumes = getVolumesByName(volumeName); //may block for slow USB sticks!
+                volumes.rootPaths.size() == 1 && volumes.unknownDrives.empty())
+                return volumes.rootPaths[0] + rest;
         }
         //not found: every access fails (afs/native.cpp), instead of a folder "[volname]" below the current one
         return "?:\\" + pathPhrase;
@@ -220,6 +220,13 @@ Zstring tryExpandVolumeName(Zstring pathPhrase)  // [volname]:\folder    [volnam
 std::vector<Zstring> zen::getPathPhraseAliases(const Zstring& itemPath)
 {
     assert(!itemPath.empty());
+#if defined ZEN_WIN
+    if (startsWith(itemPath, "?:\\")) //unresolved: not as "?:\[name]\folder", which would stay unresolved when the volume is back
+    {
+        const Zstring pathPhrase = afterFirst(itemPath, Zstr('\\'), IfNotFoundReturn::none);
+        return startsWith(pathPhrase, Zstr('[')) || startsWith(pathPhrase, Zstr('%')) ? std::vector<Zstring>{makePathPhrase(pathPhrase)} : std::vector<Zstring>();
+    }
+#endif
     std::vector<Zstring> pathAliases{makePathPhrase(itemPath)};
 
     {
