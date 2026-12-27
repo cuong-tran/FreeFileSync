@@ -545,16 +545,19 @@ First review at `e32410d1` (2026-12-27): 2 important findings, 9 nits; the full 
 
 | # | Finding | Severity | Outcome |
 |---|---|---|---|
-| 1 | `0417f04e` made the refusal of interpreters depend on the position in the command and on the parent folder: `if exist C:\x C:\Windows\System32\WindowsPowerShell\v1.0\powershell -Command Remove-Item %item_path%` is accepted (a regression from `dev`; the one-argument guarantee is not affected) | important | with the Windows engineer: unambiguous interpreters are refused wherever they stand; only plausible folder names keep an exemption |
-| 2 | A drive that does not answer within 10 s is left out of the volume list, so `[Backup]\mirror` can resolve to the wrong one of two volumes of that name | important | with the Windows engineer: an unanswered drive makes the list incomplete and the phrase unresolved |
-| 3 | The volume query runs on the GUI thread for every folder field and keystroke, and once a second in RealTimeSync: a hanging drive freezes the window | nit | to fix |
-| 4 | A misspelled `%csidl_...%` macro in a command reaches cmd.exe as text | nit | to fix |
-| 5 | `windowsSafelyRemove` waits longer than the removal time limit, so it cannot fail on a missing notification | nit | to fix |
-| 6 | RealTimeSync still looks at the watched folder every second during a removal request | nit | the engineer decides |
-| 7 | Launcher: if its own path cannot be read, the exe is looked up relative to the current directory | nit | to fix |
-| 8 | The dropdown offers `?:\[Backup]\folder` as an alias for an unresolved path | nit | to fix |
-| 9 | `check-windows-apps.sh` may remove its folders while the launcher still runs | nit | to fix |
-| 10 | `package-windows.sh` checks only five resources | nit | to fix |
+| 1 | `0417f04e` made the refusal of interpreters depend on the position in the command and on the parent folder: `if exist C:\x C:\Windows\System32\WindowsPowerShell\v1.0\powershell -Command Remove-Item %item_path%` is accepted (a regression from `dev`; the one-argument guarantee is not affected) | important | fixed in `43d49554` (the three templates are refused and tested; exempt only `env`, `fish`, `debian` and other distribution names as an argument of an ordinary program); second review: closed, odd spellings left (12) |
+| 2 | A drive that does not answer within 10 s is left out of the volume list, so `[Backup]\mirror` can resolve to the wrong one of two volumes of that name | important | fixed in `0121b6e5` for a drive that hangs, times out or gives an unclear error; second review: partly closed (13) |
+| 3 | The volume query runs on the GUI thread for every folder field and keystroke, and once a second in RealTimeSync: a hanging drive freezes the window | nit | fixed in `2cfe27f7`: an ordinary path asks only its own drive (at most 500 ms), one running query per drive, RealTimeSync resolves on a worker thread |
+| 4 | A misspelled `%csidl_...%` macro in a command reaches cmd.exe as text | nit | fixed in `2cfe27f7` |
+| 5 | `windowsSafelyRemove` waits longer than the removal time limit, so it cannot fail on a missing notification | nit | fixed in `2cfe27f7` (15 s against 20 s) |
+| 6 | RealTimeSync still looks at the watched folder every second during a removal request | nit | fixed in `2cfe27f7`: RealTimeSync does not touch a drive during a removal request; the watcher still reports the folder unavailable |
+| 7 | Launcher: if its own path cannot be read, the exe is looked up relative to the current directory | nit | fixed in `2cfe27f7` (error, exit code 4) |
+| 8 | The dropdown offers `?:\[Backup]\folder` as an alias for an unresolved path | nit | fixed in `2cfe27f7` |
+| 9 | `check-windows-apps.sh` may remove its folders while the launcher still runs | nit | fixed in `2cfe27f7` |
+| 10 | `package-windows.sh` checks only five resources | nit | fixed in `2cfe27f7` (compared with `git ls-files`) |
 | 11 | `launcher.cpp` includes `windows.h` itself | nit | accepted (no app code, built with `winTargetFlags`); noted in `CLAUDE.md` |
+| 12 | Second review at `2cfe27f7`: spellings still accepted: `"C:/tools/cmd"/c type %item_path%` (forward slashes, option right after the closing quote; `dev` refused it), `@` as a word of its own before an exempted name, a command inside quotes after `&`, a colon in the name | nit | with the Windows engineer: the first two to fix, the third if small, the fourth left as on `dev` |
+| 13 | Second review: a drive that is re-enumerated or plugged in while the volumes are queried is never asked, so `[Backup]\mirror` still resolves to the other volume of that name; the test accepts it | important | with the Windows engineer |
+| 14 | Second review: the manual's `D:\backup\ssh\` breaks inside quotation marks; folder names with blanks like `My SSH Client` are refused; a drive whose `QueryDosDeviceW` fails is left out silently | nit | with the Windows engineer: `D:\backup\ssh\.`, a sentence in the manual, the drive counts as unknown |
 
-For the owner's list of checks on hardware: "Eject" in File Explorer for a real USB stick with a watched folder.
+For the owner's list of checks on hardware: "Eject" in File Explorer for a real USB stick with a watched folder. Whether a disk that is spinning up can answer "not ready" (which counts as "no volume").
