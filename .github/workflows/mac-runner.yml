@@ -8,7 +8,7 @@
 # try/<task>        any failing step fails the run.
 # try/<task>-red    the tests are expected to fail (a test written before the fix): every test step still runs and names its failing
 #                   tests, and the run is green only if at least one test step failed. A failure before that (tools, libraries, any
-#                   compile step, the static checks of the apps) is not the expected red and fails the run; the test programs are
+#                   compile step, the static checks of the apps, no window server session) is not the expected red and fails the run; the test programs are
 #                   therefore compiled in steps of their own.
 # Delete a try/ branch after use.
 #
@@ -99,10 +99,6 @@ jobs:
           if [ -n "$missing" ]; then
             echo "::error::tools missing on the self-hosted Mac:$missing. CI installs nothing there: the owner has to"; exit 1
           fi
-
-      # before the tests, so that a Mac without one doesn't look like a failing (or expected red) test
-      - name: Window server session
-        run: .github/build/mac-runner.sh require-gui
 
       #------------------------------------------------------------------------------------------------ build steps: must pass, red or not
       # the same key as macos-build.yml's Libraries job, so its local cache entry is shared
@@ -197,6 +193,13 @@ jobs:
           Tests/sentry/run.sh --default-build "$bin"/{FreeFileSync.app/Contents/MacOS/FreeFileSync,RealTimeSync.app/Contents/MacOS/RealTimeSync}
           .github/build/mac-runner.sh check-binaries "$bin"/FreeFileSync.app/Contents/MacOS/* "$bin"/RealTimeSync.app/Contents/MacOS/*
 
+      # the apps can't start without one (the owner logged out, the runner installed without access to the session). A step of its own, so
+      # that it doesn't look like a failing (or expected red) test; the zen, sync and ZIP tests need no screen and run without it
+      - name: Window server session
+        id: gui
+        if: ${{ !cancelled() }}
+        run: .github/build/mac-runner.sh require-gui
+
       #------------------------------------------------------------------------------------------------ test steps: may fail on try/*-red
       - name: zen tests
         id: zen
@@ -220,7 +223,7 @@ jobs:
       # this Mac (check-mac-app-starts.sh takes none; the .png argument is only the name it would have)
       - name: Start the apps
         id: starts
-        if: ${{ !cancelled() && steps.apps.outcome == 'success' && steps.syncbuild.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.gui.outcome == 'success' && steps.apps.outcome == 'success' && steps.syncbuild.outcome == 'success' }}
         continue-on-error: ${{ env.EXPECT_RED == 'true' }}
         run: |
           bin=FreeFileSync/Build/Bin/macos-arm64
@@ -239,7 +242,7 @@ jobs:
       # as in macos-build.yml: a mirror job must end with exit code 0 and leave the right folder equal to the left one
       - name: Batch run
         id: batch
-        if: ${{ !cancelled() && steps.apps.outcome == 'success' && steps.syncbuild.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.gui.outcome == 'success' && steps.apps.outcome == 'success' && steps.syncbuild.outcome == 'success' }}
         continue-on-error: ${{ env.EXPECT_RED == 'true' }}
         run: |
           work="$RUNNER_TEMP/batch"
