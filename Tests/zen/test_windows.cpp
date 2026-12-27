@@ -26,6 +26,9 @@
 #include <shellapi.h> //ShellExecuteEx
 #include <objbase.h> //CoInitializeEx, CoGetApartmentType
 #include <shlobj.h>  //SHGetKnownFolderPath
+#include <winioctl.h> //IOCTL_STORAGE_GET_DEVICE_NUMBER
+#include <cfgmgr32.h> //CM_Query_And_Remove_SubTree
+#include <virtdisk.h>
 #include "test.h"
 #include "watcher_helper.h"
 
@@ -895,6 +898,23 @@ public:
         attached_ = false;
     }
 
+    void detachRemoved() //throw SysError; after safelyRemove(): there is no disk anymore that diskpart could detach
+    {
+        const std::wstring imagePath = utfTo<std::wstring>(imagePath_);
+        VIRTUAL_STORAGE_TYPE type = {.DeviceId = VIRTUAL_STORAGE_TYPE_DEVICE_VHDX,
+                                     .VendorId = {0xec984aec, 0xa0f9, 0x47e9, {0x90, 0x1f, 0x71, 0x41, 0x5a, 0x66, 0x34, 0x5b}}}; //VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT
+        HANDLE hDisk = nullptr;
+        if (const DWORD ec = ::OpenVirtualDisk(&type, imagePath.c_str(), VIRTUAL_DISK_ACCESS_DETACH, OPEN_VIRTUAL_DISK_FLAG_NONE, nullptr, &hDisk);
+            ec != ERROR_SUCCESS)
+            throw SysError(formatSystemError("OpenVirtualDisk", ec));
+        ZEN_ON_SCOPE_EXIT(::CloseHandle(hDisk));
+
+        if (const DWORD ec = ::DetachVirtualDisk(hDisk, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
+            ec != ERROR_SUCCESS)
+            throw SysError(formatSystemError("DetachVirtualDisk", ec));
+        attached_ = false;
+    }
+
     const Zstring& getDrive() const { return drive_; }
     const std::wstring& getSettingsKey() const { return settingsKey_; } //of the recycle bin
 
@@ -909,6 +929,7 @@ private:
     }
 
     const Zstring folderPath_;
+    const Zstring imagePath_;
     const std::string selectDisk_;
     Zstring drive_;
     std::wstring settingsKey_;
@@ -1214,8 +1235,124 @@ SANDBOX_TEST_CASE(windowsVolume)
         writeFile(outsidePath, "x");
         CHECK_THROWS(RecycleBinUnavailable, moveToRecycleBin(outsidePath));
         CHECK(pathExists(outsidePath));
-        fs::remove_all(toPath(redirectedPath)); //including its recycle bin
+        std::error_code ec; //including its recycle bin; the shell may still be busy with it
+        for (int i = 0; i < 50; ++i)
+            if (fs::remove_all(toPath(redirectedPath), ec); !ec)
+                break;
+            else
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(!ec);
     }
+}
+
+
+namespace
+{
+std::optional<DWORD> getDiskNumber(const std::wstring& devicePath)
+{
+    const HANDLE hDevice = ::CreateFileW(devicePath.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hDevice == INVALID_HANDLE_VALUE)
+        return {};
+    ZEN_ON_SCOPE_EXIT(::CloseHandle(hDevice));
+
+    STORAGE_DEVICE_NUMBER number = {};
+    DWORD bytesReturned = 0;
+    if (!::DeviceIoControl(hDevice, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &number, sizeof(number), &bytesReturned, nullptr))
+        return {};
+    return number.DeviceNumber;
+}
+
+
+//what "Safely Remove Hardware" does for the disk of a drive: ask all programs, then remove; returns who refused, empty if removed
+std::wstring safelyRemove(const Zstring& drive) //"E:\"; throw SysError
+{
+    const std::optional<DWORD> diskNumber = getDiskNumber(L"\\\\.\\" + utfTo<std::wstring>(drive).substr(0, 2));
+    if (!diskNumber)
+        throw SysError(L"no disk number");
+
+    GUID diskGuid = {0x53f56307, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}}; //GUID_DEVINTERFACE_DISK
+    ULONG length = 0;
+    CHECK(::CM_Get_Device_Interface_List_SizeW(&length, &diskGuid, nullptr, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS);
+    std::wstring interfaces(length, L'\0');
+    CHECK(::CM_Get_Device_Interface_ListW(&diskGuid, nullptr, interfaces.data(), length, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS);
+
+    for (const wchar_t* path = interfaces.c_str(); *path; path += std::wstring(path).size() + 1)
+        if (getDiskNumber(path) == diskNumber)
+        {
+            const DEVPROPKEY instanceIdKey = {{0x78c34fc8, 0x104a, 0x4aca, {0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57}}, 256}; //DEVPKEY_Device_InstanceId
+            DEVPROPTYPE type = 0;
+            wchar_t instanceId[500] = {};
+            ULONG size = sizeof(instanceId);
+            CHECK(::CM_Get_Device_Interface_PropertyW(path, &instanceIdKey, &type, reinterpret_cast<BYTE*>(instanceId), &size, 0) == CR_SUCCESS);
+
+            DEVINST device = 0;
+            CHECK(::CM_Locate_DevNodeW(&device, instanceId, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS);
+
+            PNP_VETO_TYPE vetoType = PNP_VetoTypeUnknown;
+            wchar_t vetoName[MAX_PATH] = {};
+            const CONFIGRET rv = ::CM_Query_And_Remove_SubTreeW(device, &vetoType, vetoName, MAX_PATH, CM_REMOVE_NO_RESTART);
+            return rv == CR_SUCCESS ? L"" : L"CONFIGRET " + numberTo<std::wstring>(rv) + L", veto type " + numberTo<std::wstring>(static_cast<int>(vetoType)) + L": " + vetoName;
+        }
+    throw SysError(L"disk not found");
+}
+}
+
+
+SANDBOX_TEST_CASE(windowsSafelyRemove) //a USB drive with a folder that RealTimeSync watches
+{
+    if (const char* allowed = std::getenv("ZEN_TEST_VHD"); !allowed || std::string(allowed) != "1")
+    {
+        std::cout << "   SKIPPED: attaches a virtual hard disk (ZEN_TEST_VHD=1 is not set)" << std::endl;
+        return;
+    }
+    TestVolume volume(testDir, 42, "ntfs"); //throw SysError
+    const Zstring folderPath = volume.getDrive() + "watched";
+    createDirectory(folderPath); //throw FileError
+
+    auto watcher = std::make_unique<DirWatcher>(folderPath); //throw FileError
+    auto fetch = [&] { return watcher->fetchChanges([] {}, std::chrono::milliseconds(10)); }; //throw FileError
+    auto waitForUnavailable = [&]
+    {
+        for (int i = 0; i < 300; ++i)
+        {
+            for (const DirWatcher::Change& change : fetch())
+                if (change.type == DirWatcher::ChangeType::baseFolderUnavailable)
+                    return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        return false;
+    };
+
+    //another program that doesn't let go: the drive stays, and the watcher tells that it has to be started again
+    {
+        const HANDLE hDir = ::CreateFileW(toWinApiPath(folderPath).c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        CHECK(hDir != INVALID_HANDLE_VALUE);
+        ZEN_ON_SCOPE_EXIT(::CloseHandle(hDir));
+
+        const std::wstring veto = safelyRemove(volume.getDrive()); //throw SysError
+        std::cout << "   with an open folder: " << utfTo<std::string>(veto) << std::endl;
+        CHECK(!veto.empty());
+    }
+    CHECK(waitForUnavailable());
+    CHECK(pathExists(folderPath));
+
+    watcher = std::make_unique<DirWatcher>(folderPath); //throw FileError
+    writeFile(appendPath(folderPath, "file"), "x");
+    bool changeSeen = false;
+    for (int i = 0; i < 100 && !changeSeen; ++i, std::this_thread::sleep_for(std::chrono::milliseconds(50)))
+        for (const DirWatcher::Change& change : fetch())
+            changeSeen = changeSeen || change.type == DirWatcher::ChangeType::create;
+    CHECK(changeSeen);
+
+    //only watched: the drive can be removed
+    const std::wstring veto = safelyRemove(volume.getDrive()); //throw SysError
+    CHECK(veto.empty());
+    if (!veto.empty())
+        std::cerr << "      " << utfTo<std::string>(veto) << std::endl;
+    CHECK(waitForUnavailable());
+    CHECK(!pathExists(folderPath));
+    if (veto.empty())
+        volume.detachRemoved(); //throw SysError
 }
 
 

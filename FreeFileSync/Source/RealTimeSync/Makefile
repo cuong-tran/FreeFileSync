@@ -89,7 +89,7 @@ ifneq ($(platformOnlyClean),yes)
 CXXFLAGS += $(shell $(winWxConfig) --cxxflags)
 LDFLAGS  += $(shell $(winWxConfig) --libs std aui richtext)
 endif
-LDFLAGS  += -lpowrprof -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -lbcrypt
+LDFLAGS  += -lpowrprof -lcfgmgr32 -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -lbcrypt
 endif
 
 #wxWidgets without the wxColorHook patch from Bugs.txt (e.g. stock release or distro packages): let wx+/darkmode.cpp declare the hook itself
