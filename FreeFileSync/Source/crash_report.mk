@@ -15,6 +15,10 @@ crashReportDir := $(dir $(lastword $(MAKEFILE_LIST)))
 ifeq ($(TARGET_OS),mac)
     FFS_SENTRY_PREFIX ?= $(abspath $(crashReportDir)../../.build/sentry/macos-$(ARCH))
     sentryPkgConfig := PKG_CONFIG_LIBDIR=$(FFS_SENTRY_PREFIX)/lib/pkgconfig:$(FFS_DEPS_PREFIX)/lib/pkgconfig:$(abspath $(crashReportDir)../../.github/build/pkgconfig-macos) pkg-config
+#Windows: the same with .build/sentry/win-x86_64 and platform.mk's winPkgConfig, never the Linux host's
+else ifeq ($(TARGET_OS),win)
+    FFS_SENTRY_PREFIX ?= $(abspath $(crashReportDir)../../.build/sentry/win-x86_64)
+    sentryPkgConfig := PKG_CONFIG_LIBDIR=$(FFS_SENTRY_PREFIX)/lib/pkgconfig:$(FFS_DEPS_PREFIX)/lib/pkgconfig pkg-config
 else
     sentryPkgConfig := pkg-config
 endif
@@ -22,15 +26,19 @@ endif
 ifneq ($(shell $(sentryPkgConfig) --exists sentry-native && echo YES),YES)
     ifeq ($(TARGET_OS),mac)
         $(error FFS_SENTRY=1: sentry-native not found in $(FFS_SENTRY_PREFIX) (FFS_SENTRY_PREFIX). Build it with FFS_TARGET=macos-$(ARCH) .github/build/build-sentry-native.sh)
+    else ifeq ($(TARGET_OS),win)
+        $(error FFS_SENTRY=1: sentry-native not found in $(FFS_SENTRY_PREFIX) (FFS_SENTRY_PREFIX). Build it with FFS_TARGET=win-x86_64 .github/build/build-sentry-native.sh)
     else
         $(error FFS_SENTRY=1: sentry-native not found by pkg-config. Build it with .github/build/build-sentry-native.sh and add its lib/pkgconfig folder to PKG_CONFIG_PATH)
     endif
 endif
 
 #debug info for symbolicating crash reports: .github/build/package.sh splits it off into separate files for the upload with
-#sentry-cli, so the shipped binaries stay as large as without it (the default build has none)
+#sentry-cli, so the shipped binaries stay as large as without it (the default build has none). Windows: none yet
+ifneq ($(TARGET_OS),win)
 CXXFLAGS += -g
 LDFLAGS  += -g
+endif
 
 SENTRY_ENVIRONMENT ?= dev
 #the recipe below reads them from its environment: their values never appear in make's command echo
@@ -47,6 +55,11 @@ ifeq ($(TARGET_OS),mac)
     ifeq ($(filter -lcurl,$(LDFLAGS)),)
         LDFLAGS += $(shell $(macPkgConfig) --static --libs libcurl) -framework Security -framework SystemConfiguration -framework CoreFoundation
     endif
+else ifeq ($(TARGET_OS),win)
+    #the same as for macOS
+    ifeq ($(filter -lcurl,$(LDFLAGS)),)
+        LDFLAGS += $(shell $(winPkgConfig) --static --libs libcurl)
+    endif
 endif
 
 #rewritten only when a value changes, so the object is recompiled exactly then
@@ -54,12 +67,13 @@ $(crashReportHeader): FORCE
 	mkdir -p $(dir $@)
 	$(SHELL) $(crashReportDir)crash_report_header.sh $@
 
-#the crash handler runs next to the binary (zen/crash_report.h: CrashReportConfig::handlerPath)
+#the crash handler runs next to the binary (zen/crash_report.h: CrashReportConfig::handlerPath). Windows: crashpad_wer.dll, which
+#sentry-native builds too, must not be there: sentry-native would register it in the user's registry
 crashHandlerSrc := $(shell $(sentryPkgConfig) --variable=handler sentry-native)
 ifeq ($(crashHandlerSrc),)
     $(error FFS_SENTRY=1: sentry-native.pc names no crash handler (variable "handler"). Rebuild sentry-native with .github/build/build-sentry-native.sh)
 endif
-crashHandler    := $(binDir)/crashpad_handler
+crashHandler    := $(binDir)/crashpad_handler$(exeSuffix)
 
 all: $(crashHandler)
 

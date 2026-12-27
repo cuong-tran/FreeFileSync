@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <zen/build_info.h>
 #include <zen/crash_report.h>
 #include <zen/file_access.h>
 #include <zen/file_path.h>
@@ -176,7 +177,11 @@ inline void startCrashReportSettingWatch(const Zstring& globalCfgFilePath, const
     impl::crashReportWatchThread() = std::make_unique<InterruptibleThread>([globalCfgFilePath, appliedSetting, interval]
     {
         setCurrentThreadName(Zstr("Crash report setting"));
+#if defined ZEN_WIN
+        const std::filesystem::path path(utfTo<std::wstring>(globalCfgFilePath)); //a std::string would be read in the system's code page
+#else
         const std::filesystem::path path(utfTo<std::string>(globalCfgFilePath));
+#endif
         auto fileStamp = [&]
         {
             std::error_code ec;

@@ -17,6 +17,9 @@
     #include <pthread.h>
     #include <unistd.h>
 #endif
+#if defined ZEN_WIN
+    #include "win.h" //before sentry.h, which includes windows.h
+#endif
 #include <sentry.h>
 #include "file_access.h"
 #include "file_traverser.h"
@@ -191,7 +194,26 @@ std::string toSentryPath(const Zstring& path) { return utfTo<std::string>(path);
     - <database>/cache: sentry-native's envelopes (internal errors) captured while the consent was not given
     - <database>/pending: Crashpad's crash reports, kept while uploads are paused (they only move on to "completed" when
       uploaded or when uploads are disabled without pausing)
-    Crashpad's attachments of a deleted report are removed by its own database cleanup.                                 */
+    Crashpad's attachments of a deleted report are removed by its own database cleanup.
+    Windows: Crashpad has no folder per state there, but one for all dumps, "reports", with the states in the file "metadata", which
+    ignores entries whose dump is gone. So all dumps are deleted, the uploaded ones too, and their attachments with them. A file
+    that is in use (another process is writing or uploading it) can't be deleted and must not keep the others from it.      */
+#if defined ZEN_WIN
+void deleteKeptReports(const Zstring& databasePath)
+{
+    for (const Zchar* folderName : {Zstr("cache"), Zstr("reports"), Zstr("attachments")})
+        try
+        {
+            const Zstring folderPath = appendPath(databasePath, folderName);
+            if (!itemExists(folderPath)) //throw FileError
+                continue;
+            traverseFolder(folderPath,
+            [](const FileInfo& fi) { try { removeFilePlain(fi.fullPath); } /*throw FileError*/ catch (FileError&) {} },
+            [](const FolderInfo& fi) { try { removeDirectoryPlainRecursion(fi.fullPath); } /*throw FileError*/ catch (FileError&) {} }, nullptr); //throw FileError
+        }
+        catch (FileError&) {} //best effort, as below
+}
+#else
 void deleteKeptReports(const Zstring& databasePath)
 {
     for (const Zchar* folderName : {Zstr("cache"), Zstr("pending")})
@@ -205,6 +227,7 @@ void deleteKeptReports(const Zstring& databasePath)
         }
         catch (FileError&) {} //best effort: another process may be deleting the same files right now
 }
+#endif
 
 
 #if defined ZEN_MAC
@@ -338,7 +361,11 @@ const CrashReportBuildInfo& zen::getCrashReportBuildInfo()
         .dsn         = ZEN_CRASH_REPORT_DSN,
         .environment = ZEN_CRASH_REPORT_ENVIRONMENT,
         .gitSha      = ZEN_CRASH_REPORT_GIT_SHA,
+#if defined ZEN_WIN
+        .handlerFileName = "crashpad_handler.exe",
+#else
         .handlerFileName = "crashpad_handler", //here, not in the app: a default build mentions no crash handler at all
+#endif
     };
     return info;
 }
