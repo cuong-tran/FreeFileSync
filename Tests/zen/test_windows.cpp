@@ -1794,6 +1794,17 @@ SANDBOX_TEST_CASE(windowsVolumeName)
     CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), folderPath);
     CHECK(::DefineDosDeviceW(DDD_REMOVE_DEFINITION, substDrive.c_str(), nullptr));
 
+    //a drive that can't be read: may be the right one. A network drive isn't asked
+    for (const auto& [device, isLocal] : {std::pair<const wchar_t*, bool>{L"\\Device\\zen no such device", true}, std::pair<const wchar_t*, bool>{L"\\Device\\Mup\\zen-no-such-server\\share", false}})
+    {
+        CHECK(::DefineDosDeviceW(DDD_RAW_TARGET_PATH, substDrive.c_str(), device));
+        CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), isLocal ? Zstring("?:\\[Zen & Test 1]\\a\\b") : folderPath);
+        if (isLocal)
+            CHECK(contains(getUnresolvedPathError("[Zen & Test 1]\\a\\b"), L"The name of the volume " + substDrive + L"\\ cannot be read"));
+        CHECK(::DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION, substDrive.c_str(), device));
+    }
+    CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), folderPath);
+
     {
         TestVolume volume2(testDir, 41, "ntfs", "zen & test 1"); //two with this name: an error, whichever comes first
         CHECK_EQUAL(getResolvedFilePath("[Zen & Test 1]\\a\\b"), Zstring("?:\\[Zen & Test 1]\\a\\b"));
@@ -1849,7 +1860,9 @@ TEST_CASE(windowsVolumeNameIncomplete)
         std::unique_lock dummy(fake->lock);
         ++fake->drives[rootPath].questions;
         const int device = fake->drives[rootPath].device;
-        fake->changed.wait(dummy, [&] { return fake->finished || (fake->drives[rootPath].device == device && !fake->drives[rootPath].hangs); }); //removed: no answer at all
+        fake->changed.wait(dummy, [&] { return fake->finished || !fake->drives.contains(rootPath) || fake->drives[rootPath].device != device || !fake->drives[rootPath].hangs; });
+        if (!fake->drives.contains(rootPath) || fake->drives[rootPath].device != device) //removed
+            return ERROR_NO_SUCH_DEVICE;
         volumeName = fake->drives[rootPath].name;
         return fake->drives[rootPath].ec;
     }, timeLimit});
@@ -1916,13 +1929,34 @@ TEST_CASE(windowsVolumeNameIncomplete)
     change([](auto& drives) { drives[L"F:\\"].name = L"Other"; });
     CHECK_EQUAL(getResolvedFilePath(phrase), Zstring("E:\\mirror")); //no old answers
 
-    //...is removed instead: another volume may get its letter
-    change([](auto& drives) { drives[L"F:\\"] = {.name = L"Backup", .hangs = true, .device = 2}; });
+    //the drives change while a sleeping one is waking up: "event" happens while getVolumesByName() waits for F:
+    int device = 10;
+    auto resolveDuring = [&](const std::function<void(std::map<std::wstring, FakeDrive>& drives)>& event)
     {
-        std::thread removal([&] { std::this_thread::sleep_for(std::chrono::milliseconds(500)); change([](auto& drives) { drives[L"F:\\"] = {.name = L"Other", .device = 3}; }); });
-        CHECK_EQUAL(getResolvedFilePath(phrase), Zstring("E:\\mirror"));
-        removal.join();
-    }
+        change([&](auto& drives)
+        {
+            drives[L"F:\\"] = {.name = L"Backup", .hangs = true, .device = ++device};
+            drives.erase(L"H:\\");
+        });
+        std::thread t([&] { std::this_thread::sleep_for(std::chrono::milliseconds(500)); change(event); });
+        const Zstring path = getResolvedFilePath(phrase);
+        t.join();
+        return path;
+    };
+    //it comes back as another device, or another disk gets its letter: is asked, too
+    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"] = {.name = L"Backup", .device = ++device}; }), unresolved);
+    CHECK(contains(getUnresolvedPathError(phrase), L"Several volumes"));
+    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"] = {.name = L"Other",  .device = ++device}; }), Zstring("E:\\mirror"));
+    CHECK_EQUAL(questions(L"F:\\"), 1);
+    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"] = {.name = L"Backup", .hangs = true, .device = ++device}; }), unresolved);
+    //a new one
+    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"].name = L"Other"; drives[L"F:\\"].hangs = false; drives[L"H:\\"] = {.name = L"Backup", .device = ++device}; }), unresolved);
+    CHECK_EQUAL(questions(L"H:\\"), 1);
+    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"].name = L"Other"; drives[L"F:\\"].hangs = false; drives[L"H:\\"] = {.name = L"New",    .device = ++device}; }), Zstring("E:\\mirror"));
+    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"].name = L"Other"; drives[L"F:\\"].hangs = false; drives[L"H:\\"] = {.name = L"Backup", .hangs = true, .device = ++device}; }), unresolved);
+    //gone: maybe only for a moment
+    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives.erase(L"F:\\"); }), unresolved);
+    CHECK_EQUAL(getResolvedFilePath(phrase), Zstring("E:\\mirror"));
 
     //errors: "no disk in the drive" is an answer, all others are not
     for (const DWORD ec : {ERROR_NOT_READY, ERROR_NO_MEDIA_IN_DRIVE})

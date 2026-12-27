@@ -30,8 +30,8 @@ struct VolumesByName
     std::vector<std::pair<Zstring /*root path*/, std::wstring /*reason*/>> unknownDrives; //may have this name, too
 };
 /*  all local drives with this volume name (ignoring case); not network and CD drives
-    May block for slow USB sticks and idle HDDs, but not longer than some seconds. A drive that doesn't answer until then, or with an error, is one of
-    "unknownDrives": never take a single result for the right volume then, the other drive may be the one that is meant                   */
+    May block for slow USB sticks and idle HDDs, but not longer than some seconds. A drive that doesn't answer until then, answers with an error, or
+    goes away meanwhile is one of "unknownDrives": never take a single result for the right volume then, the other drive may be the one that is meant */
 VolumesByName getVolumesByName(const Zstring& volumeName);
 
 /*  For display: the name of this drive alone, maybe not the only one with it; asks no other drive
