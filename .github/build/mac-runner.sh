@@ -189,16 +189,23 @@ cmd_require_gui()
 # print it
 cacheSalt()
 {
-    local file="$CACHE_ROOT/.salt" tmp="$CACHE_ROOT/.tmp.salt.$$" salt
-    salt="$(cat "$file" 2>/dev/null || true)"
-    if ! [[ "$salt" =~ ^[0-9a-f]{64}$ ]]; then # none yet, or damaged: then the entries made with it are lost, that is all
-        salt="$(head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n')" || return 1
-        [[ "$salt" =~ ^[0-9a-f]{64}$ ]] || return 1
+    local file="$CACHE_ROOT/.salt" tmp salt
+    if ! readSalt "$file" > /dev/null; then # none yet, or damaged: then the entries made with it are lost, that is all
         mkdir -p "$CACHE_ROOT" || return 1
-        if ! { rm -f "$tmp" && ( umask 077 && echo "$salt" > "$tmp" ) && mv -f "$tmp" "$file"; }; then rm -f "$tmp" || true; return 1; fi
+        tmp="$(mktemp "$CACHE_ROOT/.tmp.salt.XXXXXX")" || return 1 # (mode 0600)
+        salt="$(head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n')" || salt=""
+        # a link, not a move: it fails if another process has made the file meanwhile, and then that one's salt is used by both
+        if ! echo "$salt" > "$tmp" || ! readSalt "$tmp" > /dev/null; then rm -f "$tmp"; return 1; fi
+        # only a damaged file is removed, never one that has just appeared: that is another process's valid salt. (What remains: two
+        # processes that find the same damaged file at the same moment may end with different salts, which costs one more miss)
+        [ ! -e "$file" ] || readSalt "$file" > /dev/null || rm -f "$file"
+        ln "$tmp" "$file" 2>/dev/null || true
+        rm -f "$tmp"
     fi
-    echo "$salt"
+    chmod 600 "$file" || return 1 # also a file that was there with looser permissions
+    readSalt "$file"
 }
+readSalt() { local salt; salt="$(cat "$1" 2>/dev/null)" && [[ "$salt" =~ ^[0-9a-f]{64}$ ]] && echo "$salt"; } # <file>: 1 if there is no valid salt in it
 
 # cacheEntry <key>: the entry's folder, "<key>.<hash of the checkout's resolved folder>"; 1 if there is no hash, never a name
 # without one. The libraries contain the absolute path they were built for (wx-config, *.pc, *.la), so an entry is of no use to a
@@ -730,6 +737,29 @@ x"
     entryD="$(entryOf "$ws1" "key d")"
     check 0 "cache: same salt, same name"          test "$(entryOf "$ws1" "key d")" = "$entryD"
     check 1 "cache: another salt, another name"    test "$(FFS_CI_CACHE="$base/other cache"; CACHE_ROOT="$FFS_CI_CACHE"; basename "$(entryOf "$ws1" "key d")")" = "$(basename "$entryD")"
+    chmod 644 "$CACHE_ROOT/.salt"
+    check 0 "cache: salt with looser permissions still used" test "$(entryOf "$ws1" "key d")" = "$entryD"
+    check 0 "cache: ... and made private again"    test "$(ls -l "$CACHE_ROOT/.salt" | cut -c1-10)" = "-rw-------"
+    saltCase() # <cache folder> <content of its .salt>: the entry's name is made with a new, valid and private salt that stays
+    (
+        CACHE_ROOT="$1"
+        mkdir -p "$CACHE_ROOT"; printf '%s' "$2" > "$CACHE_ROOT/.salt"
+        first="$(entryOf "$ws1" "key d")" && [ "$(entryOf "$ws1" "key d")" = "$first" ] &&
+            readSalt "$CACHE_ROOT/.salt" > /dev/null && [ "$(cat "$CACHE_ROOT/.salt")" != "$2" ] &&
+            [ "$(ls -l "$CACHE_ROOT/.salt" | cut -c1-10)" = "-rw-------" ] && ! ls "$CACHE_ROOT"/.tmp.* > /dev/null 2>&1
+    )
+    check 0 "cache: empty salt replaced"           saltCase "$base/salt empty" ""
+    check 0 "cache: damaged salt replaced"         saltCase "$base/salt damaged" "0123456789abcdef"
+    parallelSalt() # processes that need the salt of a new cache at the same time all get the same one
+    (
+        for round in 1 2 3 4 5; do
+            CACHE_ROOT="$base/salt parallel $round"
+            for n in 1 2 3 4 5 6 7 8; do entryOf "$ws1" "key d" > "$base/parallel.$n" & done
+            wait
+            [ "$(cat "$base"/parallel.* | wc -l | tr -d ' ')" = 8 ] && [ "$(sort -u "$base"/parallel.*)" = "$(entryOf "$ws1" "key d")" ] || return 1
+        done
+    )
+    check 0 "cache: one salt for parallel first uses" parallelSalt
     if [ "$uid" -ne 0 ]; then
         entryB="$(cacheEntry "key b")"
         echo y > "$entryB/data/unreadable"; chmod 000 "$entryB/data/unreadable"

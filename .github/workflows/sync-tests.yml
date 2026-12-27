@@ -82,8 +82,9 @@ jobs:
             stdlib: ''
             arch: x86_64
     #macOS entries: the owner's self-hosted Mac for trusted events (push, manual run, pull request from this repository) unless the
-    #repository variable MACOS_RUNNER is "hosted"; GitHub's macos-15 (matrix.runner) for pull requests from forks. See
-    #"Self-hosted macOS runner" in CONTRIBUTING.md
+    #repository variable MACOS_RUNNER is "hosted"; GitHub's macos-15 (matrix.runner) for pull requests from forks. This only routes
+    #honest forks: a fork's pull request runs the workflow files of the fork, which may say anything here. The real barrier is the
+    #repository's approval setting for outside contributors. See "Self-hosted macOS runner" ("Trust rule") in CONTRIBUTING.md
     runs-on: ${{ matrix.platform == 'macos' && ((vars.MACOS_RUNNER != 'hosted' && !inputs.hosted && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'))) && fromJSON('["self-hosted","macOS"]') || matrix.runner) || matrix.runner }}
     timeout-minutes: 90
     defaults:
