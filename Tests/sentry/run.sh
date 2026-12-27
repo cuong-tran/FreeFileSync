@@ -29,6 +29,8 @@
 #   FFS_EXE, RTS_EXE         binary names in the bin folder (default FreeFileSync_<arch>, RealTimeSync_<arch>)
 #   WAIT_SECONDS             longest wait for an upload (default 60); waits poll, they don't sleep for fixed times
 #   SCREENSHOT_DIR           keep the screenshots of (h) and (o) there
+#   SENTRY_TEST_FAILURE_DIR  keep a failed scenario's files there: the apps' output and, for (h) and (o), a screenshot and the
+#                            X window list and tree taken where the GUI driving gave up
 #   SENTRY_TEST_NO_CRASH_CAPTURE=<reason>  skip the scenarios that need a real crash captured ((a), (c) setting, (f)), printing the
 #                            reason: for environments where Crashpad catches no crashes, e.g. x86_64 apps under Rosetta 2
 # Build first, e.g.: FFS_SENTRY=1 SENTRY_DSN=http://testkey@127.0.0.1:38917/1 SENTRY_ENVIRONMENT=ci .github/build/build-free-file-sync.sh
@@ -143,7 +145,17 @@ fi
 
 FAILED=()
 pass() { echo "== ok: $1"; }
-fail() { echo "== FAILED: $1" >&2; FAILED+=("$1"); }
+fail() { echo "== FAILED: $1" >&2; FAILED+=("$1"); keep_failure "${1%%:*}"; }
+# keep_failure <name>: copy the scenario's output, screenshots and window dumps to SENTRY_TEST_FAILURE_DIR
+keep_failure()
+{
+    [ -n "${SENTRY_TEST_FAILURE_DIR:-}" ] || return 0
+    local to="$SENTRY_TEST_FAILURE_DIR/$1" f
+    mkdir -p "$to"
+    for f in "$WORK/$1"/*.{log,txt,png,xml} "$(cfg_dir "$WORK/$1/home")/GlobalSettings.xml"; do
+        [ ! -f "$f" ] || cp "$f" "$to/" || true
+    done
+}
 
 # start_server <name>: fake endpoint for one scenario; its requests go to $WORK/<name>/received
 start_server()
@@ -176,11 +188,12 @@ new_home()
 }
 
 # run_app <name> <binary> <env assignments...>: start the app under Xvfb; return once it has exited by itself, or once
-# "$STOP_WHEN <name>" is true (default: a request arrived; the app is stopped then, with SIGTERM or $STOP_SIGNAL), WAIT_SECONDS
-# at most. Output: $WORK/<name>/app.log, exit code: $WORK/<name>/exit.
-# STOP_SIGNAL=KILL where what the test checks is on disk or has arrived when STOP_WHEN fires: the apps' SIGTERM handler
-# (upstream's, application.cpp) is not async-signal-safe, and a SIGTERM while the app is still starting up can crash it
-# (seen on GitHub's runners: SIGILL, SIGKILL), which makes a crash report of its own; SIGKILL makes none.
+# "$STOP_WHEN <name>" is true (default: a request arrived; the app is stopped then), WAIT_SECONDS at most.
+# Output: $WORK/<name>/app.log, exit code: $WORK/<name>/exit.
+# The app is stopped with SIGKILL, never SIGTERM: STOP_WHEN fires while the app is still starting up, and the apps' SIGTERM
+# handler (upstream's, application.cpp) is not async-signal-safe: it can crash there, which makes a crash report of its own (a dump
+# "kept" or a request too many), or deadlock. SIGKILL makes none. So STOP_WHEN must wait for everything the scenario checks: on
+# disk or arrived, nothing that a clean exit would still write.
 # A crashed app's crashpad_handler keeps running to upload the report; cleanup() and wait_handler_done() end it.
 run_app()
 {
@@ -204,21 +217,17 @@ run_app()
         sleep 0.1
     done
     if [ ! -f "$WORK/$name/exit" ]; then
-        # still running: SIGTERM normally ends FreeFileSync and RealTimeSync right away (their shutdown handler), then xvfb-run
-        # ends. That handler isn't async-signal-safe (upstream says so) and can deadlock, rarely: SIGKILL after 10 s.
-        local pattern; pattern="$(sed 's/[][\\.*^$+?(){}|]/\\&/g' <<<"$bin")"
-        pkill -"${STOP_SIGNAL:-TERM}" -x -f -- "$pattern" 2>/dev/null || true
+        # still running (repeated: xvfb-run may not have started the app yet); xvfb-run ends after the app
         for (( i = 0; i < 100; ++i )); do
-            [ -f "$WORK/$name/exit" ] && break
+            kill_app "$bin"
             sleep 0.1
+            [ -f "$WORK/$name/exit" ] && break
         done
-        if [ ! -f "$WORK/$name/exit" ]; then
-            echo "note: $(basename "$bin") did not end on SIG${STOP_SIGNAL:-TERM} within 10 s, killed" >&2
-            pkill -KILL -x -f -- "$pattern" 2>/dev/null || true
-        fi
     fi
     wait "$pid" 2>/dev/null || true
 }
+# kill_app <binary>: SIGKILL to the running app (see run_app), not to its crashpad_handler
+kill_app() { pkill -KILL -x -f -- "$(sed 's/[][\\.*^$+?(){}|]/\\&/g' <<<"$1")" 2>/dev/null || true; }
 
 request_arrived() { [ -n "$(ls "$WORK/$1/received" 2>/dev/null)" ]; }
 
@@ -243,10 +252,26 @@ wait_for_request()
 
 # the report database of an app in a scenario, and what is kept there for a later consent (see crash_report_sentry.cpp)
 database() { echo "$(cfg_dir "$WORK/$1/home")/CrashReports/$2"; }
+consent_is() { [ "$(cat "$(database "$1" "$2")/user-consent" 2>/dev/null)" = "$3" ]; } # <name> <app> <0|1>
 kept_reports() # <name> <app>: number of envelopes and crash dumps kept for a later consent
 {
     local db; db="$(database "$1" "$2")"
     find "$db/cache" "$db/pending" -type f \( -name '*.envelope' -o -name '*.dmp' \) 2>/dev/null | wc -l
+}
+
+# No start on Linux may have an update check due: the main window would ask freefilesync.org, and once upstream has a newer
+# release than these sources the "... is available!" dialog opens over it and takes the keyboard input meant for it. So every
+# GlobalSettings.xml written here records a check made just now (as sync_test --write-global does for the Mac checks), which
+# found this version: without a version the main window claims that a newer one is available.
+LAST_CHECK="    <LastOnlineCheck>$(date +%s)</LastOnlineCheck>
+    <LastOnlineVersion>$VERSION</LastOnlineVersion>"
+
+# checked_only <file>: a GlobalSettings.xml with that update check and nothing else, for a start that would have no settings
+checked_only()
+{
+    mkdir -p "$(dirname "$1")"
+    printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<FreeFileSync XmlType="GLOBAL" XmlFormat="28">' \
+        "$LAST_CHECK" '</FreeFileSync>' > "$1"
 }
 
 # settings <name> <true|false>: GlobalSettings.xml with this answer to the first-start notice. RealTimeSync needs Language
@@ -258,7 +283,7 @@ settings()
     mkdir -p "$dir"
     printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<FreeFileSync XmlType="GLOBAL" XmlFormat="28">' \
         '    <Language Code="en_US"/>' '    <ColorTheme Appearance="Default"/>' \
-        "    <WelcomeDialogVersion>$VERSION</WelcomeDialogVersion>" \
+        "$LAST_CHECK" "    <WelcomeDialogVersion>$VERSION</WelcomeDialogVersion>" \
         "    <CrashReports Enabled=\"$2\"/>" '</FreeFileSync>' > "$dir/GlobalSettings.xml"
     [ "${#RUN_AS[@]}" -eq 0 ] || chown -R nobody: "$WORK/$1"
 }
@@ -363,8 +388,10 @@ for app in FreeFileSync RealTimeSync; do
     sleep 1 # the handler is gone, but let a request that is already in flight land
     rc="$(cat "$WORK/$name/exit" 2>/dev/null || echo none)"
     expectRc=1 # the crash handler discards the crash and ends the process with EXIT_FAILURE
+    crashDumps=""
     if [ "$OS" = Darwin ]; then
         expectRc=139 # SIGSEGV
+        crashDumps="$(dump_count "$name" "$app")" # without a dump, no_dumps would be true before the next start did anything
         no_dumps() { [ "$(dump_count "$1" "$app")" -eq 0 ]; }
         STOP_WHEN=no_dumps run_app "$name" "$bin" # the next start, still "don't send": deletes the dump
         wait_handler_done "$name"
@@ -374,6 +401,9 @@ for app in FreeFileSync RealTimeSync; do
     if [ "$rc" != "$expectRc" ]; then
         show_logs "$name"
         fail "$name: the app did not crash, or its crash was not discarded (exit code $rc, expected $expectRc)"
+    elif [ "$crashDumps" = 0 ]; then
+        show_logs "$name"
+        fail "$name: the crash while turned off left no dump to test with"
     elif [ "$dumps" -ne 0 ]; then
         show_logs "$name"
         fail "$name: turned off, but a crash dump was kept ($dumps)"
@@ -395,7 +425,8 @@ if [ "$OS" = Darwin ]; then
     wait_handler_done "$name"
     crashDumps="$(dump_count "$name" FreeFileSync)"
     settings "$name" true
-    period_over() { [ "$(dump_count "$1" FreeFileSync)" -eq 0 ] && [ ! -e "$(database "$1" FreeFileSync)/revoked-period" ]; }
+    # ...and "send" applied: the consent is recorded after uploads were enabled, else nothing could arrive anyway
+    period_over() { [ "$(dump_count "$1" FreeFileSync)" -eq 0 ] && [ ! -e "$(database "$1" FreeFileSync)/revoked-period" ] && consent_is "$1" FreeFileSync 1; }
     STOP_WHEN=period_over run_app "$name" "$FFS"
     wait_handler_done "$name"
     sleep 2 # an upload, if one had been started, lands now
@@ -404,6 +435,8 @@ if [ "$OS" = Darwin ]; then
         show_logs "$name"; fail "$name: the crash while turned off left no dump to test with"
     elif [ -n "$(ls "$WORK/$name/received")" ]; then
         fail "$name: a report of the revoked period arrived after \"send\": $(ls "$WORK/$name/received")"
+    elif ! consent_is "$name" FreeFileSync 1; then
+        show_logs "$name"; fail "$name: \"send\" was not applied"
     elif [ "$reports" -ne 0 ] || [ -e "$(database "$name" FreeFileSync)/revoked-period" ]; then
         show_logs "$name"; fail "$name: after \"send\": $reports reports left, or the revoked period still marked"
     else
@@ -422,7 +455,10 @@ start_check()
     if [ "$OS" = Darwin ]; then
         WAIT_SECONDS=30 "$ROOT/.github/build/check-mac-app-starts.sh" "${1%/Contents/MacOS/*}" '^FreeFileSync [0-9.]+ ' "$WORK/$2.png"
     else
-        WAIT_SECONDS=30 "$ROOT/.github/build/check-app-starts.sh" "$1" '^FreeFileSync [0-9.]+ '
+        # the check's HOME is empty: XDG_CONFIG_HOME, which the app prefers, gives it a config folder of the scenario's own
+        checked_only "$WORK/$2/home/.config/FreeFileSync/GlobalSettings.xml"
+        [ "${#RUN_AS[@]}" -eq 0 ] || chown -R nobody: "$WORK/$2"
+        XDG_CONFIG_HOME="$WORK/$2/home/.config" WAIT_SECONDS=30 "$ROOT/.github/build/check-app-starts.sh" "$1" '^FreeFileSync [0-9.]+ '
     fi
 }
 if FFS_NO_CRASH_REPORT=1 FFS_TEST_CRASH=segv start_check "$FFS" "$name" > "$WORK/$name/check.log" 2>&1 &&
@@ -441,9 +477,12 @@ kept_test() # <name> <answer: true|false>
     local name="$1" answer="$2"
     start_server "$name"
     new_home "$name" >/dev/null
+    if [ "$OS" != Darwin ]; then # no answer to the notice stored, as without a file
+        checked_only "$(cfg_dir "$WORK/$name/home")/GlobalSettings.xml"
+        [ "${#RUN_AS[@]}" -eq 0 ] || chown -R nobody: "$WORK/$name"
+    fi
     has_kept_envelope() { [ -n "$(find "$(database "$1" FreeFileSync)/cache" -name '*.envelope' 2>/dev/null)" ]; }
-    # (stopped with SIGKILL: the envelope is on disk then; see run_app)
-    STOP_SIGNAL=KILL STOP_WHEN=has_kept_envelope run_app "$name" "$FFS" FFS_TEST_CRASH=internal-error
+    STOP_WHEN=has_kept_envelope run_app "$name" "$FFS" FFS_TEST_CRASH=internal-error
     cp "$WORK/$name/app.log" "$WORK/$name/app-first-run.log" 2>/dev/null || true # for show_logs: the run before the crash
     echo "internal-error run: $(cat "$WORK/$name/exit" 2>/dev/null)" > "$WORK/$name/exits"
     run_app "$name" "$FFS" FFS_TEST_CRASH=segv
@@ -482,7 +521,7 @@ run_app_bg_until_requests() # <name> <count>
 {
     local name="$1" count="$2"
     enough_requests() { local f=("$WORK/$1/received"/*/request.json); [ -e "${f[0]}" ] && [ "${#f[@]}" -ge "$count" ]; }
-    STOP_SIGNAL=KILL STOP_WHEN=enough_requests run_app "$name" "$FFS" # (SIGKILL: the requests have arrived; see run_app)
+    STOP_WHEN=enough_requests run_app "$name" "$FFS"
     echo "send run: $(cat "$WORK/$name/exit" 2>/dev/null)" >> "$WORK/$name/exits"
     if wait_for_request "$name" "$count"; then
         local kinds; kinds="$(cd "$WORK/$name/received" && ls | sed 's/^[0-9]*-//' | sort | tr '\n' ' ')"
@@ -519,7 +558,26 @@ poll()
     done
     return 1
 }
-consent_is() { [ "$(cat "$(database "$1" "$2")/user-consent" 2>/dev/null)" = "$3" ]; } # <name> <app> <0|1>
+
+# x_dump <tag>: for the scripts of in_x: what is on the X screen, as $OUT/<tag>.png and $OUT/<tag>.txt (also in x.log)
+cat > "$WORK/x_dump.sh" <<'EOF'
+x_dump()
+{
+    import -window root "$OUT/$1.png" 2>/dev/null
+    {
+        echo "focused window: $(xdotool getwindowfocus 2>&1) $(xdotool getwindowfocus getwindowname 2>&1)"
+        local w
+        for w in $(xdotool search --onlyvisible --name '' 2>/dev/null); do
+            echo "== visible window $w: $(xdotool getwindowname "$w" 2>/dev/null)"
+            xprop -id "$w" WM_CLASS WM_TRANSIENT_FOR _NET_WM_WINDOW_TYPE _NET_WM_STATE 2>&1
+        done
+        xwininfo -root -tree 2>&1
+    } > "$OUT/$1.txt"
+    echo "visible window titles ($1):"
+    grep '^== visible window' "$OUT/$1.txt"
+}
+EOF
+chmod 644 "$WORK/x_dump.sh"
 
 # in_x <name> <script>: run a bash script as the app's user under its own Xvfb, with the scenario's HOME (for GUI driving)
 in_x()
@@ -527,7 +585,7 @@ in_x()
     local name="$1" script="$2" home="$WORK/$1/home"
     [ "${#RUN_AS[@]}" -eq 0 ] || chown nobody: "$script"
     "${RUN_AS[@]}" env -i PATH="$PATH" HOME="$home" XDG_CONFIG_HOME="$home/.config" LANG=C.UTF-8 NO_AT_BRIDGE=1 \
-        FFS="$FFS" OUT="$WORK/$name" xvfb-run -a -s "-screen 0 1280x1024x24" bash "$script" > "$WORK/$name/x.log" 2>&1 || true
+        FFS="$FFS" OUT="$WORK/$name" XDUMP="$WORK/x_dump.sh" xvfb-run -a -s "-screen 0 1280x1024x24" bash "$script" > "$WORK/$name/x.log" 2>&1 || true
 }
 keep_screenshot() { [ -z "${SCREENSHOT_DIR:-}" ] || { mkdir -p "$SCREENSHOT_DIR"; cp "$1" "$SCREENSHOT_DIR/"; }; }
 
@@ -547,7 +605,7 @@ if poll "$WAIT_SECONDS" consent_is "$name" RealTimeSync 1; then
 else
     show_logs "$name"; fail "$name: RealTimeSync did not apply the stored \"send\" at start"
 fi
-pkill -TERM -x -f -- "$(sed 's/[][\\.*^$+?(){}|]/\\&/g' <<<"$RTS")" 2>/dev/null || true
+kill_app "$RTS" # the answers it applied are on disk
 wait "$rtsRun" 2>/dev/null || true
 wait_handler_done "$name"
 [ -z "$(ls "$WORK/$name/received")" ] || fail "$name: a report arrived: $(ls "$WORK/$name/received")"
@@ -563,19 +621,20 @@ start_server "$name"
 new_home "$name" >/dev/null
 mkdir -p "$WORK/$name/home/.config/FreeFileSync"
 printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<FreeFileSync XmlType="GLOBAL" XmlFormat="28">' \
-    '    <WelcomeDialogVersion>'"$VERSION"'</WelcomeDialogVersion>' '</FreeFileSync>' > "$WORK/$name/home/.config/FreeFileSync/GlobalSettings.xml"
+    "$LAST_CHECK" "    <WelcomeDialogVersion>$VERSION</WelcomeDialogVersion>" '</FreeFileSync>' > "$WORK/$name/home/.config/FreeFileSync/GlobalSettings.xml"
 [ "${#RUN_AS[@]}" -eq 0 ] || chown -R nobody: "$WORK/$name"
 cat > "$WORK/$name/drive.sh" <<'EOF'
 # A: first start without an answer => the notice; answer "don't send": focus the checkbox (shift+Tab), untick it, close
 "$FFS" > "$OUT/a.log" 2>&1 &
 a=$!
 for i in $(seq 1 300); do w=$(xdotool search --onlyvisible --name '^Crash reports$' 2>/dev/null | head -n 1); [ -n "$w" ] && break; sleep 0.1; done
-[ -n "$w" ] || { echo "no notice"; kill $a; exit 0; }
+[ -n "$w" ] || { . "$XDUMP"; x_dump no-notice; echo "no notice"; kill $a; exit 0; }
 xdotool windowactivate --sync "$w" 2>/dev/null; xdotool windowfocus --sync "$w"; sleep 0.5
 xdotool key --window "$w" shift+Tab; sleep 0.2; xdotool key --window "$w" space; sleep 0.2
 import -window root "$OUT/notice.png" 2>/dev/null
 xdotool key --window "$w" Return
 for i in $(seq 1 100); do grep -q 'CrashReports Enabled="false"' "$HOME/.config/FreeFileSync/GlobalSettings.xml" && break; sleep 0.1; done
+grep -q 'CrashReports Enabled="false"' "$HOME/.config/FreeFileSync/GlobalSettings.xml" || { . "$XDUMP"; x_dump answer-not-stored; }
 cp "$HOME/.config/FreeFileSync/GlobalSettings.xml" "$OUT/settings-after-answer.xml"
 kill -0 $a 2>/dev/null && echo "A still running after the answer"
 # B: started now, crashes
@@ -594,11 +653,13 @@ if grep -q 'CrashReports Enabled="false"' "$WORK/$name/settings-after-answer.xml
 else
     fail "$name: answer in a running FreeFileSync not stored at once, or the second process sent a report: $(ls "$WORK/$name/received" | tr '\n' ' ')"
 fi
-# ...and a process without an answer of its own (another, missing GlobalSettings.xml) next to a recorded "send"
+# ...and a process without an answer of its own (another GlobalSettings.xml) next to a recorded "send"
 settings "$name" true
 send_recorded() { consent_is "$1" FreeFileSync 1; }
 STOP_WHEN=send_recorded run_app "$name" "$FFS" # applies "send": the shared database records it
 if consent_is "$name" FreeFileSync 1; then
+    checked_only "$WORK/$name/other/GlobalSettings.xml"
+    [ "${#RUN_AS[@]}" -eq 0 ] || chown -R nobody: "$WORK/$name"
     cat > "$WORK/$name/drive2.sh" <<'EOF'
 FFS_TEST_CRASH=segv "$FFS" "$OUT/other/GlobalSettings.xml" > "$OUT/c.log" 2>&1; echo "C exit $?"
 FFS_TEST_CRASH=internal-error timeout 5 "$FFS" "$OUT/other/GlobalSettings.xml" > "$OUT/d.log" 2>&1; echo "D exit $?"
@@ -626,6 +687,7 @@ for i in $(seq 1 300); do w=$(xdotool search --onlyvisible --name '^FreeFileSync
 sleep 2; xdotool windowactivate --sync "$w" 2>/dev/null; xdotool windowfocus --sync "$w"; sleep 0.5
 xdotool key --window "$w" alt+t; sleep 0.5
 for i in $(seq 1 20); do o=$(xdotool search --onlyvisible --name '^Options$' 2>/dev/null | head -n 1); [ -n "$o" ] && break; xdotool key o; sleep 0.5; done
+[ -n "$o" ] || { . "$XDUMP"; x_dump no-options-dialog; }
 sleep 1; [ -n "$o" ] && import -window root "$OUT/options.png" 2>/dev/null && echo "options shown"
 kill $a; wait $a
 EOF
@@ -634,6 +696,7 @@ if grep -q 'options shown' "$WORK/$name/x.log"; then
     keep_screenshot "$WORK/$name/options.png"
     pass "$name: options dialog screenshot${SCREENSHOT_DIR:+ in $SCREENSHOT_DIR}"
 else
+    cat "$WORK/$name/x.log" >&2
     fail "$name: could not open the options dialog"
 fi
 
@@ -643,7 +706,7 @@ name=o-options-no-answer
 new_home "$name" >/dev/null
 mkdir -p "$WORK/$name/home/.config/FreeFileSync"
 printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<FreeFileSync XmlType="GLOBAL" XmlFormat="28">' \
-    '    <WelcomeDialogVersion>'"$VERSION"'</WelcomeDialogVersion>' '</FreeFileSync>' > "$WORK/$name/home/.config/FreeFileSync/GlobalSettings.xml"
+    "$LAST_CHECK" "    <WelcomeDialogVersion>$VERSION</WelcomeDialogVersion>" '</FreeFileSync>' > "$WORK/$name/home/.config/FreeFileSync/GlobalSettings.xml"
 [ "${#RUN_AS[@]}" -eq 0 ] || chown -R nobody: "$WORK/$name"
 cat > "$WORK/$name/drive.sh" <<'EOF'
 FFS_NO_CRASH_REPORT=1 "$FFS" > "$OUT/a.log" 2>&1 &
@@ -652,12 +715,12 @@ for i in $(seq 1 300); do w=$(xdotool search --onlyvisible --name '^FreeFileSync
 sleep 2; xdotool windowactivate --sync "$w" 2>/dev/null; xdotool windowfocus --sync "$w"; sleep 0.5
 xdotool key --window "$w" alt+t; sleep 0.5
 for i in $(seq 1 20); do o=$(xdotool search --onlyvisible --name '^Options$' 2>/dev/null | head -n 1); [ -n "$o" ] && break; xdotool key o; sleep 0.5; done
-[ -n "$o" ] || { echo "no options dialog"; kill $a; exit 0; }
+[ -n "$o" ] || { . "$XDUMP"; x_dump no-options-dialog; echo "no options dialog"; kill $a; exit 0; }
 sleep 1; import -window root "$OUT/options-no-answer.png" 2>/dev/null
 xdotool key --window "$o" Return; sleep 1
 xdotool windowfocus --sync "$w"; xdotool key --window "$w" alt+f; sleep 0.5; xdotool key x # File > Exit
 for i in $(seq 1 100); do kill -0 $a 2>/dev/null || break; sleep 0.1; done
-if kill -0 $a 2>/dev/null; then kill $a; else echo "exited normally"; fi
+if kill -0 $a 2>/dev/null; then . "$XDUMP"; x_dump no-exit; kill $a; else echo "exited normally"; fi
 EOF
 in_x "$name" "$WORK/$name/drive.sh"
 cfgFile="$WORK/$name/home/.config/FreeFileSync/GlobalSettings.xml"
