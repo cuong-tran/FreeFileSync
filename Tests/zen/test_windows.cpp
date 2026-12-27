@@ -1665,12 +1665,16 @@ TEST_CASE(windowsOpenItem)
         ::ShellExecuteExW(&execInfo);
     };
     //the test sees a started program, and the shell does start the wrong one
+    const auto startTime = std::chrono::steady_clock::now();
     openWithDefaultApp(appendPath(rootPath, "Photos.exe")); //throw FileError
-    CHECK(programStarted(10'000));
+    CHECK(programStarted(60'000)); //a new program: may be checked for viruses first
+    const int startMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count());
+    std::cout << "   program started after " << startMs << " ms" << std::endl;
+    const int waitMs = std::max(5000, 2 * startMs); //long enough to see that no program is started
     for (const char* name : {"Photos", "report"})
     {
         openByPath(appendPath(rootPath, name));
-        const bool started = programStarted(5000);
+        const bool started = programStarted(waitMs);
         std::cout << "   by path, \"" << name << "\": " << (started ? "the program next to it was started" : "no program started") << std::endl;
         if (std::string(name) == "Photos")
             CHECK(started);
@@ -1694,10 +1698,10 @@ TEST_CASE(windowsOpenItem)
         openWithDefaultApp(appendPath(rootPath, name)); //throw FileError
     };
     CHECK_NO_THROW(openByItemId("Photos")); //throw FileError
-    CHECK(!programStarted(5000));
+    CHECK(!programStarted(waitMs));
     try { openByItemId("report"); /*throw FileError*/ } //no program for files without extension: an error, or Windows asks
     catch (const FileError& e) { std::cout << "   " << utfTo<std::string>(e.toString()) << std::endl; }
-    CHECK(!programStarted(5000));
+    CHECK(!programStarted(waitMs));
 }
 
 
