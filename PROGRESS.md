@@ -538,3 +538,23 @@ Result of the step so far: `FreeFileSync_x64.exe` and `RealTimeSync_x64.exe` lin
 | D1 | Third review (the reviewer compiled the check and ran about 100 templates): accepted are a quoted interpreter path with forward slashes and a blank, a word starting with `/` taken for an option (`mintty /bin/bash -lc`), `powershell/c -File`, variables only cmd.exe knows (`%CMDCMDLINE%`, `%__APPDIR__%`, `%x:~1,20%`), and `start "" %local_paths%` with several items | important, security | fixed in `e9c866b`: the reviewer's harness refuses every listed template (and all 128 of the test's refused list) and accepts the manual's examples, the defaults and the near-misses; sync tests on windows-2025 1,814 checks |
 | D2 | Third review: nits: the run-time command isn't mapped until restart; RealTimeSync reports a refused template only at the first change; an error from the shell after 2 s is lost; opening several items can block 2 s each | nit | fixed in `e9c866b` except the two limits of the shell thread (an error after 2 s is lost, several items can block 2 s each) |
 | E1 | Fourth review (narrow check of `e9c866b`): no blocker. Nits: `getProgramName()` strips only `.exe`/`.com` (`pwsh-preview.cmd -c …` accepted); folder names in `/` paths cause false refusals (the manual's own PowerShell `-File` alternative written with forward slashes; `robocopy %local_path% D:\env /mir`); `MANUAL.md` should limit "unchanged" to programs with usual argument parsing and mention the refused `%VAR:…%`, `%CMDCMDLINE%`, `%__APPDIR__%`; the invisible-session errors no longer name the config file; `start "" /D` at a drive root is tested only as text | nit | open: first commit of step 5b |
+
+### M4 step 5b ([#30](https://github.com/cuong-tran/FreeFileSync/pull/30), Opus reviewer, high effort)
+
+First review at `e32410d1` (2026-12-27): 2 important findings, 9 nits; the full text with the coordinator's decision per item is in the notes folder (`m4-step5b-review1.md`).
+
+| # | Finding | Severity | Outcome |
+|---|---|---|---|
+| 1 | `0417f04e` made the refusal of interpreters depend on the position in the command and on the parent folder: `if exist C:\x C:\Windows\System32\WindowsPowerShell\v1.0\powershell -Command Remove-Item %item_path%` is accepted (a regression from `dev`; the one-argument guarantee is not affected) | important | with the Windows engineer: unambiguous interpreters are refused wherever they stand; only plausible folder names keep an exemption |
+| 2 | A drive that does not answer within 10 s is left out of the volume list, so `[Backup]\mirror` can resolve to the wrong one of two volumes of that name | important | with the Windows engineer: an unanswered drive makes the list incomplete and the phrase unresolved |
+| 3 | The volume query runs on the GUI thread for every folder field and keystroke, and once a second in RealTimeSync: a hanging drive freezes the window | nit | to fix |
+| 4 | A misspelled `%csidl_...%` macro in a command reaches cmd.exe as text | nit | to fix |
+| 5 | `windowsSafelyRemove` waits longer than the removal time limit, so it cannot fail on a missing notification | nit | to fix |
+| 6 | RealTimeSync still looks at the watched folder every second during a removal request | nit | the engineer decides |
+| 7 | Launcher: if its own path cannot be read, the exe is looked up relative to the current directory | nit | to fix |
+| 8 | The dropdown offers `?:\[Backup]\folder` as an alias for an unresolved path | nit | to fix |
+| 9 | `check-windows-apps.sh` may remove its folders while the launcher still runs | nit | to fix |
+| 10 | `package-windows.sh` checks only five resources | nit | to fix |
+| 11 | `launcher.cpp` includes `windows.h` itself | nit | accepted (no app code, built with `winTargetFlags`); noted in `CLAUDE.md` |
+
+For the owner's list of checks on hardware: "Eject" in File Explorer for a real USB stick with a watched folder.
