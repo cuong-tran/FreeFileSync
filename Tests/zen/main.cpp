@@ -154,7 +154,7 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
             if (std::error_code ecLink; !it->is_symlink(ecLink))
                 fs::permissions(it->path(), fs::perms::owner_all, fs::perm_options::add, ec);
         ec.clear();
-        fs::remove_all(testPathLong, ec);
+        removeAllForCleanup(testPathLong, ec);
         if (ec)
             reportFailure(tc.name, 0, "cannot remove test folder: " + ec.message());
 
