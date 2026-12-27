@@ -2022,6 +2022,12 @@ void MainDialog::openExternalApplication(const Zstring& commandLinePhrase, bool 
                                          const std::vector<FileSystemObject*>& selectionL,
                                          const std::vector<FileSystemObject*>& selectionR)
 {
+#if defined ZEN_WIN //may have been changed since the settings were read
+    if (const Zstring cmdLineMapped = mapDefaultCommand(commandLinePhrase);
+        cmdLineMapped != commandLinePhrase)
+        return openExternalApplication(cmdLineMapped, leftSide, selectionL, selectionR);
+#endif
+
     //do not open more than one Explorer instance!
     if (commandLinePhrase == extCommandFileManager.cmdLine)
         if (selectionL.size() + selectionR.size() > 1)
@@ -2152,11 +2158,10 @@ void MainDialog::openExternalApplication(const Zstring& commandLinePhrase, bool 
                 return values;
             };
 
-            const Zstring cmdLineMapped = mapDefaultCommand(commandLinePhrase); //may have been changed since the settings were read
             for (const ItemPathInfo& pathInfo : pathInfos)
-                if (cmdLineMapped == extCommandOpenDefault.cmdLine)
+                if (commandLinePhrase == extCommandOpenDefault.cmdLine)
                     openWithDefaultApp(pathInfo.localPath); //throw FileError
-                else if (cmdLineMapped == extCommandFileManager.cmdLine)
+                else if (commandLinePhrase == extCommandFileManager.cmdLine)
                     showInFileManager(pathInfo.localPath); //throw FileError
                 else
                     try

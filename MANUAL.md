@@ -154,13 +154,19 @@ Append `2` (e.g. `%local_path2%`) to refer to the item on the other side, or `s`
 - **Quick Look on macOS:** `qlmanage -p %local_path%`
 - **Pass all selected files to a script:** `C:\my-script.cmd %local_paths%`
 
-In the Windows build of this repository, names of files are quoted automatically, so put the macros into the command without quotation marks of your own. A macro is refused inside quotation marks with other text (`"--file=%item_path%"`), and in every command that also contains a program which reads its command line as a command once more, because a file named `a&b.txt` or `$(b).txt` could then run `b`: `cmd`, `call`, `for`, PowerShell, `wscript`, `cscript`, `mshta`, `forfiles`, `runas`, `wt`, `bash`, `wsl`, `ssh` and the like. Alternatives:
+In the Windows build of this repository, names of files are quoted automatically, so put the macros into the command without quotation marks of your own. This also applies to post-sync commands and to RealTimeSync's `%change_path%`.
 
-- **A batch script:** `C:\my-script.cmd %item_path%`, without `call` or `cmd /c`. In the script, read the name as `"%~1"`, always in quotation marks.
+**What you can rely on:** the program that your command starts gets the name as exactly one argument, unchanged, and no part of the name runs as a command, even if a file is named `a&b.txt` or `%PATH%.txt`. A batch file gets it as `%1`; write `"%~1"` to pass it on to another program.
+
+**What you can't rely on:** some programs take an argument for code, for example `cmd /c`, `powershell -Command`, `bash -c` or `python -c`. A file named `$(b).txt` could then run `b`. FreeFileSync refuses a command with a macro if it finds a program of this kind anywhere in it as a word of its own (`cmd`, `call`, `for`, PowerShell, `wscript`, `cscript`, `mshta`, `forfiles`, `runas`, `wt`, `bash`, `wsl`, `ssh` and others), or a macro inside quotation marks with other text (`"--file=%item_path%"`). It knows only the common ones: if you pass the name of a file to `python -c`, `perl -e` or a tool's own `--exec` option, you have to make sure yourself that this is safe.
+
+Safe alternatives:
+
+- **A batch script:** `C:\my-script.cmd %item_path%`, without `call` or `cmd /c`. In the script, always write the name as `"%~1"`, never as `%~1` without quotation marks.
 - **A PowerShell script:** `powershell -File C:\my-script.ps1 %item_path%`. Only `-File` works, not `-Command`; options such as `-NoProfile` and `-ExecutionPolicy Bypass` go before it.
-- **`start`:** only with a program and its extension (`start "" notepad.exe %item_path%`), not with a script.
+- **`start`:** only with a title and a program with its extension (`start "" notepad.exe %item_path%`), not with a script.
 
-FreeFileSync can't recognize every program that runs a text as code, such as `python -c`, `perl -e` or a tool's own `--exec` option: never pass the name of a file to one of these in such a place.
+A harmless command can be refused, too, if it contains one of these words: `echo backup for %change_path%` because of `for`. Use another word (`echo backup of %change_path%`) or put the command into a script.
 
 ## Macros
 

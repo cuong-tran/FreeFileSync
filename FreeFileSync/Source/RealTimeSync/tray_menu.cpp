@@ -227,6 +227,23 @@ private:
 }
 
 
+#if defined ZEN_WIN
+void rts::checkMonitorConfig(const FfsRealConfig& config) //throw FileError
+{
+    if (std::all_of(config.directories.begin(), config.directories.end(), [](const Zstring& str) { return trimCpy(str).empty(); }))
+        throw FileError(_("A folder input field is empty."));
+
+    const Zstring cmdLine = trimCpy(config.commandline);
+    if (cmdLine.empty())
+        throw FileError(replaceCpy(_("Command %x failed."), L"%x", fmtPath(cmdLine)));
+
+    //a command that is refused: not only when the first change is detected
+    try { fff::expandCommandTemplate(cmdLine, {{Zstr("%change_path%"), {Zstr("C:\\folder")}}, {Zstr("%change_action%"), {Zstr("create")}}}); /*throw SysError*/ }
+    catch (const SysError& e) { throw FileError(replaceCpy(_("Command %x failed."), L"%x", fmtPath(cmdLine)), e.toString()); }
+}
+#endif
+
+
 rts::CancelReason rts::runFolderMonitor(const FfsRealConfig& config, const wxString& jobname)
 {
     std::vector<Zstring> dirNamesNonFmt = config.directories;
@@ -246,6 +263,15 @@ rts::CancelReason rts::runFolderMonitor(const FfsRealConfig& config, const wxStr
         return CancelReason::requestGui;
     }
 
+
+#if defined ZEN_WIN
+    try { checkMonitorConfig(config); /*throw FileError*/ }
+    catch (const FileError& e)
+    {
+        showNotificationDialog(nullptr, DialogInfoType::error, PopupDialogCfg().setDetailInstructions(e.toString()));
+        return CancelReason::requestGui;
+    }
+#endif
 
     TrayIconHolder trayIcon(jobname);
 

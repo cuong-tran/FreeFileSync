@@ -92,17 +92,17 @@ Zstring zen::escapeCommandArg(const Zstring& arg) //throw SysError
         and in ZIP archives. Characters that a program may see as a quotation mark are refused, too: checkAnsiBestFit().
 
         Not covered:
-        - quotes around the result: they end its quoted state, and & in the name becomes a command. FreeFileSync removes quotes that enclose
-          exactly one macro ("%item_path%"), but not others, e.g. "--file=%item_path%" (main_dlg.cpp; to be refused with M4 step 5)
+        - quotes around the result: they end its quoted state, and & in the name becomes a command => expandCommandTemplate()
+          (FreeFileSync/Source/command_template_win.h) refuses a macro inside of other quotes
         - batch files that parse their arguments again on their own: "call other.cmd %*" expands % and doubles ^ once more, so such names
           arrive changed or the call does nothing (cmd.exe doesn't run a CALL with & or | outside of quotes, and ignores < and >)
-        - batch files that put an argument into a command of their own: %~1 without quotes, "%~1" (each % taken out ends its quotes),
-          set x=%1, cmd /c ... %*, delayed expansion: a name with & or ! can still become a command there
+        - batch files that use an argument without quotes (echo %~1, set x=%~1), or in a command line that is parsed again (cmd /c ... %*), or
+          with delayed expansion: a name with & or ! can still become a command there. "%~1" is fine
         - line breaks and NUL, which end a command for cmd.exe: refused by consoleExecute()                                         */
     checkAnsiBestFit(arg); //throw SysError; includes " itself
 
-    //nothing to protect: only characters known to have no meaning for cmd.exe (quotes never hurt)
-    if (!arg.empty() && std::all_of(arg.begin(), arg.end(), [](const char c) { return isAsciiAlpha(c) || isDigit(c) || contains("\\:._-", c); }))
+    //nothing to protect: only characters known to have no meaning for cmd.exe (quotes never hurt). Not "C:\\": a batch file's "%~1" would end with \"
+    if (!arg.empty() && !endsWith(arg, '\\') && std::all_of(arg.begin(), arg.end(), [](const char c) { return isAsciiAlpha(c) || isDigit(c) || contains("\\:._-", c); }))
         return arg;
 
     Zstring output = Zstr("\"");
