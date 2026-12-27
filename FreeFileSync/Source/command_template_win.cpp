@@ -123,57 +123,86 @@ const char* const commandInterpreters[]
 const char* const linuxLaunchers[] {"ubuntu", "kali", "opensuse", "opensuse-leap", "opensuse-tumbleweed", "sles", "suse-linux-enterprise", "fedora", "fedoraremix", "almalinux", "oraclelinux"}; //also with a version: ubuntu2404.exe
 
 
+const char* const programExtensions[] {".exe", ".com", ".cmd", ".bat"};
+
 Zstring getProgramName(Zstring name) //without extension
 {
     trim(name, TrimSide::right, [](Zchar c) { return c == Zstr('.') || c == Zstr('\'') || c == Zstr('`') || c == Zstr(' '); });
-    for (const char* ext : {".exe", ".com"})
+    for (const char* ext : programExtensions)
         if (endsWithAsciiNoCase(name, ext))
             return Zstring(name.begin(), name.end() - 4);
     return name;
 }
 
 
-//"C:\Windows\System32\CMD.exe", "@cmd", "cmd/c", "'cmd": "cmd"
-std::optional<Zstring> getCommandInterpreter(Zstring word) //no value if it is none
+std::optional<Zstring> findInterpreter(const Zstring& programFileName)
+{
+    const Zstring name = getProgramName(programFileName);
+    for (const Zstring interpreter : commandInterpreters)
+        if (equalAsciiNoCase(name, interpreter))
+            return interpreter;
+
+    for (const Zstring launcher : linuxLaunchers)
+        if (startsWithAsciiNoCase(name, launcher) &&
+            std::all_of(name.begin() + launcher.size(), name.end(), [](Zchar c) { return isDigit(c) || contains(".-_", c); }))
+            return launcher;
+
+    for (const Zstring shortName : {"powers~", "pwsh-p~"}) //8.3 names of the long ones
+        if (startsWithAsciiNoCase(name, shortName))
+            return name;
+    return std::nullopt;
+}
+
+
+/*  "cmd", "@cmd", "'cmd", "C:\Windows\System32\CMD.exe", "C:/Git/bin/bash", "/usr/bin/bash", "cmd/c", and in quotation marks: "cmd /c type"
+    A name alone counts wherever it stands. In a path, only what is a program: not the folders ("C:/bash/my.ps1"), and not "D:\env" as the argument
+    of another program                                                                                                                     */
+std::optional<Zstring> getCommandInterpreter(Zstring word, bool firstOfCommand) //no value if it is none
 {
     trim(word, TrimSide::left, [](Zchar c) { return c == Zstr('@') || c == Zstr('\'') || c == Zstr('`') || c == Zstr(' ') || c == Zstr('\t'); });
 
-    const bool isPath = std::any_of(word.begin() + (word.empty() ? 0 : 1), word.end(), [](Zchar c) { return c == Zstr('/') || c == Zstr('\\'); });
-    if (startsWith(word, Zstr('/')) && !isPath) //an option, unlike "/bin/bash"
-        return std::nullopt;
+    const bool unixPath = startsWith(word, Zstr('/'));
+    if (unixPath && std::none_of(word.begin() + 1, word.end(), [](Zchar c) { return c == Zstr('/') || c == Zstr('\\'); }))
+        return std::nullopt; //an option
 
-    auto find = [](const Zstring& component) -> std::optional<Zstring>
+    Zstring folder; //of the current name
+    for (size_t pos = 0; pos <= word.size();)
     {
-        const Zstring name = getProgramName(component);
-        for (const Zstring interpreter : commandInterpreters)
-            if (equalAsciiNoCase(name, interpreter))
-                return interpreter;
+        const size_t posEnd = std::find_if(word.begin() + pos, word.end(), [](Zchar c) { return contains("\\/ \t", c); }) - word.begin();
+        const Zstring name(word.c_str() + pos, posEnd - pos);
+        const Zchar next = posEnd < word.size() ? word[posEnd] : Zstr('\0');
 
-        for (const Zstring launcher : linuxLaunchers)
-            if (startsWithAsciiNoCase(name, launcher) &&
-                std::all_of(name.begin() + launcher.size(), name.end(), [](Zchar c) { return isDigit(c) || contains(".-_", c); }))
-                return launcher;
-
-        for (const Zstring shortName : {"powers~", "pwsh-p~"}) //8.3 names of the long ones
-            if (startsWithAsciiNoCase(name, shortName))
-                return name;
-        return std::nullopt;
-    };
-    Zstring name;
-    for (const Zchar c : word)
-        if (c == Zstr('\\')) //a folder
-            name.clear();
-        else if (c == Zstr('/') || c == Zstr(' ') || c == Zstr('\t')) //also "cmd /c type" in quotation marks, for a program that starts it
+        if (const std::optional<Zstring> interpreter = findInterpreter(name);
+            interpreter && next != Zstr('\\'))
         {
-            if (const std::optional<Zstring> interpreter = find(name))
+            const bool haveExtension = std::any_of(std::begin(programExtensions), std::end(programExtensions), [&](const char* ext) { return endsWithAsciiNoCase(name, ext); });
+            const bool isBareName    = pos == 0;
+            const bool inProgramFolder = [&]
+            {
+                for (const char* folderName : {"bin", "sbin", "System32", "SysWOW64", "Sysnative"})
+                    if (equalAsciiNoCase(folder, folderName))
+                        return true;
+                return false;
+            }();
+            if (haveExtension || inProgramFolder)
                 return interpreter;
-            name.clear();
-            if (c != Zstr('/') && !isPath) //the rest of a quoted text: only its first word may be a program
-                return std::nullopt;
+
+            if (next != Zstr('/')) //the end of the path, or a blank inside of quotation marks
+            {
+                if (isBareName || unixPath || (firstOfCommand && next == Zstr('\0')))
+                    return interpreter;
+            }
+            else if (isBareName) //"cmd/c", "bash/my.ps1"
+            {
+                const bool isShell = *interpreter == "cmd" || startsWith(*interpreter, "powershell") || startsWith(*interpreter, "pwsh");
+                if (firstOfCommand || isShell || std::none_of(word.begin() + posEnd, word.end(), [](Zchar c) { return c == Zstr('.') || c == Zstr('\\'); }))
+                    return interpreter;
+            }
         }
-        else
-            name += c;
-    return find(name);
+        folder = next == Zstr('\\') || next == Zstr('/') ? name : Zstring();
+        pos = posEnd + 1;
+    }
+    return std::nullopt;
 }
 
 
@@ -274,7 +303,9 @@ void checkSecondInterpreter(const Zstring& markedTemplate, const Zstring& macroN
     const std::vector<Word> words = getWords(markedTemplate);
     for (auto it = words.begin(); it != words.end(); ++it)
     {
-        if (const std::optional<Zstring> interpreter = getCommandInterpreter(it->text))
+        const bool firstOfCommand = it == words.begin() || it->isNewCommand() || contains(it->separators, Zstr('(')) || contains(it->separators, Zstr(')'));
+
+        if (const std::optional<Zstring> interpreter = getCommandInterpreter(it->text, firstOfCommand))
         {
             Zstring programName = getProgramName(afterLast(afterLast(it->text, Zstr('\\'), IfNotFoundReturn::all), Zstr('/'), IfNotFoundReturn::all));
             trim(programName, TrimSide::left, [](Zchar c) { return c == Zstr('@'); });

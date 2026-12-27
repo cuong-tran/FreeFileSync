@@ -54,6 +54,12 @@ int runTests(const std::vector<std::string>& argv) //arguments as UTF-8, argv[0]
         return 0;
     }
 
+    if (argc == 2 && argv[1] == "--print-cwd")
+    {
+        std::cout << fs::current_path().string() << '\n';
+        return 0;
+    }
+
     if (argc == 2 && argv[1] == "--copy-input") //the same, as the right side of a pipe
     {
         for (std::string line; std::getline(std::cin, line);)

@@ -635,6 +635,16 @@ TEST_CASE(syncWinCommandTemplates)
         }
     }
 
+    //the console of MANUAL.md, "Open a console in the folder": /D takes the folder, also a drive root and one with special characters
+    if (!wineLacks("start /D with quotation marks (Wine's start.exe)"))
+        for (const Zstring& folderPath : {Zstring("C:\\"), exeDir})
+        {
+            const auto& [exitCode, output] = consoleExecute(expandCommandTemplate("start \"\" /D %parent_path% /b /wait " + escapeCommandArg(exePath) + " --print-cwd", //throw SysError
+                                                                                  {{"%parent_path%", {folderPath}}}), 10'000 /*timeoutMs*/); //throw SysError, SysErrorTimeOut
+            CHECK_EQUAL(exitCode, 0);
+            CHECK_EQUAL(trimCpy(output), folderPath);
+        }
+
     //a batch file that passes its argument on, as %1 and as MANUAL.md shows it: "%~1"
     const Zstring batchPath = appendPath(exeDir, "pass on.cmd");
     makeFile(exeDir, "pass on.cmd", "@\"%~dp0print args.exe\" --print-args %1 \"%~1\"\r\n", t0);
@@ -723,6 +733,9 @@ TEST_CASE(syncWinCommandTemplates)
         "pwsh-preview -c %item_path%", "git-bash -c %item_path%", "fish -c %item_path%", "csh -c %item_path%", "tcsh -c %item_path%", "zsh -c %item_path%", "ubuntu run %item_path%",
         "ubuntu2404.exe run %item_path%", "debian run %item_path%", "kali run %item_path%", "opensuse-leap-15.6 run %item_path%", "adb shell %item_path%", "sudo tool %item_path%", "gsudo tool %item_path%",
         "mintty -e %item_path%", "env tool %item_path%", "busybox sh %item_path%", "conhost tool %item_path%", "psexec tool %item_path%", "psexec64.exe tool %item_path%",
+        "pwsh-preview.cmd -c %item_path%", "\"C:\\Program Files\\x\\pwsh-preview.cmd\" -c %item_path%", "ssh.bat x %item_path%",
+        "C:\\Git\\bash -c %item_path%", "C:/Git/bash -c %item_path%", "echo a & C:\\Git\\bash -c %item_path%", "if exist x C:\\Git\\usr\\bin\\bash -c %item_path%", //without extension
+        "if exist x cmd/c\"C:\\x.exe\" %item_path%", "tool.exe \"C:\\Git\\bin\\bash -c ls\" %item_path%", "tool.exe \"C:\\Windows\\cmd.exe /c type\" %item_path%", "robocopy %item_path% env /mir",
         "echo backup for %item_path%", //harmless, but refused as well: MANUAL.md
     };
     Macros macrosRef = macros;
@@ -779,6 +792,12 @@ TEST_CASE(syncWinCommandTemplates)
     checkAccepted("start \"\" \"C:\\my tools\\a.exe\" %item_path%",   "start \"\" \"C:\\my tools\\a.exe\" @@");
     checkAccepted("start \"title\" /wait /D \"C:\\my x\" a.exe %item_path%", "start \"title\" /wait /D \"C:\\my x\" a.exe @@");
     checkAccepted("start \"\" /max %item_path%",                 "start \"\" /max @@");
+    checkAccepted("robocopy %local_path% D:\\env /mir",          "robocopy @@ D:\\env /mir"); //a folder with the name of such a program
+    checkAccepted("robocopy %local_path% D:/bash/env /mir",      "robocopy @@ D:/bash/env /mir");
+    checkAccepted("robocopy %local_path% \"D:\\my cmd\\ssh\" /mir", "robocopy @@ \"D:\\my cmd\\ssh\" /mir");
+    checkAccepted("powershell -File C:/bash/env/my-script.ps1 %item_path%", "powershell -File C:/bash/env/my-script.ps1 @@");
+    checkAccepted("powershell -File bash/my-script.ps1 %item_path%", "powershell -File bash/my-script.ps1 @@");
+    checkAccepted("C:/cmd/ssh/tool.exe %item_path%",             "C:/cmd/ssh/tool.exe @@");
     checkAccepted("start \"\" /b tool.exe %local_paths%",        "start \"\" /b tool.exe @@ @@");
     checkAccepted("\"C:/Program Files/x/tool.exe\" /bin %item_path%", "\"C:/Program Files/x/tool.exe\" /bin @@");
     checkAccepted("7z.exe a C:\\ubuntu-24.04.iso.7z %item_path%", "7z.exe a C:\\ubuntu-24.04.iso.7z @@");
