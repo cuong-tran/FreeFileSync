@@ -1946,8 +1946,22 @@ TEST_CASE(windowsVolumeNameIncomplete)
     //it comes back as another device, or another disk gets its letter: is asked, too
     CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"] = {.name = L"Backup", .device = ++device}; }), unresolved);
     CHECK(contains(getUnresolvedPathError(phrase), L"Several volumes"));
-    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"] = {.name = L"Other",  .device = ++device}; }), Zstring("E:\\mirror"));
+    //another disk gets its letter: the one that was asked may still come back, with another letter
+    CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"] = {.name = L"Other",  .device = ++device}; }), unresolved);
     CHECK_EQUAL(questions(L"F:\\"), 1);
+    CHECK_EQUAL(getResolvedFilePath(phrase), Zstring("E:\\mirror")); //it hasn't
+    //...the same after it has answered, while another drive is still waking up
+    change([&](auto& drives) { drives[L"G:\\"] = {.hangs = true, .device = ++device}; drives[L"F:\\"] = {.name = L"Backup", .device = ++device}; });
+    {
+        std::thread t([&]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            change([&](auto& drives) { drives[L"F:\\"] = {.name = L"Other", .device = ++device}; drives[L"G:\\"].hangs = false; });
+        });
+        CHECK_EQUAL(getResolvedFilePath(phrase), unresolved);
+        t.join();
+        CHECK_EQUAL(getResolvedFilePath(phrase), Zstring("E:\\mirror"));
+    }
     CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"] = {.name = L"Backup", .hangs = true, .device = ++device}; }), unresolved);
     //a new one
     CHECK_EQUAL(resolveDuring([&](auto& drives) { drives[L"F:\\"].name = L"Other"; drives[L"F:\\"].hangs = false; drives[L"H:\\"] = {.name = L"Backup", .device = ++device}; }), unresolved);
@@ -1984,6 +1998,22 @@ TEST_CASE(windowsVolumeNameIncomplete)
         CHECK_EQUAL(path, unresolved);
         CHECK(duration < timeLimit / 2);
     }
+
+    //the name for a folder field: a hanging drive blocks the GUI once, not for each field
+    change([&](auto& drives) { drives[L"F:\\"] = {.name = L"Backup", .hangs = true, .device = ++device}; });
+    {
+        auto startTime = std::chrono::steady_clock::now();
+        CHECK(getVolumeName("F:\\").empty());
+        CHECK(std::chrono::steady_clock::now() - startTime >= std::chrono::milliseconds(400));
+
+        startTime = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20; ++i)
+            CHECK(getVolumeName("F:\\").empty());
+        CHECK(std::chrono::steady_clock::now() - startTime < std::chrono::milliseconds(300));
+        CHECK_EQUAL(questions(L"F:\\"), 1);
+    }
+    change([](auto& drives) { drives[L"F:\\"].hangs = false; });
+    CHECK_EQUAL(getVolumeName("E:\\"), Zstring("Backup"));
 
     //the unresolved path is no alias: it would stay unresolved when the volume is back
     CHECK(getPathPhraseAliases(unresolved) == std::vector<Zstring>{phrase});

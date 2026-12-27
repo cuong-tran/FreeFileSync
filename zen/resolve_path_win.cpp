@@ -160,7 +160,7 @@ struct Volume
     uint32_t ec = ERROR_SUCCESS;
     std::wstring name;
 };
-std::vector<Volume> getVolumes(const std::vector<impl::LocalDrive>& drives, std::chrono::steady_clock::time_point deadline)
+std::vector<Volume> getVolumes(const std::vector<impl::LocalDrive>& drives, std::chrono::milliseconds timeLimit /*since the start of each question*/, std::chrono::steady_clock::time_point deadline)
 {
     VolumeQueries& all = getVolumeQueries();
     std::unique_lock dummy(all.lock);
@@ -199,7 +199,7 @@ std::vector<Volume> getVolumes(const std::vector<impl::LocalDrive>& drives, std:
     std::vector<Volume> output;
     for (const auto& [drive, query] : queries)
     {
-        all.answered.wait_until(dummy, std::min(query->startTime + query->timeLimit, deadline), [&q = *query] { return q.done; });
+        all.answered.wait_until(dummy, std::min(query->startTime + std::min(query->timeLimit, timeLimit), deadline), [&q = *query] { return q.done; });
         output.push_back({drive, query->done, query->ec, query->volumeName});
     }
     return output;
@@ -271,7 +271,7 @@ VolumesByName zen::getVolumesByName(const Zstring& volumeName)
         if (drivesNew.empty() || std::chrono::steady_clock::now() >= deadline)
             break;
 
-        for (const Volume& volume : getVolumes(drivesNew, deadline))
+        for (const Volume& volume : getVolumes(drivesNew, api.timeLimit, deadline))
             volumes[volume.drive] = volume;
         drivesNow = api.getDrives();
     }
@@ -293,9 +293,9 @@ VolumesByName zen::getVolumesByName(const Zstring& volumeName)
             output.unknownDrives.emplace_back(rootPath, L"The name of the volume " + drive.rootPath + L" cannot be read: " +
                                               formatSystemError("GetVolumeInformation", static_cast<ErrorCode>(it->second.ec)));
     }
-    //gone, maybe only for a moment. If it stays away, the next try will succeed
+    //gone, maybe only for a moment, even if another disk has its letter now. If it stays away, the next try will succeed
     for (const auto& [drive, volume] : volumes)
-        if (std::none_of(drivesNow.begin(), drivesNow.end(), [&, &rootPath = drive.rootPath](const impl::LocalDrive& d) { return d.rootPath == rootPath; }))
+        if (std::find(drivesNow.begin(), drivesNow.end(), drive) == drivesNow.end())
             if (!volume.answered ||
                 (volume.ec == ERROR_SUCCESS ? equalNativePath(utfTo<Zstring>(volume.name), volumeName) : !isWithoutVolume(volume.ec)))
                 output.unknownDrives.emplace_back(utfTo<Zstring>(drive.rootPath), L"The drive " + drive.rootPath + L" has just been removed.");
@@ -305,12 +305,12 @@ VolumesByName zen::getVolumesByName(const Zstring& volumeName)
 
 Zstring zen::getVolumeName(const Zstring& rootPath)
 {
-    constexpr std::chrono::milliseconds TIME_LIMIT_DISPLAY(500); //called by the GUI thread
+    constexpr std::chrono::milliseconds TIME_LIMIT_DISPLAY(500); //called by the GUI thread, for each folder field
 
     std::vector<impl::LocalDrive> drives = getVolumeApi().getDrives();
     std::erase_if(drives, [&](const impl::LocalDrive& drive) { return !equalNativePath(utfTo<Zstring>(drive.rootPath), rootPath); });
 
-    for (const Volume& volume : getVolumes(drives, std::chrono::steady_clock::now() + TIME_LIMIT_DISPLAY))
+    for (const Volume& volume : getVolumes(drives, TIME_LIMIT_DISPLAY, std::chrono::steady_clock::now() + TIME_LIMIT_DISPLAY))
         if (volume.answered && volume.ec == ERROR_SUCCESS && !contains(volume.name, L']')) //couldn't be found again
             return utfTo<Zstring>(volume.name);
     return {};
