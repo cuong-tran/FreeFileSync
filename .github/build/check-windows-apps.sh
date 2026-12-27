@@ -175,6 +175,7 @@ wait "$realTimeSync" 2> /dev/null || true
 if [ -s "$work/post-sync.txt" ]; then echo "ok: the batch job ran"; else echo "::error::RealTimeSync did not run the batch job"; result=1; fi
 
 if find "$apps" "$PWD" -name INJECTED | grep .; then echo "::error::the name of a file was run as a command"; result=1; else echo "ok: the name was not run as a command"; fi
-rm -rf "$work" "$unpacked"
+# the batch job that RealTimeSync started may still be ending: Windows doesn't remove the file of a running program
+waitFor rm -rf "$work" "$unpacked" || echo "::warning::cannot remove $work or $unpacked"
 echo "== apps: $([ $result -eq 0 ] && echo ok || echo FAILED), $skipped checks skipped"
 exit $result

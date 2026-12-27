@@ -9,7 +9,7 @@
     - wait for it and return its exit code: Task Scheduler and batch files see the result of a batch job
     Nothing else, and no code of the apps. LAUNCHED_APP (makefile): the file name in the Bin folder                                      */
 #include <string>
-#include <windows.h>
+#include <windows.h> //not zen/win.h: no code of the apps here; the makefile sets the same target flags
 
 
 namespace
@@ -17,7 +17,7 @@ namespace
 constexpr int EXIT_CODE_LAUNCH_FAILED = 4; //FfsExitCode::exception
 
 
-std::wstring getOwnFolder() //with trailing backslash
+std::wstring getOwnFolder() //with trailing backslash; empty on error
 {
     std::wstring path(32'768, L'\0'); //the longest path there is
     path.resize(::GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
@@ -50,7 +50,11 @@ int showError(const std::wstring& msg)
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
-    const std::wstring exePath = getOwnFolder() + L"Bin\\" LAUNCHED_APP;
+    const std::wstring ownFolder = getOwnFolder();
+    if (ownFolder.empty()) //don't look for "Bin" in the current folder: anybody's program could be there
+        return showError(L"Cannot find the folder of this program.\n\nError code " + std::to_wstring(::GetLastError()));
+
+    const std::wstring exePath = ownFolder + L"Bin\\" LAUNCHED_APP;
     std::wstring cmdLine = L'"' + exePath + L'"' + getArguments();
 
     STARTUPINFOW startupInfo = {};

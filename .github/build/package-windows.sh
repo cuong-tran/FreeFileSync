@@ -30,9 +30,13 @@ rm -f "$stage"/Resources/Gtk3Styles*.css # Linux only
 sed 's/\r*$/\r/' "$root/License.txt" > "$stage/License.txt" # line breaks for Notepad of older Windows versions
 sed 's/\r*$/\r/' "$here/resources/third-party-licenses-windows.txt" > "$stage/ThirdPartyLicenses.txt"
 
-for file in cacert.pem Languages.zip Icons.zip Animal.dat bell.wav; do
+resources="$(git -C "$root" ls-files FreeFileSync/Build/Resources)" # all that upstream ships, and Animal.dat
+[ -n "$resources" ] || die "git ls-files knows no resources"
+while IFS= read -r file; do
+    file="${file#FreeFileSync/Build/Resources/}"
+    case "$file" in Gtk3Styles*.css) continue ;; esac # removed above
     [ -s "$stage/Resources/$file" ] || die "Resources/$file is missing"
-done
+done <<< "$resources"$'\nAnimal.dat'
 for exe in "$stage"/*.exe "$stage"/Bin/*.exe; do
     "$here/windows-report.sh" check-imports "$exe"
     # of our checkout; other paths are those of the machine that built llvm-mingw's own libraries
