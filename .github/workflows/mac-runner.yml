@@ -7,9 +7,10 @@
 #
 # try/<task>        any failing step fails the run.
 # try/<task>-red    the tests are expected to fail (a test written before the fix): every test step still runs and names its failing
-#                   tests, and the run is green only if at least one test step failed. A failure before that (tools, libraries, any
-#                   compile step, the static checks of the apps, no window server session) is not the expected red and fails the run; the test programs are
-#                   therefore compiled in steps of their own.
+#                   tests, and the run is green only if at least one zen, sync or ZIP test failed. Anything else that fails is not the
+#                   expected red and fails the run: tools, libraries, any compile step (the test programs are therefore compiled in
+#                   steps of their own), the static checks of the apps, no window server session, and a test step that fails without a
+#                   failing test (fixtures, full disk). Failing app starts or batch runs are reported, but are not enough for a red.
 # Delete a try/ branch after use.
 #
 # The same scripts and the same local library cache as macos-build.yml, zen-tests.yml, sync-tests.yml and zip-sync.yml; those stay the
@@ -174,23 +175,9 @@ jobs:
       - name: Check the apps
         if: ${{ !cancelled() && steps.apps.outcome == 'success' }}
         run: |
+          .github/build/check-mac-apps.sh bundles arm64
+          .github/build/check-mac-apps.sh no-crash-reporting arm64
           bin=FreeFileSync/Build/Bin/macos-arm64
-          target="$(sed -nE 's/^FFS_MACOS_DEPLOYMENT_TARGET=([0-9.]+).*/\1/p' .github/build/common.sh)"
-          for app in FreeFileSync RealTimeSync; do
-            exe="$bin/$app.app/Contents/MacOS/$app"
-            codesign --verify --strict --verbose=2 "$bin/$app.app"
-            plutil -lint "$bin/$app.app/Contents/Info.plist"
-            archs="$(lipo -archs "$exe")"
-            minos="$(otool -l "$exe" | awk '/LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" && !done { print $2; done = 1 }')"
-            echo "$app: $archs, macOS $minos+"
-            [ "$archs" = arm64 ] || { echo "::error::$app is built for $archs, not arm64 only"; exit 1; }
-            [ "$minos" = "$target" ] || { echo "::error::$app is built for macOS $minos, not $target"; exit 1; }
-            otool -L "$exe" > "$RUNNER_TEMP/otool.txt"
-            if nonSystem="$(tail -n +2 "$RUNNER_TEMP/otool.txt" | grep -vE '^\s+(/usr/lib/|/System/Library/)')"; then
-              echo "::error::$app links libraries outside the system:"; echo "$nonSystem"; exit 1
-            fi
-          done
-          Tests/sentry/run.sh --default-build "$bin"/{FreeFileSync.app/Contents/MacOS/FreeFileSync,RealTimeSync.app/Contents/MacOS/RealTimeSync}
           .github/build/mac-runner.sh check-binaries "$bin"/FreeFileSync.app/Contents/MacOS/* "$bin"/RealTimeSync.app/Contents/MacOS/*
 
       # the apps can't start without one (the owner logged out, the runner installed without access to the session). A step of its own, so
@@ -219,76 +206,58 @@ jobs:
         continue-on-error: ${{ env.EXPECT_RED == 'true' }}
         run: .github/build/run-test-step.sh "ZIP tests" "$RUNNER_TEMP/logs/zip-tests.txt" bash Tests/zip_afs/run.sh
 
-      # as in macos-build.yml: each app starts with a fresh HOME, shows its windows and ends on SIGTERM without crashing. No screenshot on
-      # this Mac (check-mac-app-starts.sh takes none; the .png argument is only the name it would have)
+      # the same checks as in macos-build.yml (no screenshots on this Mac)
       - name: Start the apps
         id: starts
         if: ${{ !cancelled() && steps.gui.outcome == 'success' && steps.apps.outcome == 'success' && steps.syncbuild.outcome == 'success' }}
         continue-on-error: ${{ env.EXPECT_RED == 'true' }}
-        run: |
-          bin=FreeFileSync/Build/Bin/macos-arm64
-          check() { .github/build/check-mac-app-starts.sh "$@"; }
-          EXPECT_WINDOWS=2 check "$bin/FreeFileSync.app" '^About' "$RUNNER_TEMP/none.png"
-          work="$RUNNER_TEMP/start-check"
-          mkdir -p "$work/left/sub" "$work/right"
-          echo "new" > "$work/left/new.txt"
-          echo "changed left" > "$work/left/sub/changed.txt"
-          echo "only right" > "$work/right/only-right.txt"
-          "$RUNNER_TEMP/sync-bin/sync_test" --write-gui "$work/job.ffs_gui" "$work/left" "$work/right"
-          "$RUNNER_TEMP/sync-bin/sync_test" --write-global "$work/GlobalSettings.xml"
-          EXPECT_WINDOWS=1 check "$bin/FreeFileSync.app" '(^| )FreeFileSync [0-9.]+' "$RUNNER_TEMP/none.png" "$work/job.ffs_gui" "$work/GlobalSettings.xml"
-          EXPECT_WINDOWS=1 check "$bin/RealTimeSync.app" '^RealTimeSync [0-9.]+' "$RUNNER_TEMP/none.png"
+        run: .github/build/check-mac-apps.sh starts arm64
 
-      # as in macos-build.yml: a mirror job must end with exit code 0 and leave the right folder equal to the left one
       - name: Batch run
         id: batch
         if: ${{ !cancelled() && steps.gui.outcome == 'success' && steps.apps.outcome == 'success' && steps.syncbuild.outcome == 'success' }}
         continue-on-error: ${{ env.EXPECT_RED == 'true' }}
-        run: |
-          work="$RUNNER_TEMP/batch"
-          mkdir -p "$work/left/sub dir" "$work/right" "$work/logs" "$work/home"
-          echo "a" > "$work/left/a.txt"
-          echo "b" > "$work/left/sub dir/b é.txt"
-          echo "deleted by mirror" > "$work/right/old.txt"
-          "$RUNNER_TEMP/sync-bin/sync_test" --write-batch "$work/job.ffs_batch" "$work/left" "$work/right" "$work/logs"
-          # by absolute path: mac-runner.sh cleanup finds a process that survives a cancelled run by its executable's path
-          HOME="$work/home" gtimeout 300 "$GITHUB_WORKSPACE/FreeFileSync/Build/Bin/macos-arm64/FreeFileSync.app/Contents/MacOS/FreeFileSync" "$work/job.ffs_batch" && rc=0 || rc=$?
-          [ "$rc" = 0 ] || { cat "$work"/logs/* 2>/dev/null || true; echo "batch run ended with exit code $rc"; exit 1; }
-          diff -r "$work/left" "$work/right"
-          echo "batch run: exit code 0, right folder equals left folder"
+        run: .github/build/check-mac-apps.sh batch arm64
 
       #------------------------------------------------------------------------------------------------ verdict, logs, cleanup
-      # job.status is "failure" only through steps without continue-on-error: on a -red branch, through a build step
+      # job.status is "failure" only through steps without continue-on-error: on a -red branch, through a build step. "true" after the
+      # outcome of a zen, sync or ZIP step: tests really failed (run-test-step.sh), not just the command
       - name: Result
         if: ${{ !cancelled() }}
         env:
           JOB_STATUS: ${{ job.status }}
           OUTCOMES: |
-            zen tests=${{ steps.zen.outcome }}
-            sync tests=${{ steps.sync.outcome }}
-            ZIP tests=${{ steps.zip.outcome }}
-            app starts=${{ steps.starts.outcome }}
-            batch run=${{ steps.batch.outcome }}
+            zen tests=${{ steps.zen.outcome }} ${{ steps.zen.outputs.tests-failed }}
+            sync tests=${{ steps.sync.outcome }} ${{ steps.sync.outputs.tests-failed }}
+            ZIP tests=${{ steps.zip.outcome }} ${{ steps.zip.outputs.tests-failed }}
+            app starts=${{ steps.starts.outcome }} app
+            batch run=${{ steps.batch.outcome }} app
         run: |
-          failed="" notRun=""
+          red="" broken="" apps="" notRun=""
           echo "| Test step | Result |" >> "$GITHUB_STEP_SUMMARY"; echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
-          while IFS='=' read -r name outcome; do
+          while IFS='=' read -r name result; do
             [ -n "$name" ] || continue
+            read -r outcome kind <<< "$result"
             echo "$name: $outcome"
             echo "| $name | $outcome |" >> "$GITHUB_STEP_SUMMARY"
-            case "$outcome" in (success) ;; (failure) failed="$failed${failed:+, }$name" ;; (*) notRun="$notRun${notRun:+, }$name" ;; esac
+            case "$outcome $kind" in
+              "success "*)    ;;
+              "failure true") red="$red${red:+, }$name" ;;
+              "failure app")  apps="$apps${apps:+, }$name" ;;
+              "failure "*)    broken="$broken${broken:+, }$name" ;;
+              *)              notRun="$notRun${notRun:+, }$name" ;;
+            esac
           done <<< "$OUTCOMES"
           say() { echo "$1"; { echo; echo "$1"; } >> "$GITHUB_STEP_SUMMARY"; }
+          notRed() { say "try/*-red: $1"; echo "::error::not the expected red: $1"; exit 1; }
           if [ "$EXPECT_RED" != true ]; then
-            say "failed: ${failed:-none}; not run: ${notRun:-none}"
-          elif [ "$JOB_STATUS" != success ] || [ -n "$notRun" ]; then
-            say "try/*-red: a step before the tests failed, which is not the expected red (not run: ${notRun:-none})"
-            echo "::error::a step before the tests failed: not the expected red"; exit 1
-          elif [ -z "$failed" ]; then
-            say "try/*-red: every test step passed, but at least one was expected to fail"
-            echo "::error::the branch name ends in -red, but no test failed"; exit 1
+            say "failing tests in: ${red:-none}; failed without a failing test: ${broken:-none}; failed app checks: ${apps:-none}; not run: ${notRun:-none}"
+          elif [ "$JOB_STATUS" != success ]; then notRed "a step before the tests failed (tests not run: ${notRun:-none})"
+          elif [ -n "$notRun" ]; then notRed "not run: $notRun"
+          elif [ -n "$broken" ]; then notRed "failed without a failing test: $broken"
+          elif [ -z "$red" ]; then notRed "no zen, sync or ZIP test failed (failed app checks: ${apps:-none})"
           else
-            say "try/*-red: red as expected ($failed)"
+            say "try/*-red: red as expected (failing tests in: $red; failed app checks: ${apps:-none})"
           fi
 
       # no home folder path or private name in the uploaded logs; the upload runs only after a successful scrub
