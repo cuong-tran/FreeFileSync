@@ -90,9 +90,8 @@ jobs:
       ARCH: ${{ matrix.arch }} #macOS only
       FFS_TARGET: ${{ matrix.platform == 'macos' && format('macos-{0}', matrix.arch) || 'linux' }}
       WX_FLAGS: -stdlib=libc++ #clang + libc++ entry: CXXFLAGS and LDFLAGS for its wxWidgets build (part of the linux-build.yml cache key)
-      CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 500M
-      SYNC_TEST_OBJ: ${{ github.workspace }}/.build/sync-test-obj
+      #no paths here: GitHub prints the job's env in the first step, before the names are masked (.github/build/check-workflows.py)
     steps:
       #self-hosted: the user, host and computer names are masked in the log before anything prints a path (actions/checkout
       #prints the work folder, which is in the home folder); a copy of mac-runner.sh's list, which can't run before the checkout
@@ -104,6 +103,12 @@ jobs:
                    "$(scutil --get ComputerName 2>/dev/null || true)" "$(scutil --get LocalHostName 2>/dev/null || true)"; do
             if [ "${#v}" -ge 3 ]; then echo "::add-mask::$v"; fi
           done
+      #self-hosted: a persistent ccache folder next to the checkout
+      - name: Folders
+        run: |
+          if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then ccacheDir="$RUNNER_WORKSPACE/ffs-ci-cache/ccache-sync-$ARCH"; else ccacheDir="$GITHUB_WORKSPACE/.ccache"; fi
+          echo "CCACHE_DIR=$ccacheDir" >> "$GITHUB_ENV"
+          echo "SYNC_TEST_OBJ=$GITHUB_WORKSPACE/.build/sync-test-obj" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
 
       #---------------------------------------------------------------- Linux
@@ -225,8 +230,8 @@ jobs:
 
       #---------------------------------------------------------------- both
       #compiler output across runs: make rebuilds every object of a fresh checkout (new time stamps), ccache makes that cheap.
-      #Self-hosted: a persistent ccache folder next to the checkout instead (ccache keeps it at CCACHE_MAXSIZE), used only if the
-      #owner has ccache installed
+      #Self-hosted: a persistent ccache folder instead (step "Folders"; ccache keeps it at CCACHE_MAXSIZE), used only if the owner
+      #has ccache installed
       - name: Restore ccache
         if: runner.environment == 'github-hosted'
         uses: actions/cache/restore@v4
@@ -238,9 +243,6 @@ jobs:
       - name: Build and run sync tests
         run: |
           start=$SECONDS
-          if [ "${{ runner.environment }}" = self-hosted ]; then #set here: the job's env (CCACHE_DIR) wins over $GITHUB_ENV
-            export CCACHE_DIR="$RUNNER_WORKSPACE/ffs-ci-cache/ccache-sync-$ARCH"
-          fi
           if command -v ccache >/dev/null; then
             ccache --zero-stats > /dev/null
             #ccache as a compiler wrapper: the makefile detects the compiler family through it ($(CXX) -dM -E)
