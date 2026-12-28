@@ -15,11 +15,13 @@
     - crash_report_sentry.cpp: sentry-native with its Crashpad backend ("make FFS_SENTRY=1 SENTRY_DSN=...")
     - crash_report_none.cpp:   empty implementation, the default: no reporting code at all
 
-    Only crashes (minidumps) and reportInternalError() are sent; never sync logs, file names or FileError texts shown to users.
+    Only crashes (minidumps) and reportInternalError() are sent; never sync logs or FileError texts shown to users.
     Uploads need consent: nothing leaves the machine before setCrashReportingConsent(CrashReportConsent::given). Reports made
     while the consent is unknown are kept and sent once it is given, or dropped once it is revoked.
     Texts (messages, breadcrumbs, exception values) are scrubbed of paths, user and host name (zen/crash_scrub.h); a minidump
-    can't be scrubbed on the client: it contains the paths of the loaded modules and the threads' stack memory.               */
+    can't be scrubbed on the client: it contains the paths of the loaded modules and the memory of the threads' stacks, which can hold
+    names of files and folders the program was working with, and with them the user name. Windows: the environment and the command
+    line are not part of it (a patch in .github/build/build-sentry-native.sh).                                                 */
 namespace zen
 {
 //values compiled in by the build (FFS_SENTRY=1), all empty in the empty implementation

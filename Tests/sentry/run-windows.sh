@@ -3,7 +3,8 @@
 # counterpart of run.sh, which is built on Xvfb, signals and a replaced HOME. The endpoint and the checks of the reports are the same.
 #
 #   (a) FFS_TEST_CRASH=segv (FreeFileSync), abort (RealTimeSync) and heap-corruption (FreeFileSync): a minidump upload arrives, with the expected
-#       release, environment and app, without user name, computer name or home folder
+#       release, environment and app, without user name, computer name or home folder in the event, and without the environment, the command line
+#       and the current folder in the dump (check_minidump.py)
 #   (a) FFS_TEST_CRASH=fast-fail: the one kind of crash that is not reported (see "Crash reporting" in CONTRIBUTING.md): nothing arrives, nothing is kept
 #   (b) FFS_TEST_CRASH=internal-error: an envelope arrives whose message has its paths scrubbed
 #   (c) "don't send" (both apps): a real crash, nothing arrives, no dump is kept; and with FFS_NO_CRASH_REPORT=1 there is no reporter at all

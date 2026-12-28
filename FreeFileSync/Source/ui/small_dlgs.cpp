@@ -2501,9 +2501,9 @@ bool fff::showCrashReportNotice(wxWindow* parent)
     showNotificationDialog(parent, DialogInfoType::info, PopupDialogCfg().
                            setTitle(_("Crash reports")).
                            setMainInstructions(_("When FreeFileSync crashes, this build sends a crash report to its developers.")).
-                           setDetailInstructions(_("A crash report contains the crash dump (the state of the program at the moment of the crash), "
-                                                   "the program version and the operating system version. "
-                                                   "No file lists, log files or synchronization settings are sent, and file paths are removed from error messages.") + L"\n\n" +
+                           setDetailInstructions(_("A crash report contains the program version, the operating system version and a crash dump: "
+                                                   "a part of the program's memory, which can include names of files and folders, and your user name. "
+                                                   "File lists, log files and synchronization settings are not attached, and file paths are removed from error messages.") + L"\n\n" +
                                                  _("You can change this later in the options.")).
                            setCheckBox(sendReports, _("&Send crash reports")));
     setCrashReportingConsent(sendReports ? CrashReportConsent::given : CrashReportConsent::revoked);
