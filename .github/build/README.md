@@ -73,7 +73,7 @@ The [macOS build workflow](../workflows/macos-build.yml) runs both on a `macos-1
 
 ## Windows
 
-The libraries for Windows x64 (milestone M4 of [docs/PORTING_PLAN.md](../../docs/PORTING_PLAN.md); the engine library, its tests and both apps build against them; there is no package yet) are cross-compiled on an x86_64 Linux host with the same scripts:
+The libraries for Windows x64 (milestone M4 of [docs/PORTING_PLAN.md](../../docs/PORTING_PLAN.md); the engine library, its tests and both apps build against them, and `package-windows.sh` packs the apps) are cross-compiled on an x86_64 Linux host with the same scripts:
 
 ```bash
 sudo apt-get install make cmake pkg-config perl patch curl xz-utils bzip2
