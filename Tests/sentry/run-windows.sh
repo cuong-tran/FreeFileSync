@@ -158,8 +158,8 @@ crash_test() # <name> <app> <FFS_TEST_CRASH> <exit code>
 crash_test a-segv  FreeFileSync segv  "$SEGV"
 crash_test a-abort RealTimeSync abort "$ABORT"
 if [ -n "$WINE" ]; then
-    skip "a-heap-corruption (Wine does not check its heaps)"
-    skip "a-fast-fail (Wine treats it like any other exception)"
+    skip "a-heap-corruption (up to Windows: whether it finds the corruption)"
+    skip "a-fast-fail (up to Windows: which crashes it hides from the program)"
 else
     crash_test a-heap-corruption FreeFileSync heap-corruption "$HEAP_CORRUPTION"
 

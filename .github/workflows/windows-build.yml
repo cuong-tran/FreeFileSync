@@ -10,7 +10,7 @@
 #   zen/ source for Windows, the engine library, both apps, the toolchain check program (.github/build/windows-check.cpp, all libraries
 #   linked statically) and the network check program (.github/build/windows-net-check.cpp: zen's sockets, HTTP and OpenSSL code).
 # - "Sentry build": sentry-native with Crashpad (.github/build/build-sentry-native.sh) and both apps with crash reporting (FFS_SENTRY=1) against a
-#   fake DSN; their package is checked by the "Apps" jobs like the default one, and is not for release.
+#   fake DSN; their package is checked by the "Apps" jobs like the default one, tested with Tests/sentry/run-windows.sh, and is not for release.
 # - "Wine": runs the check programs under Ubuntu's Wine (.github/build/run-windows-check.sh), including an HTTPS request whose
 #   certificate must verify against the Windows certificate store (Wine's comes from the host's CA certificates) and one to a
 #   local TLS server with a self-signed certificate, which must be refused.
