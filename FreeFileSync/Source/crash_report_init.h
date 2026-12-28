@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <zen/build_info.h>
 #include <zen/crash_report.h>
 #include <zen/file_access.h>
 #include <zen/file_path.h>
@@ -118,7 +119,7 @@ inline void applyCrashReportSetting(const char* appName, const std::optional<boo
     setCrashReportingConsent(getCrashReportConsent(setting));
 
     //CI (Tests/sentry/run.sh): FFS_TEST_CRASH=segv|abort|internal-error fails on purpose once the consent is set; never in
-    //a build for release (SENTRY_ENVIRONMENT=release)
+    //a build for release (SENTRY_ENVIRONMENT=release). Windows (run-windows.sh): also heap-corruption|fast-fail
     if (const char* testCrash = ::getenv("FFS_TEST_CRASH");
         testCrash && getCrashReportBuildInfo().environment != "release")
     {
@@ -129,6 +130,12 @@ inline void applyCrashReportSetting(const char* appName, const std::optional<boo
             triggerTestCrash(TestCrash::abort);
         else if (kind == "internal-error")
             triggerTestCrash(TestCrash::internalError);
+#if defined ZEN_WIN
+        else if (kind == "heap-corruption")
+            triggerTestCrash(TestCrash::heapCorruption);
+        else if (kind == "fast-fail")
+            triggerTestCrash(TestCrash::fastFail);
+#endif
         else
             std::cerr << '[' << appName << "] Unknown FFS_TEST_CRASH value: " << kind << '\n';
     }
@@ -176,7 +183,11 @@ inline void startCrashReportSettingWatch(const Zstring& globalCfgFilePath, const
     impl::crashReportWatchThread() = std::make_unique<InterruptibleThread>([globalCfgFilePath, appliedSetting, interval]
     {
         setCurrentThreadName(Zstr("Crash report setting"));
+#if defined ZEN_WIN
+        const std::filesystem::path path(toWinApiPath(globalCfgFilePath)); //UTF-16, and with "\\?\" for more than 260 characters
+#else
         const std::filesystem::path path(utfTo<std::string>(globalCfgFilePath));
+#endif
         auto fileStamp = [&]
         {
             std::error_code ec;

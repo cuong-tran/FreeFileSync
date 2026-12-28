@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Checks both Windows apps (CI), on Windows (Git Bash) or under Wine: each one starts, shows its main window without an error popup and ends
 # cleanly (windows-start-check.exe), and FreeFileSync mirrors a folder in batch mode. Screenshots go into <screenshot folder>.
+# A package with crash reporting (Bin/crashpad_handler.exe): also that a crash leaves a dump for the time when the user has answered, and with
+# the answer "don't send" none, and that nothing is written to the registry. Nothing is sent: Tests/sentry has the tests with an endpoint.
 # Usage: check-windows-apps.sh <folder> <screenshot folder> [runner...]     e.g. "check-windows-apps.sh apps shots wine"
 #   <folder> holds the package (FreeFileSync-<version>-windows-x86_64.zip, package-windows.sh), which is unpacked into a folder with blanks and
 #   non-ASCII characters, and windows-start-check.exe and sync_test.exe, whose --write-... options write the settings (Tests/sync/main.cpp): the first-start dialogs are
@@ -22,6 +24,10 @@ else # Git Bash on Windows has none
 fi
 install="$unpacked/FreeFileSync"
 [ -x "$install/Bin/FreeFileSync_x64.exe" ] || chmod +x "$install"/*.exe "$install"/Bin/*.exe
+if [ -f "$install/Bin/crashpad_handler.exe" ] && [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
+    # its apps would revoke the user's consent to crash reports and delete the kept ones, from the first start on
+    echo "error: a package with crash reporting is only checked on machines of GitHub" >&2; exit 2
+fi
 echo "== package: $(basename "${zips[0]}"), $(find "$install" -type f | wc -l | tr -d ' ') files, $(du -sh "$install" | cut -f1)"
 
 work="$apps/work & more" # ...and with such a one for the data
@@ -173,6 +179,23 @@ waitFor postSyncCount 1 || true # 10 s of idle time first, RealTimeSync's defaul
 kill "$realTimeSync" || true
 wait "$realTimeSync" 2> /dev/null || true
 if [ -s "$work/post-sync.txt" ]; then echo "ok: the batch job ran"; else echo "::error::RealTimeSync did not run the batch job"; result=1; fi
+
+if [ -f "$install/Bin/crashpad_handler.exe" ]; then
+    if [ ${#runner[@]} -gt 0 ]; then appData="$(echo "${WINEPREFIX:-$HOME/.wine}"/drive_c/users/*/AppData/Roaming/FreeFileSync)"; else appData="$(cygpath "$APPDATA")/FreeFileSync"; fi
+    dumps() { find "$appData/CrashReports/FreeFileSync/reports" -name '*.dmp' 2> /dev/null | wc -l | tr -d ' '; }
+    dumpCountIs() { [ "$(dumps)" -eq "$1" ]; }
+    # crash <settings> <segv or abort>: a batch job that crashes on purpose. Wine returns 0 for a program that another one (the handler) ended
+    crash() { local exitCode=0; FFS_TEST_CRASH="$2" run "$install/Bin/FreeFileSync_x64.exe" "$(native "$work")\\mirror.ffs_batch" "$(native "$work")\\$1" 2> "$work/crash.txt" || exitCode=$?; echo "   $2: exit code $exitCode"; [ "$exitCode" -ne 0 ] || [ ${#runner[@]} -gt 0 ]; }
+    failed() { echo "::error::$1; dumps: $(dumps)"; sed 's/^/   stderr: /' "$work/crash.txt"; ls -lR "$appData/CrashReports" | head -40; result=1; }
+    rm -rf "$appData/CrashReports"
+    echo "== crash reporting: crashes before the user has answered are kept"
+    run "$apps/sync_test.exe" --write-global-unanswered "$(native "$work")\\unanswered.xml"
+    if crash unanswered.xml segv && waitFor dumpCountIs 1 && crash unanswered.xml abort && waitFor dumpCountIs 2; then echo "ok: two dumps"; else failed "a crash left no dump"; fi
+    echo "== crash reporting: with \"don't send\" the kept ones are deleted, and a crash leaves none"
+    if crash GlobalSettings.xml segv && sleep 3 && dumpCountIs 0; then echo "ok: no dump"; else failed "there are dumps after \"don't send\""; fi
+    if run reg query 'HKCU\Software\Microsoft\Windows\Windows Error Reporting\RuntimeExceptionHelperModules' 2> /dev/null | grep -i crashpad; then echo "::error::Crashpad registered a module in the registry"; result=1
+    else echo "ok: nothing in the registry"; fi
+fi
 
 if find "$apps" "$PWD" -name INJECTED | grep .; then echo "::error::the name of a file was run as a command"; result=1; else echo "ok: the name was not run as a command"; fi
 # the batch job that RealTimeSync started may still be ending: Windows doesn't remove the file of a running program

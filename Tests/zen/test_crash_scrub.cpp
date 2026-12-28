@@ -35,6 +35,14 @@ TEST_CASE(crashScrubWindowsPaths)
     CHECK_EQUAL(scrubPaths("\\\\fileserver\\share\\data.db failed"), std::string("<path>.db failed"));
     CHECK_EQUAL(scrubPaths("\\\\?\\C:\\very\\long\\path"), std::string("<path>"));
     CHECK_EQUAL(scrubPaths("\\\\?\\UNC\\server\\share"), std::string("<path>"));
+    //without a drive, and the kernel's paths
+    CHECK_EQUAL(scrubPaths("open \\Users\\Jane\\x failed"), std::string("open <path> failed"));
+    CHECK_EQUAL(scrubPaths("\\??\\C:\\Users\\John"), std::string("<path>"));
+    CHECK_EQUAL(scrubPaths("in \\Device\\HarddiskVolume3\\Users\\jane\\x.txt."), std::string("in <path>.txt."));
+    CHECK_EQUAL(scrubPaths("error:\\Users\\Jane"), std::string("error:<path>"));
+    CHECK_EQUAL(scrubPaths("\\secret.txt is missing"), std::string("<path>.txt is missing"));
+    CHECK_EQUAL(scrubPaths("\\Jane Doe\\x failed"), std::string("<path> failed"));
+    CHECK_EQUAL(scrubPaths("\"\\Jane van Doe\\x\" failed"), std::string("\"<path>\" failed"));
 }
 
 
@@ -59,6 +67,15 @@ TEST_CASE(crashScrubSensitiveWords)
     CHECK_EQUAL(scrubPaths("johnny and ajohn", words), std::string("johnny and ajohn")); //whole words only
     CHECK_EQUAL(scrubPaths("pc and me", {"pc", "me", ""}), std::string("pc and me"));   //too short to replace
     CHECK_EQUAL(scrubPaths("/home/john/x and john", words), std::string("<path> and <redacted>"));
+
+    //a name with a blank at the end of an unquoted path
+    const std::vector<std::string> blankWords{"Jane Doe", "PC"};
+    CHECK_EQUAL(scrubPaths("C:\\Users\\Jane Doe: denied", blankWords), std::string("<path>: denied"));
+    CHECK_EQUAL(scrubPaths("C:\\Users\\Jane Doe denied", blankWords), std::string("<path> denied"));
+    CHECK_EQUAL(scrubPaths("/Users/jane doe/x.txt denied", blankWords), std::string("<path>.txt denied"));
+    CHECK_EQUAL(scrubPaths("\"C:\\Users\\Jane Doe\\a b.txt\" of Jane Doe", blankWords), std::string("\"<path>.txt\" of <redacted>"));
+    //a name that is the start of a path phrase
+    CHECK_EQUAL(scrubPaths("gdrive:Jane and sftp:x", {"gdrive", "sftp"}), std::string("<path> and <path>"));
 }
 
 
@@ -75,6 +92,7 @@ TEST_CASE(crashScrubTextWithoutPaths)
              "URL-like but no scheme: example.com/path",
              "\xC3\xA9t\xC3\xA9 \xE2\x80\x9Cquoted\xE2\x80\x9D", //UTF-8
              "lone / slash and ~ tilde",
+             "escapes \\n and \\t, regex \\d+ or \\w, a lone \\ and back\\slash",
          })
         CHECK_EQUAL(scrubPaths(text), text);
 }
@@ -137,6 +155,11 @@ TEST_CASE(crashScrubLongInput)
     for (int i = 0; i < 200'000; ++i)
         words += "(a ";
     CHECK_EQUAL(scrubPaths(words), words);
+    std::string escapes;
+    for (int i = 0; i < 200'000; ++i)
+        escapes += "\\n ";
+    CHECK_EQUAL(scrubPaths(escapes), escapes);
+    CHECK_EQUAL(scrubPaths(std::string(500'000, '=') + "\\n"), std::string(500'000, '=') + "\\n");
     CHECK_EQUAL(scrubPaths("/" + std::string(1'000'000, 'a')), std::string("<path>"));
     std::string longPath = "\"";
     for (int i = 0; i < 100'000; ++i)

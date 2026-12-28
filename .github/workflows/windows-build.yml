@@ -9,6 +9,8 @@
 #   build machine, and uploads the build log with a manifest. Then the informational toolchain report, a compile of every
 #   zen/ source for Windows, the engine library, both apps, the toolchain check program (.github/build/windows-check.cpp, all libraries
 #   linked statically) and the network check program (.github/build/windows-net-check.cpp: zen's sockets, HTTP and OpenSSL code).
+# - "Sentry build": sentry-native with Crashpad (.github/build/build-sentry-native.sh) and both apps with crash reporting (FFS_SENTRY=1) against a
+#   fake DSN; their package is checked by the "Apps" jobs like the default one, tested with Tests/sentry/run-windows.sh, and is not for release.
 # - "Wine": runs the check programs under Ubuntu's Wine (.github/build/run-windows-check.sh), including an HTTPS request whose
 #   certificate must verify against the Windows certificate store (Wine's comes from the host's CA certificates) and one to a
 #   local TLS server with a self-signed certificate, which must be refused.
@@ -29,6 +31,7 @@ on:
       - "zen/**"
       - "Tests/zen/**"
       - "Tests/sync/**"
+      - "Tests/sentry/**"
       - "wx+/**"
       - "zenXml/**"
       - "libcurl/**"
@@ -50,6 +53,8 @@ jobs:
     name: Libraries (x86_64)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    outputs:
+      deps-key: ${{ steps.keys.outputs.deps }}
     defaults:
       run:
         shell: bash # pipefail, so that tee doesn't hide a failed build
@@ -257,6 +262,148 @@ jobs:
             windows-net-check.exe
           if-no-files-found: error
 
+  # crash reporting (FFS_SENTRY=1): sentry-native with Crashpad, cross-compiled against the libraries above, cached on its own, and
+  # both apps with it, against a fake DSN. The package is only for the next two jobs: never publish it
+  sentry:
+    name: Sentry build
+    needs: libraries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      FFS_TARGET: win-x86_64
+      FFS_CXX_LAUNCHER: ccache
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      # a fake DSN, never a real one here
+      SENTRY_TEST_DSN: http://testkey@127.0.0.1:38917/1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make cmake pkg-config patch curl xz-utils unzip zip ccache
+
+      - name: Fetch llvm-mingw
+        run: .github/build/fetch-llvm-mingw.sh
+
+      # built or restored by the "Libraries" job of this run, under the same key
+      - name: Restore libraries
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/deps/win-x86_64
+          key: ${{ needs.libraries.outputs.deps-key }}
+          fail-on-cache-miss: true
+
+      - name: Restore sentry-native
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/sentry/win-x86_64
+          key: sentry-${{ needs.libraries.outputs.deps-key }}-${{ hashFiles('.github/build/build-sentry-native.sh') }}
+
+      - name: Build sentry-native
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: .github/build/build-sentry-native.sh 2>&1 | tee sentry-native.log
+
+      - name: Save sentry-native
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build/sentry/win-x86_64
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      # also on a cache hit: static libraries of x86-64 COFF objects, programs that need Windows' own DLLs only, no path of the build machine
+      - name: Check sentry-native
+        run: |
+          prefix=".build/sentry/win-x86_64"
+          objdump=".build/toolchains/llvm-mingw-$(sed -nE 's/^FFS_LLVM_MINGW_VERSION=([0-9]+).*/\1/p' .github/build/common.sh)-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-objdump"
+          ls -l "$prefix/lib" "$prefix/bin"
+          cat "$prefix/lib/pkgconfig/sentry-native.pc"
+          for file in "$prefix"/lib/lib{sentry,crashpad_client,crashpad_util,mini_chromium}.a "$prefix"/bin/crashpad_handler.exe "$prefix"/bin/crashpad_wer.dll; do
+            test -f "$file" || { echo "::error::$file is missing"; exit 1; }
+            formats="$("$objdump" -f "$file" | sed -n 's/.*file format //p' | sort -u | tr '\n' ' ')"
+            echo "$(basename "$file"): $formats"
+            [[ -n "$formats" && "$formats" =~ ^((pe|coff)-x86-64\ )+$ ]] || { echo "::error::$file holds objects of format $formats"; exit 1; }
+            # /home/runner/work/llvm-mingw: libc++abi's asserts, from the machine that built the llvm-mingw release
+            paths="$(grep -aoE "($GITHUB_WORKSPACE|/home/runner)[[:print:]]{0,80}" "$file" | grep -v '^/home/runner/work/llvm-mingw/' | sort -u || true)"
+            if [ -n "$paths" ]; then echo "::error::$file contains a path of the build machine:"; sed -n 1,20p <<< "$paths"; exit 1; fi
+          done
+          .github/build/windows-report.sh check-imports "$prefix/bin/crashpad_handler.exe"
+          .github/build/windows-report.sh check-imports "$prefix/bin/crashpad_wer.dll"
+
+      # a cache of its own: with debug info the commands differ from those of the "Libraries" job
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-sentry-win-x86_64-${{ github.sha }}
+          restore-keys: ccache-sentry-win-x86_64-
+
+      - name: Build the apps with crash reporting
+        env:
+          FFS_SENTRY: 1
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          export SENTRY_DSN="$SENTRY_TEST_DSN" SENTRY_ENVIRONMENT=ci FFS_GIT_SHA="${SOURCE_SHA:0:12}"
+          result=0
+          for dir in FreeFileSync/Source FreeFileSync/Source/RealTimeSync; do
+            echo "== $dir"
+            make -C "$dir" -k -j "$(nproc)" TARGET_OS=win all > make.log 2>&1 || { result=1; grep -E 'error:|undefined symbol|Error [0-9]' make.log || cat make.log; }
+            grep 'warning:' make.log | sort | uniq -c || true
+            # the DSN goes through a generated header: make's command echo must not show it
+            if grep -qF "$SENTRY_DSN" make.log; then echo "::error::the DSN appears in the build log"; result=1; fi
+          done
+          ls -l FreeFileSync/Build/Bin
+          exit $result
+
+      - name: Save ccache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-sentry-win-x86_64-${{ github.sha }}
+
+      - name: Package with crash reporting
+        id: package
+        env:
+          FFS_SENTRY: 1
+        run: |
+          # it must refuse a DLL
+          touch FreeFileSync/Build/Resources/crashpad_wer.dll
+          if .github/build/package-windows.sh "$PWD/dist" > refused.log 2>&1 || ! grep -q 'DLLs in the package' refused.log; then
+            echo "::error::package-windows.sh did not refuse crashpad_wer.dll"; tail -5 refused.log; exit 1
+          fi
+          rm FreeFileSync/Build/Resources/crashpad_wer.dll
+          .github/build/package-windows.sh "$PWD/dist" | tee package.log
+          { echo '### Package with crash reporting (not for release)'; echo '```'; cat package.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # the debug files as the upload to Sentry would take them (there is none here)
+          cli="$(.github/build/fetch-sentry-cli.sh)"
+          "$cli" --version
+          for f in .build/debug-files/*; do "$cli" debug-files check "$f"; done
+          ls -l .build/debug-files
+          mkdir -p sentry-apps
+          cp "$(tail -n 1 package.log)" sentry-apps/
+
+      - name: Upload the package with crash reporting
+        uses: actions/upload-artifact@v7
+        with:
+          name: sentry-test-windows-x86_64-NOT-FOR-RELEASE
+          path: sentry-apps
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Upload the build log
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          path: sentry-native.log
+          archive: false
+          if-no-files-found: ignore
+
   wine:
     name: Wine
     needs: libraries
@@ -291,8 +438,13 @@ jobs:
 
   # both apps start, and FreeFileSync runs a batch job (.github/build/check-windows-apps.sh); screenshots as artifacts
   apps-wine:
-    name: Apps (Wine)
-    needs: libraries
+    name: Apps (Wine${{ matrix.sentry && ', crash reporting' || '' }})
+    needs: [libraries, sentry]
+    if: ${{ !cancelled() && needs.libraries.result == 'success' }} # the default package is checked even if the Sentry build failed
+    strategy:
+      fail-fast: false
+      matrix:
+        sentry: [false, true]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -314,23 +466,40 @@ jobs:
         with:
           name: windows-apps-x86_64
           path: apps
+      # the same checks with the package of the "Sentry build" job
+      - name: Remove the package without crash reporting
+        if: matrix.sentry
+        run: rm apps/FreeFileSync-*.zip
+      - uses: actions/download-artifact@v8
+        if: matrix.sentry
+        with:
+          name: sentry-test-windows-x86_64-NOT-FOR-RELEASE
+          path: apps
       - name: Prepare the Wine prefix
         run: wineboot --init && wineserver --wait
       - name: Check the apps
         run: xvfb-run -a -s "-screen 0 2560x1600x24" bash -c 'openbox & sleep 1; exec .github/build/check-windows-apps.sh apps screenshots wine'
+      - name: Crash reporting tests
+        if: ${{ !cancelled() && matrix.sentry }}
+        run: xvfb-run -a -s "-screen 0 2560x1600x24" bash -c 'openbox & sleep 1; exec Tests/sentry/run-windows.sh apps wine'
       - name: Upload the screenshots
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: windows-apps-screenshots-wine
+          name: windows-apps-screenshots-wine${{ matrix.sentry && '-sentry' || '' }}
           path: screenshots
           if-no-files-found: warn
 
   apps-windows:
-    name: Apps (Windows)
-    needs: libraries
+    name: Apps (Windows${{ matrix.sentry && ', crash reporting' || '' }})
+    needs: [libraries, sentry]
+    if: ${{ !cancelled() && needs.libraries.result == 'success' }} # the default package is checked even if the Sentry build failed
+    strategy:
+      fail-fast: false
+      matrix:
+        sentry: [false, true]
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
@@ -340,13 +509,25 @@ jobs:
         with:
           name: windows-apps-x86_64
           path: apps
+      # the same checks with the package of the "Sentry build" job
+      - name: Remove the package without crash reporting
+        if: matrix.sentry
+        run: rm apps/FreeFileSync-*.zip
+      - uses: actions/download-artifact@v8
+        if: matrix.sentry
+        with:
+          name: sentry-test-windows-x86_64-NOT-FOR-RELEASE
+          path: apps
       - name: Check the apps
         run: .github/build/check-windows-apps.sh apps screenshots
+      - name: Crash reporting tests
+        if: ${{ !cancelled() && matrix.sentry }}
+        run: Tests/sentry/run-windows.sh apps
       - name: Upload the screenshots
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: windows-apps-screenshots-windows
+          name: windows-apps-screenshots-windows${{ matrix.sentry && '-sentry' || '' }}
           path: screenshots
           if-no-files-found: warn
 

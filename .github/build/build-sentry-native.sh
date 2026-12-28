@@ -7,13 +7,13 @@
 # The prefix also gets lib/pkgconfig/sentry-native.pc, which the makefiles use with FFS_SENTRY=1.
 # Linux: against the libcurl pkg-config finds (the one in $FFS_DEPS_PREFIX after build.sh; the distribution's otherwise),
 # which crashpad_handler also uses for its uploads. macOS: static, against the libcurl.a in $FFS_DEPS_PREFIX (only the
-# sentry library uses it; crashpad_handler uploads with the system's NSURLSession).
+# sentry library uses it; crashpad_handler uploads with the system's NSURLSession). Windows: cross-compiled with llvm-mingw,
+# static as well, against the libcurl.a and libz.a in $FFS_DEPS_PREFIX; crashpad_handler.exe uploads with the system's WinHTTP.
+# Crashpad's assembler sources for Windows are MASM: the toolchain's llvm-ml takes them.
 # Usage: build-sentry-native.sh [version]   (or set SENTRY_NATIVE_VERSION)
 set -euo pipefail
 # shellcheck source=./common.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
-
-[[ "$FFS_TARGET" != win-* ]] || die "sentry-native is not built for Windows yet (M4 step 5 of docs/PORTING_PLAN.md)"
 
 SENTRY_NATIVE_VERSION="${1:-${SENTRY_NATIVE_VERSION:-0.17.6}}"
 NAME="sentry-$SENTRY_NATIVE_VERSION" # source folder and stamp; check_name allows one dash only
@@ -40,16 +40,23 @@ if [ "$FFS_TARGET" = linux ]; then
     CURL_LIB="$(pkg-config --variable=libdir libcurl)/libcurl.so"
     PC_REQUIRES="Requires: libcurl" # the apps link the same libcurl anyway
 else
-    # the static libcurl from build-curl.sh; not through pkg-config: its libcurl.pc requires a zlib.pc, but zlib is the SDK's
+    # the static libcurl from build-curl.sh; not through pkg-config: its libcurl.pc requires a zlib.pc, but on macOS zlib is the SDK's
     CURL_INCLUDE="$INSTALL_DIR/include"
     CURL_LIB="$INSTALL_DIR/lib/libcurl.a"
-    PC_REQUIRES="" # the app link (M3) adds libcurl and its dependencies itself
+    PC_REQUIRES="" # the app link adds libcurl and its dependencies itself
 fi
 [ -f "$CURL_LIB" ] || die "$CURL_LIB not found: run build.sh first"
+DEPS=(curl)
+HANDLER="$SENTRY_PREFIX/bin/crashpad_handler"
+if [ "$FFS_TARGET" = win-x86_64 ]; then
+    DEPS+=(zlib)
+    HANDLER="$HANDLER.exe"
+    export CFLAGS="$CFLAGS -DCURL_STATICLIB" # curl.h: not the functions of a DLL
+fi
 
 # rebuilt when the libcurl changes: the stamp of the curl from build.sh is part of the install id, and .curl records which
 # libcurl was used (the one in the deps prefix or the distribution's)
-if is_installed "$NAME" curl && [ "$(cat "$SENTRY_PREFIX/.curl" 2>/dev/null)" = "$CURL_LIB" ]; then
+if is_installed "$NAME" "${DEPS[@]}" && [ "$(cat "$SENTRY_PREFIX/.curl" 2>/dev/null)" = "$CURL_LIB" ]; then
     log "$NAME already installed in $SENTRY_PREFIX"
     exit 0
 fi
@@ -63,11 +70,89 @@ mkdir -p "$SOURCE_DIR/$NAME"
 unzip -q "$ARCHIVE_DIR/$ARCHIVE" -d "$SOURCE_DIR/$NAME"
 [ -f "$SOURCE_DIR/$NAME/CMakeLists.txt" ] || die "$ARCHIVE did not unpack to $SOURCE_DIR/$NAME"
 
+if [ "$FFS_TARGET" = win-x86_64 ]; then
+    # Privacy: Crashpad for Windows copies strings of the process into every crash dump, without an option against it: the environment
+    # block (user name, computer name, whatever is set there), the command line, the current directory, the window title. Taken out
+    # here. The build stops if the patch doesn't match a new version; then look for new places too. Tests/sentry/check_minidump.py
+    # looks for such texts in a real dump.
+    log "Taking the strings of the process out of Crashpad's dumps"
+    patch -d "$SOURCE_DIR/$NAME" -p1 --forward --batch --fuzz=0 <<'EOF' || die "the privacy patch does not match $NAME: port it, never build without it"
+--- a/external/crashpad/snapshot/win/process_snapshot_win.cc
++++ b/external/crashpad/snapshot/win/process_snapshot_win.cc
+@@ -430,26 +430,8 @@
+   AddMemorySnapshot(
+       peb_data.ProcessParameters, sizeof(process_parameters), &extra_memory_);
+ 
+-  AddMemorySnapshotForUNICODE_STRING(
+-      process_parameters.CurrentDirectory.DosPath, &extra_memory_);
+-  AddMemorySnapshotForUNICODE_STRING(process_parameters.DllPath,
+-                                     &extra_memory_);
+-  AddMemorySnapshotForUNICODE_STRING(process_parameters.ImagePathName,
+-                                     &extra_memory_);
+-  AddMemorySnapshotForUNICODE_STRING(process_parameters.CommandLine,
+-                                     &extra_memory_);
+-  AddMemorySnapshotForUNICODE_STRING(process_parameters.WindowTitle,
+-                                     &extra_memory_);
+-  AddMemorySnapshotForUNICODE_STRING(process_parameters.DesktopInfo,
+-                                     &extra_memory_);
+-  AddMemorySnapshotForUNICODE_STRING(process_parameters.ShellInfo,
+-                                     &extra_memory_);
+-  AddMemorySnapshotForUNICODE_STRING(process_parameters.RuntimeData,
+-                                     &extra_memory_);
+-  AddMemorySnapshot(
+-      process_parameters.Environment,
+-      DetermineSizeOfEnvironmentBlock(process_parameters.Environment),
+-      &extra_memory_);
++  // FreeFileSync: not the strings of the process parameters (current directory,
++  // command line, window title, environment block, ...): private data.
+ 
+   // Walk the loader lock which is directly referenced by the PEB.
+   ReadLock<Traits>(peb_data.LoaderLock, &extra_memory_);
+EOF
+fi
+
 BUILD="$(fresh_build_dir sentry-native)"
 TARGET_OPTIONS=()
-if [ "$FFS_TARGET" != linux ]; then
+if [[ "$FFS_TARGET" == macos-* ]]; then
     # one architecture and the deployment target from common.sh (crashpad's mig step reads OSX_ARCHITECTURES as well)
     TARGET_OPTIONS=(-DCMAKE_OSX_ARCHITECTURES="$TARGET_ARCH" -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET")
+elif [ "$FFS_TARGET" = win-x86_64 ]; then
+    # Windows 10, like the apps; libraries and headers only from the prefix and the toolchain, never the Linux host's.
+    # -static: crashpad_handler.exe and crashpad_wer.dll must not need libc++.dll and libunwind.dll; -s: no symbol table.
+    # SENTRY_SCREENSHOT=none (the default for Windows is "windows"): what is on the screen never belongs into a report. Crashpad's
+    # handler keeps code for it (hence GDI32), which runs only with its option --screenshot, passed for sentry's attach_screenshot.
+    TARGET_OPTIONS=(
+        -DCMAKE_SYSTEM_NAME=Windows
+        -DCMAKE_SYSTEM_VERSION=10.0
+        -DCMAKE_SYSTEM_PROCESSOR="$TARGET_ARCH"
+        -DCMAKE_RC_COMPILER="$LLVM_MINGW_DIR/bin/$WINDRES"
+        -DCMAKE_ASM_MASM_COMPILER="$LLVM_MINGW_DIR/bin/llvm-ml"
+        -DCMAKE_ASM_MASM_FLAGS=-m64
+        -DCMAKE_EXE_LINKER_FLAGS="$LDFLAGS -static -s"
+        -DCMAKE_SHARED_LINKER_FLAGS="$LDFLAGS -static -s"
+        -DCMAKE_FIND_ROOT_PATH="$INSTALL_DIR;$LLVM_MINGW_DIR/$AUTOCONF_HOST"
+        -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER
+        -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY
+        -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY
+        -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY
+        -DZLIB_INCLUDE_DIR="$INSTALL_DIR/include"
+        -DZLIB_LIBRARY="$INSTALL_DIR/lib/libz.a"
+        -DSENTRY_SCREENSHOT=none
+    )
+    # the sources name some Windows headers as Windows' case-insensitive file system allows (<Windows.h>), but the toolchain's
+    # files are lower-case: headers with those names that include the real ones
+    CASE_HEADERS="$BUILD-headers"
+    rm -rf "$CASE_HEADERS"
+    mkdir -p "$CASE_HEADERS"
+    while IFS= read -r header; do
+        if [ -f "$LLVM_MINGW_DIR/$AUTOCONF_HOST/include/${header,,}" ] && [ ! -e "$LLVM_MINGW_DIR/$AUTOCONF_HOST/include/$header" ]; then
+            echo "#include <${header,,}>" >"$CASE_HEADERS/$header"
+            log "<$header>: ${header,,}"
+        fi
+    done < <(grep -rhE --include='*.h' --include='*.c' --include='*.cc' --include='*.cpp' '^[[:space:]]*#[[:space:]]*include[[:space:]]*<[^/>]*[A-Z][^/>]*>' \
+        "$SOURCE_DIR/$NAME/src" "$SOURCE_DIR/$NAME/external/crashpad" | sed -E 's/.*<([^>]*)>.*/\1/' | sort -u)
+    # not by changing CFLAGS and CXXFLAGS: they are part of the install id
+    TARGET_OPTIONS+=(-DCMAKE_C_FLAGS="$CFLAGS -idirafter $CASE_HEADERS" -DCMAKE_CXX_FLAGS="$CXXFLAGS -idirafter $CASE_HEADERS")
 fi
 rm -rf "${SENTRY_PREFIX:?}/include" "${SENTRY_PREFIX:?}/lib" "${SENTRY_PREFIX:?}/bin"
 cmake -S "$SOURCE_DIR/$NAME" -B "$BUILD" \
@@ -89,14 +174,14 @@ cmake -S "$SOURCE_DIR/$NAME" -B "$BUILD" \
 cmake --build "$BUILD" -j "$JOBS"
 cmake --install "$BUILD"
 
-HANDLER="$SENTRY_PREFIX/bin/crashpad_handler"
-[ -x "$HANDLER" ] || die "crashpad_handler was not installed into $SENTRY_PREFIX/bin"
+[ -x "$HANDLER" ] || die "$(basename "$HANDLER") was not installed into $SENTRY_PREFIX/bin"
 
 # link order of the static libraries (from the exported CMake targets in lib/cmake/sentry): sentry, its unwinder (Linux),
 # then crashpad's client and what that needs. The required ones must exist; unwind and compat only on some platforms.
 LIBS=()
 REQUIRED=()
 for lib in sentry unwind crashpad_client crashpad_util crashpad_mpack crashpad_compat mini_chromium; do
+    [ "$FFS_TARGET $lib" != "win-x86_64 crashpad_compat" ] || continue # only headers there: an archive without objects
     if [ -f "$SENTRY_PREFIX/lib/lib$lib.a" ]; then
         LIBS+=("-l$lib")
         REQUIRED+=("$SENTRY_PREFIX/lib/lib$lib.a")
@@ -108,8 +193,10 @@ verify_target_arch "$HANDLER" "${REQUIRED[@]}"
 
 if [ "$FFS_TARGET" = linux ]; then
     SYS_LIBS="-lz -ldl -lrt -lpthread"
+elif [ "$FFS_TARGET" = win-x86_64 ]; then
+    # libcurl and what it needs come from the app's own link flags, as on macOS
+    SYS_LIBS="-lz -ldbghelp -lshlwapi -lversion -lsynchronization -lrpcrt4 -lwinhttp -luser32 -ladvapi32"
 else
-    # for the app link in M3 (not linked against yet)
     SYS_LIBS="-lz -framework Foundation -framework Security -framework IOKit -framework CoreFoundation -lbsm"
 fi
 mkdir -p "$SENTRY_PREFIX/lib/pkgconfig"
@@ -117,7 +204,7 @@ cat >"$SENTRY_PREFIX/lib/pkgconfig/sentry-native.pc" <<EOF
 prefix=$SENTRY_PREFIX
 libdir=\${prefix}/lib
 includedir=\${prefix}/include
-handler=\${prefix}/bin/crashpad_handler
+handler=\${prefix}/bin/$(basename "$HANDLER")
 
 Name: sentry-native
 Description: sentry-native $SENTRY_NATIVE_VERSION, static, Crashpad backend, curl transport (built by .github/build/build-sentry-native.sh)
@@ -128,5 +215,22 @@ Libs: -L\${libdir} ${LIBS[*]} $SYS_LIBS
 EOF
 cat "$SENTRY_PREFIX/lib/pkgconfig/sentry-native.pc"
 
+if [ "$FFS_TARGET" = win-x86_64 ]; then
+    # a small program shows that the .pc files name everything the static libraries need
+    log "Linking a test program"
+    cat >"$BUILD/link-test.c" <<'EOF'
+#include <sentry.h>
+int main(void)
+{
+    sentry_options_t* options = sentry_options_new();
+    sentry_options_set_handler_path(options, "crashpad_handler.exe");
+    return sentry_init(options) + sentry_close();
+}
+EOF
+    read -r -a LINK_FLAGS <<<"$(PKG_CONFIG_LIBDIR="$SENTRY_PREFIX/lib/pkgconfig:$INSTALL_DIR/lib/pkgconfig" pkg-config --static --libs sentry-native libcurl)"
+    "$CC" -c -I"$SENTRY_PREFIX/include" -DSENTRY_BUILD_STATIC "$BUILD/link-test.c" -o "$BUILD/link-test.o"
+    "$CXX" -static "$BUILD/link-test.o" "${LINK_FLAGS[@]}" -o "$BUILD/link-test.exe"
+fi
+
 echo "$CURL_LIB" >"$SENTRY_PREFIX/.curl"
-mark_installed "$NAME" curl
+mark_installed "$NAME" "${DEPS[@]}"
