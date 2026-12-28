@@ -771,7 +771,7 @@ cleanupCrashReports()
 # 6. Launch Services: forget app bundles registered from the checkout or $RUNNER_TEMP (started apps register themselves)
 cleanupLaunchServices()
 {
-    local lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+    local lsregister="${FFS_CI_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}" # (the variable: for the self-test)
     local path n=0 failed=0
     [ -x "$lsregister" ] || { echo "cleanup: no lsregister (not macOS): no app bundles to unregister"; return 0; }
     dump="$(mktemp "${RUNNER_TEMP%/}/ffs-cleanup-lsregister.XXXXXX")"
@@ -1187,7 +1187,7 @@ EOF
         mkdir -p "$pjob/ws" "$pjob/rt"
         [ "$cmd" = setup ] || set -- FFS_CI_SELF_TEST_PREFERENCES_LIMIT=20 PREFERENCES_CALL_LIMIT=2 "$@"
         env PATH="$tools:$PATH" HOME="$home" RUNNER_ENVIRONMENT=self-hosted RUNNER_WORKSPACE="$pjob" GITHUB_WORKSPACE="$pjob/ws" RUNNER_TEMP="$pjob/rt" \
-            TMPDIR="$base" GITHUB_ENV="" GITHUB_OUTPUT="" FFS_CI_CACHE="$pjob/cache" FFS_CI_BUNDLE_IDS="$id" FFS_CI_MIN_FREE_GB=0 \
+            TMPDIR="$base" GITHUB_ENV="" GITHUB_OUTPUT="" FFS_CI_CACHE="$pjob/cache" FFS_CI_BUNDLE_IDS="$id" FFS_CI_MIN_FREE_GB=0 FFS_CI_LSREGISTER=/none \
             FAKE_FAIL="" FAKE_SLOW="" FAKE_NOOP="" "$@" "$0" "$cmd" > "$pjob/$cmd.log" 2>&1
     }
     setState() { echo "$1" > "$home/domains/$id"; rm -rf "$win"; mkdir -p "$win"; echo "$1" > "$win/windows"; } # <content>
