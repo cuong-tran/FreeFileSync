@@ -9,7 +9,7 @@
 #   FFS_LLVM_MINGW   the toolchain (default: where .github/build/fetch-llvm-mingw.sh puts it). Its compiler is used whatever CXX says
 #   FFS_CXX_LAUNCHER a program that runs the compiler, e.g. ccache
 #   FFS_DEPS_PREFIX  the static libraries built by .github/build/build.sh with FFS_TARGET=win-x86_64 (default: <repo>/.build/deps/win-x86_64)
-#The apps are FreeFileSync/Build/Bin/FreeFileSync_x64.exe and RealTimeSync_x64.exe; there is no package yet: M4 step 5 of docs/PORTING_PLAN.md
+#The apps are FreeFileSync/Build/Bin/FreeFileSync_x64.exe and RealTimeSync_x64.exe; .github/build/package-windows.sh makes the package
 #
 #macOS (TARGET_OS=mac) also takes:
 #   FFS_DEPS_PREFIX  the static libraries built by .github/build/build.sh with FFS_TARGET=macos-<arch>
@@ -29,7 +29,7 @@ else
 endif
 
 ifeq ($(filter Linux Darwin,$(hostOs))$(platformOnlyClean),)
-    $(error unsupported build host "$(hostOs)": the makefiles build on Linux and on macOS (Darwin); Windows builds come with M4 of docs/PORTING_PLAN.md)
+    $(error unsupported build host "$(hostOs)": the makefiles build on Linux and on macOS (Darwin); Windows builds (TARGET_OS=win) are cross-compiled on an x86_64 Linux host)
 endif
 
 ifeq ($(TARGET_OS),linux)
