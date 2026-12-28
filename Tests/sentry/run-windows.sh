@@ -15,11 +15,12 @@
 # Usage: Tests/sentry/run-windows.sh <folder> [runner...]        e.g. "run-windows.sh apps wine"
 #   <folder> holds the package of a Sentry build (FreeFileSync-<version>-windows-x86_64.zip, package-windows.sh) and windows-start-check.exe
 #   SENTRY_TEST_DSN, SENTRY_TEST_ENVIRONMENT, WAIT_SECONDS: as for run.sh
-# CI machines only: the apps ask Windows for the settings folder, so it can't be replaced; the test overwrites the user's GlobalSettings.xml and
-# deletes the crash reports there. It refuses to run anywhere else.
+# GitHub's own machines only: the apps ask Windows for the settings folder, so it can't be replaced; the test overwrites the user's
+# GlobalSettings.xml and deletes the crash reports there. It refuses to run anywhere else, also on a self-hosted runner: that is somebody's computer.
 set -euo pipefail
 [ $# -ge 1 ] || { echo "usage: $0 <folder> [runner...]" >&2; exit 2; }
-[ "${GITHUB_ACTIONS:-}" = true ] || { echo "error: this test overwrites the user's FreeFileSync settings: CI machines only" >&2; exit 2; }
+[ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] ||
+    { echo "error: this test overwrites the user's FreeFileSync settings: machines of GitHub only, no self-hosted runner" >&2; exit 2; }
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/../.." && pwd)"
 APPS="$(cd "$1" && pwd)"; shift
 RUNNER=("$@")
@@ -143,7 +144,12 @@ crash()
 # start <app> [environment assignments...]: in the background, until stop
 APP_PID=""
 start() { local bin; bin="$(app "$1")"; shift; ( exec env "$@" ${RUNNER[@]+"${RUNNER[@]}"} "$bin" >> "$WORK/$NAME/app.log" 2>&1 ) & APP_PID=$!; }
-stop() { kill -KILL "$APP_PID" 2>/dev/null || true; [ -z "$WINE" ] || pkill -KILL -f '_x64\.exe' || true; wait "$APP_PID" 2>/dev/null || true; APP_PID=""; wait_handler; }
+stop()
+{
+    kill -KILL "$APP_PID" 2>/dev/null || true; wait "$APP_PID" 2>/dev/null || true; APP_PID=""; wait_handler
+    # it must have been the app itself, not only a starter of Wine's
+    if [ -n "$WINE" ] && pgrep -f '_x64\.exe' >/dev/null; then fail "$NAME: the app still runs after it was killed"; fi
+}
 
 # dump_clean <request folder>: the dump has no data of the process as a whole, such as the environment block
 dump_clean()
@@ -157,7 +163,7 @@ report_ok()
 {
     local dirs=("$RECEIVED"/*-"$2"/)
     [ -f "${dirs[0]}/request.json" ] || { echo "    no $2 arrived"; return 1; }
-    "$PYTHON" -I -X utf8 "$(forPython "$HERE/check_report.py")" "$1" "$(forPython "${dirs[0]%/}")" "$RELEASE_PREFIX" "$ENVIRONMENT" "$3" "$APP_USER" "$HOST_NAME" 'C:\Users' | sed 's/^/    /' || return 1
+    "$PYTHON" -I -X utf8 "$(forPython "$HERE/check_report.py")" "$1" "$(forPython "${dirs[0]%/}")" "$RELEASE_PREFIX" "$ENVIRONMENT" "$3" "$APP_USER" "$HOST_NAME" 'C:\Users' 'C:\\Users' | sed 's/^/    /' || return 1 # in JSON: C:\\Users
     [ "$2" != minidump ] || dump_clean "${dirs[0]%/}"
 }
 

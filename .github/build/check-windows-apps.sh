@@ -176,7 +176,9 @@ kill "$realTimeSync" || true
 wait "$realTimeSync" 2> /dev/null || true
 if [ -s "$work/post-sync.txt" ]; then echo "ok: the batch job ran"; else echo "::error::RealTimeSync did not run the batch job"; result=1; fi
 
-if [ -f "$install/Bin/crashpad_handler.exe" ]; then
+if [ -f "$install/Bin/crashpad_handler.exe" ] && [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
+    skip "crash reporting (deletes the user's crash reports and changes the answer about them: machines of GitHub only)"
+elif [ -f "$install/Bin/crashpad_handler.exe" ]; then
     if [ ${#runner[@]} -gt 0 ]; then appData="$(echo "${WINEPREFIX:-$HOME/.wine}"/drive_c/users/*/AppData/Roaming/FreeFileSync)"; else appData="$(cygpath "$APPDATA")/FreeFileSync"; fi
     dumps() { find "$appData/CrashReports/FreeFileSync/reports" -name '*.dmp' 2> /dev/null | wc -l | tr -d ' '; }
     dumpCountIs() { [ "$(dumps)" -eq "$1" ]; }
