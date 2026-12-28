@@ -7,6 +7,7 @@
 
 #include <string>
 #include <vector>
+#include "build_info.h"
 #include "sys_error.h"
 
 
@@ -81,6 +82,10 @@ enum class TestCrash
     segv,
     abort,
     internalError,
+#if defined ZEN_WIN
+    heapCorruption, //detected by Windows itself
+    fastFail, //the one kind that is not reported (see "Crash reporting" in CONTRIBUTING.md)
+#endif
 };
 void triggerTestCrash(TestCrash kind);
 }

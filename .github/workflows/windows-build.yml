@@ -31,6 +31,7 @@ on:
       - "zen/**"
       - "Tests/zen/**"
       - "Tests/sync/**"
+      - "Tests/sentry/**"
       - "wx+/**"
       - "zenXml/**"
       - "libcurl/**"
@@ -477,6 +478,9 @@ jobs:
         run: wineboot --init && wineserver --wait
       - name: Check the apps
         run: xvfb-run -a -s "-screen 0 2560x1600x24" bash -c 'openbox & sleep 1; exec .github/build/check-windows-apps.sh apps screenshots wine'
+      - name: Crash reporting tests
+        if: ${{ !cancelled() && matrix.sentry }}
+        run: xvfb-run -a -s "-screen 0 2560x1600x24" bash -c 'openbox & sleep 1; exec Tests/sentry/run-windows.sh apps wine'
       - name: Upload the screenshots
         if: always()
         uses: actions/upload-artifact@v7
@@ -493,7 +497,7 @@ jobs:
       matrix:
         sentry: [false, true]
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
@@ -514,6 +518,9 @@ jobs:
           path: apps
       - name: Check the apps
         run: .github/build/check-windows-apps.sh apps screenshots
+      - name: Crash reporting tests
+        if: ${{ !cancelled() && matrix.sentry }}
+        run: Tests/sentry/run-windows.sh apps
       - name: Upload the screenshots
         if: always()
         uses: actions/upload-artifact@v7

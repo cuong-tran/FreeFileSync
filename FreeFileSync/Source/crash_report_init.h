@@ -119,7 +119,7 @@ inline void applyCrashReportSetting(const char* appName, const std::optional<boo
     setCrashReportingConsent(getCrashReportConsent(setting));
 
     //CI (Tests/sentry/run.sh): FFS_TEST_CRASH=segv|abort|internal-error fails on purpose once the consent is set; never in
-    //a build for release (SENTRY_ENVIRONMENT=release)
+    //a build for release (SENTRY_ENVIRONMENT=release). Windows (run-windows.sh): also heap-corruption|fast-fail
     if (const char* testCrash = ::getenv("FFS_TEST_CRASH");
         testCrash && getCrashReportBuildInfo().environment != "release")
     {
@@ -130,6 +130,12 @@ inline void applyCrashReportSetting(const char* appName, const std::optional<boo
             triggerTestCrash(TestCrash::abort);
         else if (kind == "internal-error")
             triggerTestCrash(TestCrash::internalError);
+#if defined ZEN_WIN
+        else if (kind == "heap-corruption")
+            triggerTestCrash(TestCrash::heapCorruption);
+        else if (kind == "fast-fail")
+            triggerTestCrash(TestCrash::fastFail);
+#endif
         else
             std::cerr << '[' << appName << "] Unknown FFS_TEST_CRASH value: " << kind << '\n';
     }

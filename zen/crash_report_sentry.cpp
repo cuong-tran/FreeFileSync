@@ -546,6 +546,20 @@ void zen::triggerTestCrash(TestCrash kind)
             std::abort();
             break;
 
+#if defined ZEN_WIN
+        case TestCrash::heapCorruption:
+        {
+            //free a block twice: the heap of a 64-bit process ends the program with STATUS_HEAP_CORRUPTION
+            const HANDLE heap = ::GetProcessHeap();
+            void* volatile block = ::HeapAlloc(heap, 0, 100); //volatile: the compiler can't know what is freed
+            ::HeapFree(heap, 0, block);
+            ::HeapFree(heap, 0, block);
+            break;
+        }
+        case TestCrash::fastFail:
+            __fastfail(7 /*FAST_FAIL_FATAL_APP_EXIT*/);
+            break;
+#endif
         case TestCrash::internalError:
         {
             //with what must be scrubbed, so Tests/sentry/run.sh can check it: the database path (in the user's home), a Windows
