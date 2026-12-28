@@ -20,7 +20,8 @@
 #                                      clones: instant, no extra space) and outputs hit=true/false (a copy that fails is a miss,
 #                                      with a warning, and leaves nothing at <path>); "save" stores <path> under <key>
 #                                      and keeps only the two most recently used entries of <kind> (entries unused for 14 days go
-#                                      as well)
+#                                      as well). Entries belong to the checkout's folder: a runner moved elsewhere, cache included,
+#                                      misses. The output names keys only, never the entries' folders (see cacheEntry)
 #   mac-runner.sh cleanup              last step of every macOS job (if: always(), so also after a failure or a cancellation).
 #                                      Self-hosted: ends processes whose executable is in the checkout or $RUNNER_TEMP (resolved
 #                                      paths, from lsof), detaches disk images that live there, deletes what the tests moved to the
@@ -184,12 +185,52 @@ cmd_require_gui()
 # The cache functions check every step themselves (|| return 1) instead of relying on set -e: a caller may run them inside
 # "if" or "||", where bash ignores set -e in the whole function body, so a failed copy would otherwise pass silently.
 
+# cacheSalt: a random value that exists only in the cache folder (.salt, readable by this user only), made on first use. NEVER
+# print it
+cacheSalt()
+{
+    local file="$CACHE_ROOT/.salt" tmp salt
+    if ! readSalt "$file" > /dev/null; then # none yet, or damaged: then the entries made with it are lost, that is all
+        mkdir -p "$CACHE_ROOT" || return 1
+        tmp="$(mktemp "$CACHE_ROOT/.tmp.salt.XXXXXX")" || return 1 # (mode 0600)
+        salt="$(head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n')" || salt=""
+        # a link, not a move: it fails if another process has made the file meanwhile, and then that one's salt is used by both
+        if ! echo "$salt" > "$tmp" || ! readSalt "$tmp" > /dev/null; then rm -f "$tmp"; return 1; fi
+        # only a damaged file is removed, never one that has just appeared: that is another process's valid salt. (What remains: two
+        # processes that find the same damaged file at the same moment may end with different salts, which costs one more miss)
+        [ ! -e "$file" ] || readSalt "$file" > /dev/null || rm -f "$file"
+        ln "$tmp" "$file" 2>/dev/null || true
+        rm -f "$tmp"
+    fi
+    chmod 600 "$file" || return 1 # also a file that was there with looser permissions
+    readSalt "$file"
+}
+readSalt() { local salt; salt="$(cat "$1" 2>/dev/null)" && [[ "$salt" =~ ^[0-9a-f]{64}$ ]] && echo "$salt"; } # <file>: 1 if there is no valid salt in it
+
+# cacheEntry <key>: the entry's folder, "<key>.<hash of the checkout's resolved folder>"; 1 if there is no hash, never a name
+# without one. The libraries contain the absolute path they were built for (wx-config, *.pc, *.la), so an entry is of no use to a
+# checkout elsewhere (the runner's folder was moved or renamed). Salted: the logs are public, and a plain hash of a path that is
+# standard except for the user name would confirm a guessed name. The hash isn't printed anyway (hideEntryNames)
+cacheEntry()
+{
+    local folder salt hash
+    folder="$(cd -P -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P)" && [ -n "$folder" ] || return 1
+    salt="$(cacheSalt)" && [ -n "$salt" ] || return 1
+    hash="$(printf '%s\n%s\n' "$salt" "$folder" | shasum -a 256 2>/dev/null | cut -d' ' -f1)" || return 1
+    [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || return 1
+    echo "$CACHE_ROOT/$1.${hash:0:16}"
+}
+
+# filter for everything the cache functions and their commands (cp, rm, ...) print: entry names without their hash. The second
+# expression is for entries saved by the first version, "<key>-<8 digits>", whose hash had no salt
+hideEntryNames() { LC_ALL=C sed -E -e 's/\.[0-9a-f]{16}([^0-9a-f]|$)/\1/g' -e 's/(-fpm)-[0-9a-f]{8}([^0-9a-f]|$)/\1\2/g'; }
+
 # cacheRestore <key> <path>: 0 if the entry was copied to <path> completely, 1 on a miss or a failed copy (then <path> is gone:
 # never a partial prefix that a skipped library build would use)
 cacheRestore()
 {
-    local key="$1" path="$2"
-    local entry="$CACHE_ROOT/$key"
+    local key="$1" path="$2" entry
+    entry="$(cacheEntry "$key")" || { echo "::warning::local cache: no entry name for $key (no hash of the checkout's folder): treated as a miss"; return 1; }
     if [ ! -f "$entry/.complete" ]; then
         echo "local cache miss: $key"
         return 1
@@ -209,8 +250,9 @@ cacheRestore()
 cacheSave()
 {
     local kind="$1" key="$2" path="$3"
-    local entry="$CACHE_ROOT/$key" tmp="$CACHE_ROOT/.tmp.$$"
+    local entry tmp="$CACHE_ROOT/.tmp.$$"
     [ -d "$path" ] || { echo "nothing to cache at $path"; return 0; }
+    entry="$(cacheEntry "$key")" || { echo "::warning::local cache: no entry name for $key (no hash of the checkout's folder): not saved"; return 1; }
     if [ ! -f "$entry/.complete" ]; then
         if ! { rm -rf "$tmp" && mkdir -p "$tmp" &&
                { cp -Rc "$path" "$tmp/data" 2>/dev/null || { rm -rf "$tmp/data" && cp -R "$path" "$tmp/data"; }; } &&
@@ -238,8 +280,8 @@ cmd_cache()
 {
     [ "$selfHosted" = yes ] || { echo "mac-runner.sh cache: self-hosted runner only" >&2; exit 2; }
     case "${1:-}" in
-        restore) if cacheRestore "$2" "$3"; then output hit true; else output hit false; fi ;;
-        save)    cacheSave "$2" "$3" "$4" || exit 1 ;;
+        restore) { if cacheRestore "$2" "$3"; then output hit true; else output hit false; fi; } 2>&1 | hideEntryNames ;;
+        save)    { cacheSave "$2" "$3" "$4" || exit 1; } 2>&1 | hideEntryNames ;; # (pipefail: a failed save fails the command)
         *) echo "usage: mac-runner.sh cache restore <key> <path> | save <kind> <key> <path>" >&2; exit 2 ;;
     esac
 }
@@ -502,9 +544,11 @@ cleanupCache()
 {
     [ -d "$CACHE_ROOT" ] || return 0
     local e
-    find "$CACHE_ROOT" -mindepth 2 -maxdepth 2 -name .complete -mtime +14 | while IFS= read -r e; do rm -rf "$(dirname "$e")"; done
-    rm -rf "$CACHE_ROOT"/.tmp.*
-    echo "cleanup: local cache $(du -sh "$CACHE_ROOT" | cut -f1)"
+    {
+        find "$CACHE_ROOT" -mindepth 2 -maxdepth 2 -name .complete -mtime +14 | while IFS= read -r e; do rm -rf "$(dirname "$e")"; done
+        rm -rf "$CACHE_ROOT"/.tmp.*
+        echo "cleanup: local cache $(du -sh "$CACHE_ROOT" | cut -f1)"
+    } 2>&1 | hideEntryNames
 }
 
 cmd_cleanup()
@@ -646,27 +690,99 @@ x"
     local k
     for k in a b c; do cacheSave kind1 "key $k" "$base/data" > /dev/null; sleep 1; done
     cacheSave kind2 "other" "$base/data" > /dev/null
-    check 0 "cache: newest entries of the kind kept" test -f "$CACHE_ROOT/key c/.complete" -a -f "$CACHE_ROOT/key b/.complete"
-    check 1 "cache: oldest entry of the kind evicted" test -e "$CACHE_ROOT/key a"
-    check 0 "cache: other kinds untouched"         test -f "$CACHE_ROOT/other/.complete"
+    check 0 "cache: newest entries of the kind kept" test -f "$(cacheEntry "key c")/.complete" -a -f "$(cacheEntry "key b")/.complete"
+    check 1 "cache: oldest entry of the kind evicted" test -e "$(cacheEntry "key a")"
+    check 0 "cache: other kinds untouched"         test -f "$(cacheEntry "other")/.complete"
     check 0 "cache: restore"                       quiet cacheRestore "key b" "$base/restored"
     check 0 "cache: restored content"              test -f "$base/restored/f"
     # a restore that fails is a miss, and leaves no partial target: here the target's parent is a file, and (not as root, who
     # reads everything) an entry with an unreadable file, which cp copies around before failing
     echo x > "$base/a file"
     check 1 "cache: failed restore is a miss"      quiet cacheRestore "key b" "$base/a file/restored"
+    # the commands: an entry is found from the checkout it was saved in, and only from there; their output is kept for the check that
+    # no entry name is in it
+    local cacheLog="$base/cache.log" ws1="$base/ws 1" ws2="$base/ws 2" wsLink="$base/ws link" entryB entryD
+    mkdir -p "$ws1" "$ws2" "$base/no shasum"
+    ln -s "$ws1" "$wsLink"
+    printf '#!/bin/bash\nexit 1\n' > "$base/no shasum/shasum"; chmod +x "$base/no shasum/shasum"
+    cacheCmd() # <checkout> <restore|save> <argument...>
+    {
+        local ws="$1"; shift
+        : > "$base/github-output"
+        env RUNNER_ENVIRONMENT=self-hosted FFS_CI_CACHE="$CACHE_ROOT" GITHUB_OUTPUT="$base/github-output" GITHUB_WORKSPACE="$ws" "$0" cache "$@" >> "$cacheLog" 2>&1
+    }
+    entryOf() { GITHUB_WORKSPACE="$1" cacheEntry "$2"; } # <checkout> <key>
+    hit() { grep -qx "hit=$1" "$base/github-output"; }
+    check 0 "cache save command"                   cacheCmd "$ws1" save kind3 "key d" "$base/data"
+    check 0 "cache restore command: same checkout" cacheCmd "$ws1" restore "key d" "$base/restored d"
+    check 0 "cache restore command: hit=true"      hit true
+    check 0 "cache restore command: other checkout" cacheCmd "$ws2" restore "key d" "$base/restored d2"
+    check 0 "cache restore command: hit=false for another checkout" hit false
+    check 1 "cache: nothing restored for another checkout" test -e "$base/restored d2"
+    # a symlinked checkout folder counts as its target: found while it points to the same folder, a miss when it points elsewhere
+    check 0 "cache restore command: symlinked checkout" cacheCmd "$wsLink" restore "key d" "$base/restored link"
+    check 0 "cache restore command: hit=true for a link to the same checkout" hit true
+    rm "$wsLink"; ln -s "$ws2" "$wsLink"
+    check 0 "cache restore command: link to another folder" cacheCmd "$wsLink" restore "key d" "$base/restored link 2"
+    check 0 "cache restore command: hit=false when the link's target has changed" hit false
+    # no hash: a miss and a failed save, never an entry name without one
+    check 1 "cache: no entry name without a hash"  quiet env PATH="$base/no shasum:$PATH" FFS_CI_CACHE="$CACHE_ROOT" "$0" __cache-entry "key d"
+    check 1 "cache: no entry name for a missing checkout folder" quiet entryOf "$base/no such folder" "key d"
+    check 0 "cache restore command: no hash"       quiet env PATH="$base/no shasum:$PATH" RUNNER_ENVIRONMENT=self-hosted FFS_CI_CACHE="$CACHE_ROOT" GITHUB_OUTPUT="$base/github-output" GITHUB_WORKSPACE="$ws1" "$0" cache restore "key d" "$base/restored none"
+    check 0 "cache restore command: hit=false without a hash" hit false
+    check 1 "cache save command: fails without a hash" quiet env PATH="$base/no shasum:$PATH" RUNNER_ENVIRONMENT=self-hosted FFS_CI_CACHE="$CACHE_ROOT" GITHUB_WORKSPACE="$ws1" "$0" cache save kind4 "key e" "$base/data"
+    check 1 "cache: nothing saved without a hash"  quiet ls -d "$CACHE_ROOT/key e"*
+    # the salt: only for this user, kept, and what makes the name
+    check 0 "cache: salt readable by this user only" test "$(ls -l "$CACHE_ROOT/.salt" | cut -c1-10)" = "-rw-------"
+    entryD="$(entryOf "$ws1" "key d")"
+    check 0 "cache: same salt, same name"          test "$(entryOf "$ws1" "key d")" = "$entryD"
+    check 1 "cache: another salt, another name"    test "$(FFS_CI_CACHE="$base/other cache"; CACHE_ROOT="$FFS_CI_CACHE"; basename "$(entryOf "$ws1" "key d")")" = "$(basename "$entryD")"
+    chmod 644 "$CACHE_ROOT/.salt"
+    check 0 "cache: salt with looser permissions still used" test "$(entryOf "$ws1" "key d")" = "$entryD"
+    check 0 "cache: ... and made private again"    test "$(ls -l "$CACHE_ROOT/.salt" | cut -c1-10)" = "-rw-------"
+    saltCase() # <cache folder> <content of its .salt>: the entry's name is made with a new, valid and private salt that stays
+    (
+        CACHE_ROOT="$1"
+        mkdir -p "$CACHE_ROOT"; printf '%s' "$2" > "$CACHE_ROOT/.salt"
+        first="$(entryOf "$ws1" "key d")" && [ "$(entryOf "$ws1" "key d")" = "$first" ] &&
+            readSalt "$CACHE_ROOT/.salt" > /dev/null && [ "$(cat "$CACHE_ROOT/.salt")" != "$2" ] &&
+            [ "$(ls -l "$CACHE_ROOT/.salt" | cut -c1-10)" = "-rw-------" ] && ! ls "$CACHE_ROOT"/.tmp.* > /dev/null 2>&1
+    )
+    check 0 "cache: empty salt replaced"           saltCase "$base/salt empty" ""
+    check 0 "cache: damaged salt replaced"         saltCase "$base/salt damaged" "0123456789abcdef"
+    parallelSalt() # processes that need the salt of a new cache at the same time all get the same one
+    (
+        for round in 1 2 3 4 5; do
+            CACHE_ROOT="$base/salt parallel $round"
+            for n in 1 2 3 4 5 6 7 8; do entryOf "$ws1" "key d" > "$base/parallel.$n" & done
+            wait
+            [ "$(cat "$base"/parallel.* | wc -l | tr -d ' ')" = 8 ] && [ "$(sort -u "$base"/parallel.*)" = "$(entryOf "$ws1" "key d")" ] || return 1
+        done
+    )
+    check 0 "cache: one salt for parallel first uses" parallelSalt
     if [ "$uid" -ne 0 ]; then
-        echo y > "$CACHE_ROOT/key b/data/unreadable"; chmod 000 "$CACHE_ROOT/key b/data/unreadable"
+        entryB="$(cacheEntry "key b")"
+        echo y > "$entryB/data/unreadable"; chmod 000 "$entryB/data/unreadable"
         check 1 "cache: restore of an unreadable entry is a miss" quiet cacheRestore "key b" "$base/partial"
         check 1 "cache: no partial target left"    test -e "$base/partial"
-        : > "$base/github-output"
-        check 0 "cache restore command: exit code 0 on a failed restore" \
-            quiet env RUNNER_ENVIRONMENT=self-hosted FFS_CI_CACHE="$CACHE_ROOT" GITHUB_OUTPUT="$base/github-output" "$0" cache restore "key b" "$base/partial"
-        check 0 "cache restore command: hit=false on a failed restore" grep -qx 'hit=false' "$base/github-output"
-        chmod 644 "$CACHE_ROOT/key b/data/unreadable"
+        chmod 644 "$entryB/data/unreadable"
+        echo y > "$entryD/data/unreadable"; chmod 000 "$entryD/data/unreadable"
+        check 0 "cache restore command: exit code 0 on a failed restore" cacheCmd "$ws1" restore "key d" "$base/partial"
+        check 0 "cache restore command: hit=false on a failed restore" hit false
+        chmod 644 "$entryD/data/unreadable"
     else
         echo "skipped: restore of an unreadable cache entry (root reads everything)"
     fi
+    # evictions, also of an entry with a name of the first version; then: no hash and no salt in anything the commands printed
+    mkdir -p "$CACHE_ROOT/old-fpm-0123abcd"; echo kind3 > "$CACHE_ROOT/old-fpm-0123abcd/.kind"
+    touch -t 202001010000 "$CACHE_ROOT/old-fpm-0123abcd/.complete"; touch -t 202001020000 "$entryD/.complete"
+    check 0 "cache save command: second entry"     cacheCmd "$ws1" save kind3 "key f" "$base/data"
+    check 0 "cache save command: third entry"      cacheCmd "$ws1" save kind3 "key g" "$base/data"
+    check 1 "cache: entry evicted by the command"  test -e "$entryD"
+    check 0 "cache output: evicted keys are named" test "$(grep -cxE 'local cache: evicting (old-fpm|key d)' "$cacheLog")" = 2
+    check 0 "cache output: hits, misses and saves are named" test "$(grep -cE '^local cache (hit|miss|saved): key [dfg]( |$)' "$cacheLog")" -ge 6
+    check 1 "cache output: no hash of the checkout's folder" grep -qE "$(basename "$entryD" | sed 's/.*[.]//')|0123abcd|[.][0-9a-f]{16}" "$cacheLog"
+    check 1 "cache output: no salt"                grep -qF "$(cat "$CACHE_ROOT/.salt")" "$cacheLog"
 
     # check-binaries: a home folder path with characters special to sed (".", "#", "[", "*") is still found, and shown with ~
     local weird="$base/h.o#m[e*x"
@@ -736,6 +852,7 @@ case "${1:-}" in
     scrub)          shift; cmd_scrub "$@" ;;
     check-binaries) shift; cmd_check_binaries "$@" ;;
     self-test)      cmd_self_test ;;
+    __cache-entry)  cacheEntry "$2" > /dev/null ;; # for the self-test
     __trash-ok)     trashItemOk "$2" ;; # for the self-test (a fresh process for another FFS_CI_TRASH_HOME)
     *) echo "usage: mac-runner.sh setup <need>... | require-gui | cache restore <key> <path> | cache save <kind> <key> <path> | cleanup | scrub <file>... | check-binaries <file>... | self-test" >&2; exit 2 ;;
 esac
