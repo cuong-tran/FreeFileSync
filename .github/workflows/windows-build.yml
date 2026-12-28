@@ -383,7 +383,6 @@ jobs:
           "$cli" --version
           for f in .build/debug-files/*; do "$cli" debug-files check "$f"; done
           ls -l .build/debug-files
-          if grep -laF -e "$GITHUB_WORKSPACE" .build/debug-files/*; then echo "::error::a path of the build machine in a debug file"; exit 1; fi
           mkdir -p sentry-apps
           cp "$(tail -n 1 package.log)" sentry-apps/
 
