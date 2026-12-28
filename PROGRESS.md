@@ -43,14 +43,14 @@ Running log for the multi-platform port. The plan is in [`docs/PORTING_PLAN.md`]
 Not paused. Resumed on 2026-12-29 at about 02:20 (UTC+7) on the owner's word ("continue, but pause when weekly limit reach 95%"): the stop line is 95% of the weekly usage (87% at the restart, reset 2026-12-29 18:00 UTC+7). The Windows engineer works on stages 3 and 4 of step 5c. The pause before: 2026-12-28 at about 09:15 (UTC+7) at the owner's request, at 80%.
 
 State at the pause:
-- `main` = `6b7cce59` (#31). `dev` is green for the merge of step 5b ([#30](https://github.com/cuong-tran/FreeFileSync/pull/30), `0f36ee16`, all seven workflows); later commits on `dev` change `PROGRESS.md` and `CLAUDE.md` only.
+- `main` = `6614dbc1` (#29; at the pause `6b7cce59`, #31). `dev` is green for the merge of step 5b ([#30](https://github.com/cuong-tran/FreeFileSync/pull/30), `0f36ee16`, all seven workflows); later commits on `dev` change `PROGRESS.md` and `CLAUDE.md` only.
 - [#32](https://github.com/cuong-tran/FreeFileSync/pull/32) (step 5c, draft into `dev`): head `f924a025`, stages 1 and 2 of 4 done and green, everything pushed, no temporary branch left. Not reviewed yet. Auto-fix is off (auto mode blocked the call; the owner is asked).
-- [#29](https://github.com/cuong-tran/FreeFileSync/pull/29) (runner cache fix for `main`): head `444bb21f`, green, marked ready, waits for the owner's OK; afterwards `main` is merged back into `dev`.
+- [#29](https://github.com/cuong-tran/FreeFileSync/pull/29) (runner cache fix for `main`): merged into `main` on 2026-12-29 with the owner's OK (squash `6614dbc1`, 21 checks passed, 1 skipped at `444bb21f`); `main` merged back into `dev` (`2e4e9be7`, no content change).
 - Both engineer sessions are idle with nothing uncommitted. Hand-over notes in the notes folder: `m4-step5c-windows-report.md` ("Status at pause": test counts, what is proven, the next steps of stages 3 and 4, the tricks of the cross build, how the trial runs work, the text for `CLAUDE.md`) and `mac-disk-image-hang-2026-12-27.md` (findings, the four diagnosis commands, the proposed changes file by file; the library jobs of `macos-build.yml` use disk images too, because they run the zen tests).
 
 To resume: check the usage; send the Windows engineer the go for stage 3, then stage 4; one Opus review of #32 when stage 4 is done; fixes, merge into `dev`, the step 5c text into `CLAUDE.md`. Then the M4 milestone pull request `dev` into `main` (upstream integrator check, text by the test and release subagent, owner's OK).
 
-Waiting for the owner: OK for #29 into `main`; Auto-fix for #32; whether the macOS engineer does the `hdiutil` follow-up (time limits in cleanup and tests, preferences restored first, a trial image in setup); the license texts in the packages (see "Needed from the repository owner"); upstream 14.14; the conflict-warning decision; the checks on hardware.
+Waiting for the owner: Auto-fix for #32; whether the macOS engineer does the `hdiutil` follow-up (time limits in cleanup and tests, preferences restored first, a trial image in setup); the license texts in the packages (see "Needed from the repository owner"); upstream 14.14; the conflict-warning decision; the checks on hardware.
 
 ## Team
 
