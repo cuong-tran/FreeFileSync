@@ -130,20 +130,35 @@ FAST_FAIL=-1073740791       # 0xC0000409 STATUS_STACK_BUFFER_OVERRUN: what Windo
 ABORT=1073741845            # 0x40000015 STATUS_FATAL_APP_EXIT
 DISCARDED=-36863            # 0xFFFF7001: Crashpad's code for "crashed, no dump wanted"
 
-# crash <app> <FFS_TEST_CRASH> <exit code>: the app starts, crashes and ends with that code
-crash() { FFS_TEST_CRASH="$2" startCheck --no-window --exit-code "$3" --timeout "$WAIT_SECONDS" '-' "$(native "$(app "$1")")" 2>&1 | tee -a "$WORK/$NAME/crash.log" | sed 's/^/    /'; }
+# crash <app> <FFS_TEST_CRASH> <exit code>: the app starts, crashes and ends with that code. Its environment, command line and current folder have
+# texts that must not be in the dump (dump_clean); it crashes before it opens the file
+crash()
+{
+    local file="private job.ffs_batch"; [ "$1" != RealTimeSync ] || file="private job.ffs_real"
+    mkdir -p "$WORK/private folder"
+    ( cd "$WORK/private folder" && FFS_TEST_PRIVATE=private-value FFS_TEST_CRASH="$2" startCheck --no-window --exit-code "$3" --timeout "$WAIT_SECONDS" \
+        '-' "$(native "$(app "$1")")" "$(native "$WORK")\\$file" ) 2>&1 | tee -a "$WORK/$NAME/crash.log" | sed 's/^/    /'
+}
 
 # start <app> [environment assignments...]: in the background, until stop
 APP_PID=""
 start() { local bin; bin="$(app "$1")"; shift; ( exec env "$@" ${RUNNER[@]+"${RUNNER[@]}"} "$bin" >> "$WORK/$NAME/app.log" 2>&1 ) & APP_PID=$!; }
 stop() { kill -KILL "$APP_PID" 2>/dev/null || true; [ -z "$WINE" ] || pkill -KILL -f '_x64\.exe' || true; wait "$APP_PID" 2>/dev/null || true; APP_PID=""; wait_handler; }
 
-# report_ok <crash|internal> <minidump|envelope> <app>: the first request of that kind passes check_report.py
+# dump_clean <request folder>: the dump has no data of the process as a whole, such as the environment block
+dump_clean()
+{
+    "$PYTHON" -I -X utf8 "$(forPython "$HERE/check_minidump.py")" "$(forPython "$1/part-upload_file_minidump")" \
+        'USERNAME=' 'COMPUTERNAME=' 'USERPROFILE=' private-value 'private job' 'private folder' "$APP_USER" "$HOST_NAME" | sed 's/^/    /'
+}
+
+# report_ok <crash|internal> <minidump|envelope> <app>: the first request of that kind passes check_report.py, a dump also dump_clean
 report_ok()
 {
     local dirs=("$RECEIVED"/*-"$2"/)
     [ -f "${dirs[0]}/request.json" ] || { echo "    no $2 arrived"; return 1; }
-    "$PYTHON" -I -X utf8 "$(forPython "$HERE/check_report.py")" "$1" "$(forPython "${dirs[0]%/}")" "$RELEASE_PREFIX" "$ENVIRONMENT" "$3" "$APP_USER" "$HOST_NAME" 'C:\Users' | sed 's/^/    /'
+    "$PYTHON" -I -X utf8 "$(forPython "$HERE/check_report.py")" "$1" "$(forPython "${dirs[0]%/}")" "$RELEASE_PREFIX" "$ENVIRONMENT" "$3" "$APP_USER" "$HOST_NAME" 'C:\Users' | sed 's/^/    /' || return 1
+    [ "$2" != minidump ] || dump_clean "${dirs[0]%/}"
 }
 
 #------------------------------------------------------------------------------------------------------------------------
