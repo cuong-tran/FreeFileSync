@@ -159,7 +159,9 @@ hdiutilDmg()
     local rw="$work/rw.dmg" rwMount="$work/rw-mnt"
     ln -s /Applications "$staging/Applications"
     cp -X "$volIcon" "$staging/.VolumeIcon.icns"
+    attachedImage="$rw" # "hdiutil create" attaches the image while it fills it: detached by cleanup() if this fails
     limit 180 hdiutil create -quiet -volname "$volName" -srcfolder "$staging" -fs HFS+ -format UDRW -ov "$rw"
+    attachedImage=""
     mkdir -p "$rwMount"
     mountPoint="$rwMount" # detached by cleanup() if a step below fails
     attachImage "$rw" "$rwMount" readwrite

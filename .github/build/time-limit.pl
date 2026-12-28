@@ -6,7 +6,8 @@
 # - It returns after the limit plus about 5 s even if the command can't be ended (stuck in the kernel).
 # - The command's output goes through temporary files and is printed when it is over: so a process that is left over never keeps
 #   the caller's pipe open, which would make the caller wait for it (e.g. "$(...)", "| tee").
-# - SIGTERM, SIGINT and SIGHUP end the command too: limits can be nested, and a cancelled job leaves nothing behind.
+# - SIGTERM, SIGINT and SIGHUP end the command too (SIGKILL after 1 s), so a cancelled job leaves nothing behind and limits can be
+#   nested, one inside the other: the outer one gives the inner one its 3 s to end a command that ignores SIGTERM.
 # Its stdin is /dev/null.
 use strict;
 use warnings;
@@ -57,6 +58,12 @@ sub waitUntil # <time>
         $pause = 0.1 if ($pause *= 1.5) > 0.1;
     }
 }
+sub waitForGroup # <time>: until no process of the command's group is left, not only the command itself: e.g. a nested time-limit.pl
+{                # below a script that SIGTERM has ended already still has to end its own command
+    my ($stop) = @_;
+    waitUntil($stop);
+    sleep(0.05) while kill(0, -$pid) && time() < $stop;
+}
 sub printOutput
 {
     for ([$out, \*STDOUT], [$err, \*STDERR])
@@ -77,7 +84,7 @@ if (defined $status)
 }
 
 kill('TERM', -$pid);
-waitUntil(time() + ($signalled ? 1 : 3));
+waitForGroup(time() + ($signalled ? 1 : 3));
 kill('KILL', -$pid); # also what the command left in its group
 waitUntil(time() + 1);
 printOutput();

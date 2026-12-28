@@ -23,23 +23,27 @@ public:
         imagePath_(imagePath)
     {
         using namespace zen;
-        hdiutil(60, "create -quiet -size " + utfTo<Zstring>(size) + " -fs " + escapeCommandArg(utfTo<Zstring>(fsType)) +
-                " -volname " + escapeCommandArg(utfTo<Zstring>(volumeName)) + ' ' + escapeCommandArg(imagePath)); //throw SysError
+        try
+        {
+            hdiutil(60, "create -quiet -size " + utfTo<Zstring>(size) + " -fs " + escapeCommandArg(utfTo<Zstring>(fsType)) +
+                    " -volname " + escapeCommandArg(utfTo<Zstring>(volumeName)) + ' ' + escapeCommandArg(imagePath)); //throw SysError
+        }
+        catch (const SysError&) //"hdiutil create" attaches the image to format it; no destructor call after a failed constructor
+        {
+            detachByFile();
+            throw;
+        }
     }
 
     ~DiskImage()
     {
         using namespace zen;
-        try
-        {
-            if (state_ == State::attached)
-                try { detach(true /*force*/); return; } //throw SysError
-                catch (const SysError& e) { reportFailure(__FILE__, __LINE__, "hdiutil detach: " + utfTo<std::string>(e.toString())); }
+        if (state_ == State::attached)
+            try { detach(true /*force*/); } //throw SysError
+            catch (const SysError& e) { reportFailure(__FILE__, __LINE__, "hdiutil detach: " + utfTo<std::string>(e.toString())); }
 
-            if (state_ != State::detached) //by its image file: works without a mounted volume, and is no error if nothing is attached
-                execute(escapeCommandArg(getToolPath("mac-runner.sh")) + " detach-image " + escapeCommandArg(imagePath_)); //throw SysError
-        }
-        catch (const SysError& e) { reportFailure(__FILE__, __LINE__, "disk image still attached? " + utfTo<std::string>(e.toString())); }
+        if (state_ != State::detached)
+            detachByFile();
     }
 
     void attach(const Zstring& mountPath) //throw SysError
@@ -61,6 +65,13 @@ public:
 private:
     DiskImage           (const DiskImage&) = delete;
     DiskImage& operator=(const DiskImage&) = delete;
+
+    void detachByFile() const //works without a mounted volume, and is no error if nothing is attached
+    {
+        using namespace zen;
+        try { execute(escapeCommandArg(getToolPath("mac-runner.sh")) + " detach-image " + escapeCommandArg(imagePath_)); } //throw SysError
+        catch (const SysError& e) { reportFailure(__FILE__, __LINE__, "disk image still attached? " + utfTo<std::string>(e.toString())); }
+    }
 
     static Zstring getToolPath(const char* name) //throw SysError
     {

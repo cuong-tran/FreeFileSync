@@ -445,13 +445,14 @@ checkDiskImages()
         esac
         rc=0; "$TIME_LIMIT" "$limit" hdiutil "$step" -quiet "$@" > /dev/null 2>&1 || rc=$?
         [ "$rc" -ne 0 ] || continue
-        [ "$step" = create ] || detachImages "disk image trial: " || true # also after a failed attach: it may be attached all the same
-        rm -rf "$dir" || true
+        # whatever step failed: "create" attaches the image to format it, and a failed attach may have attached it all the same
+        detachImages "disk image trial: " || true
+        "$TIME_LIMIT" 20 rm -rf "$dir" || true # (its mount point may be stuck)
         if [ "$rc" -eq 124 ]; then rc="no answer within $limit s"; else rc="exit code $rc"; fi
         diskImageError "\"hdiutil $step\" of a tiny test image failed ($rc)"
         return 1
     done
-    rm -rf "$dir"
+    "$TIME_LIMIT" 20 rm -rf "$dir" || echo "::warning::disk images: the folder of the test image could not be removed"
     echo "disk images: a test image was created, attached and detached in $((SECONDS - start)) s"
 }
 
@@ -904,6 +905,22 @@ x"
     check 0 "cleanup: the failing stage is named"     grep -qF 'stage "disk-images" failed' "$job/cleanup.log"
     check 0 "cleanup: the stages after it ran"        test ! -e "$job/ws/.build" -a ! -e "$job/cache/.tmp.2"
 
+    # time-limit.pl inside time-limit.pl: a command that ignores SIGTERM ends when the outer limit is reached, although the script
+    # between the two ends at once
+    cat > "$base/stubborn.sh" <<'EOF'
+#!/bin/bash
+trap '' TERM
+echo $$ > "$1"
+while :; do sleep 1; done
+EOF
+    cat > "$base/between.sh" <<'EOF'
+#!/bin/bash
+"$1" 60 /bin/bash "$2" "$3"
+EOF
+    check 1 "time limit: nested, outer one reached"   quiet "$TIME_LIMIT" 2 /bin/bash "$base/between.sh" "$TIME_LIMIT" "$base/stubborn.sh" "$base/stubborn.pid"
+    check 0 "time limit: ... the command had started"  test -s "$base/stubborn.pid"
+    check 1 "time limit: ... and does not run any more" quiet kill -0 "$(cat "$base/stubborn.pid")"
+
     # an hdiutil that hangs: every call ends, cleanup restores the preferences first and goes on after the disk image stage, setup's
     # check fails. The fakes answer "info" with an empty list or one image of this job, and note their calls
     local fake="$base/fake" info="$base/fake-info.plist"
@@ -937,6 +954,8 @@ EOF
         check 1 "disk image check: failed attach"      trial FAKE_FAIL=attach
         check 0 "disk image check: ... looks for the image afterwards" test "$(calls)" = "info create attach info "
         check 0 "disk image check: ... names the call and the advice" grep -qE '^::error::.*"hdiutil attach".*exit code 1.*When disk images hang' "$base/trial.log"
+        check 1 "disk image check: failed create"      trial FAKE_FAIL=create
+        check 0 "disk image check: ... looks for the image afterwards" test "$(calls)" = "info create info "
         check 1 "disk image check: hanging list"       trial FAKE_HANG=info
         check 0 "disk image check: ... fails with the advice" grep -q '^::error::.*When disk images hang' "$base/trial.log"
         fakeInfo "$job/rt/tmp/x/volume.dmg"
