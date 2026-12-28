@@ -70,6 +70,47 @@ mkdir -p "$SOURCE_DIR/$NAME"
 unzip -q "$ARCHIVE_DIR/$ARCHIVE" -d "$SOURCE_DIR/$NAME"
 [ -f "$SOURCE_DIR/$NAME/CMakeLists.txt" ] || die "$ARCHIVE did not unpack to $SOURCE_DIR/$NAME"
 
+if [ "$FFS_TARGET" = win-x86_64 ]; then
+    # Privacy: Crashpad for Windows copies strings of the process into every crash dump, without an option against it: the environment
+    # block (user name, computer name, whatever is set there), the command line, the current directory, the window title. Taken out
+    # here. The build stops if the patch doesn't match a new version; then look for new places too. Tests/sentry/check_minidump.py
+    # looks for such texts in a real dump.
+    log "Taking the strings of the process out of Crashpad's dumps"
+    patch -d "$SOURCE_DIR/$NAME" -p1 --forward --batch --fuzz=0 <<'EOF' || die "the privacy patch does not match $NAME: port it, never build without it"
+--- a/external/crashpad/snapshot/win/process_snapshot_win.cc
++++ b/external/crashpad/snapshot/win/process_snapshot_win.cc
+@@ -430,26 +430,8 @@
+   AddMemorySnapshot(
+       peb_data.ProcessParameters, sizeof(process_parameters), &extra_memory_);
+ 
+-  AddMemorySnapshotForUNICODE_STRING(
+-      process_parameters.CurrentDirectory.DosPath, &extra_memory_);
+-  AddMemorySnapshotForUNICODE_STRING(process_parameters.DllPath,
+-                                     &extra_memory_);
+-  AddMemorySnapshotForUNICODE_STRING(process_parameters.ImagePathName,
+-                                     &extra_memory_);
+-  AddMemorySnapshotForUNICODE_STRING(process_parameters.CommandLine,
+-                                     &extra_memory_);
+-  AddMemorySnapshotForUNICODE_STRING(process_parameters.WindowTitle,
+-                                     &extra_memory_);
+-  AddMemorySnapshotForUNICODE_STRING(process_parameters.DesktopInfo,
+-                                     &extra_memory_);
+-  AddMemorySnapshotForUNICODE_STRING(process_parameters.ShellInfo,
+-                                     &extra_memory_);
+-  AddMemorySnapshotForUNICODE_STRING(process_parameters.RuntimeData,
+-                                     &extra_memory_);
+-  AddMemorySnapshot(
+-      process_parameters.Environment,
+-      DetermineSizeOfEnvironmentBlock(process_parameters.Environment),
+-      &extra_memory_);
++  // FreeFileSync: not the strings of the process parameters (current directory,
++  // command line, window title, environment block, ...): private data.
+ 
+   // Walk the loader lock which is directly referenced by the PEB.
+   ReadLock<Traits>(peb_data.LoaderLock, &extra_memory_);
+EOF
+fi
+
 BUILD="$(fresh_build_dir sentry-native)"
 TARGET_OPTIONS=()
 if [[ "$FFS_TARGET" == macos-* ]]; then

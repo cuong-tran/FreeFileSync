@@ -284,7 +284,7 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends make cmake pkg-config curl xz-utils unzip zip ccache
+          sudo apt-get install -y --no-install-recommends make cmake pkg-config patch curl xz-utils unzip zip ccache
 
       - name: Fetch llvm-mingw
         run: .github/build/fetch-llvm-mingw.sh
@@ -440,6 +440,7 @@ jobs:
   apps-wine:
     name: Apps (Wine${{ matrix.sentry && ', crash reporting' || '' }})
     needs: [libraries, sentry]
+    if: ${{ !cancelled() && needs.libraries.result == 'success' }} # the default package is checked even if the Sentry build failed
     strategy:
       fail-fast: false
       matrix:
@@ -492,6 +493,7 @@ jobs:
   apps-windows:
     name: Apps (Windows${{ matrix.sentry && ', crash reporting' || '' }})
     needs: [libraries, sentry]
+    if: ${{ !cancelled() && needs.libraries.result == 'success' }} # the default package is checked even if the Sentry build failed
     strategy:
       fail-fast: false
       matrix:
