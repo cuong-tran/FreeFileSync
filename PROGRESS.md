@@ -54,17 +54,18 @@ Waiting for the owner: Auto-fix for #32; whether the macOS engineer does the `hd
 
 ## Team
 
-Set up on 2026-11-30. Each engineer works in its own worktree and branch and never edits another's files; the coordinator integrates, writes `PROGRESS.md`, `CLAUDE.md` and `docs/PORTING_PLAN.md`, and reports.
+Set up on 2026-11-30 as a coordinator with two engineer sessions. Since 2026-12-29 the owner leaves the staffing to the coordinator: each task goes to a subagent or a session, whichever suits, with a role, model and effort of its own, and the two engineer sessions may be handed over to subagents. Unchanged: the coordinator integrates, writes `PROGRESS.md`, `CLAUDE.md` and `docs/PORTING_PLAN.md`, answers for the work and reports; every step is reviewed by a fresh reviewer that never reviews its own work; one writer per file at a time; merges into `main` only with the owner's OK.
 
-| Role | Who | Work | Branch |
-|---|---|---|---|
-| Coordinator | this session | plan, staff, integrate across platforms, keep `dev` green, report | `dev` |
-| Windows engineer | session `windows-eng`, Opus 5.5 high | M4 steps 1 to 5, one at a time after review; owns the shared build files (`common.sh`, `platform.mk`, the makefiles, `zen/build_info.h`, `zen/legacy_compiler.h`) | `claude/m4-windows-10b27d` from `dev`, draft PR into `dev` |
-| macOS engineer | session `mac-eng`, Opus 5.5 high | remaining Mac test findings (F9 to F11, F13, F14, F16, F18, the debug assert, the "still to check" items), tried on the owner's Mac; only `*_mac.*` files and `ZEN_MAC` branches | `claude/mac-polish-164462` from `main`, draft PR into `main` |
-| Reviewer | a fresh Opus 5.5 subagent per step, high effort | code review of every step's range; never reviews its own work | |
-| Test and release engineer | Sonnet 5.5 subagent per checkpoint, high effort | CI triage, tryouts on the devices (the owner's Mac; GitHub's `windows-2025` runner and Wine for Windows), milestone PR preparation | |
-| Upstream integrator | Sonnet 5.5 subagent | checks for upstream releases and keeps `dev` level with `main` before each milestone PR; 2026-11-30: 14.13 (2026-10-16) is the newest, nothing to import, `dev` not behind `main` | |
-| Shared-code engineer, Linux engineer | not staffed | file ownership above keeps shared files single-writer; Linux has no M4 work beyond staying green in CI | |
+| Role | Who | Work |
+|---|---|---|
+| Coordinator | this session | plan, staff, integrate across platforms, keep `dev` green, report |
+| Windows engineer | session `windows-eng`, Opus 5.5 high, kept until step 5c is merged (it has the context of the cross build and the trial runs) | M4 step 5c on `claude/m4-windows-sentry`, draft #32 into `dev`; owns the shared build files while it works |
+| CI and runner engineer | subagent in a worktree, Opus 5.5 medium, per task | scripts and workflows under `.github/`: first task the disk-image follow-up (time limits for `hdiutil` in cleanup and tests, preferences restored before the disk-image stage, a trial image and leftover check in setup for every job that uses images, also the library jobs), from the notes `mac-disk-image-hang-2026-12-27.md`; tried on a `try/` branch |
+| macOS engineer | subagent in a worktree, Opus 5.5 high, when there is Mac work (the session `mac-eng` is retired: no open task, its notes are in the notes folder) | `*_mac.*` files and `ZEN_MAC` branches; Mac checks of shared-code changes |
+| Engine engineers (M5) | subagents or sessions per step, Opus 5.5 high; a Plan subagent first | the engine without wx: inventory in `CONTRIBUTING.md`, one step per wx dependency, all three platforms kept green |
+| Reviewer | a fresh Opus 5.5 subagent per step and per fix round, high effort (a narrow check of a small fix: medium) | code review of every step's range; never reviews its own work |
+| Test and release engineer | Sonnet 5.5 subagent per checkpoint, high effort | CI triage, tryouts on the devices (GitHub's `windows-2025` runner and Wine for Windows apps; CrossOver for console programs only), milestone PR preparation |
+| Upstream integrator | Sonnet 5.5 subagent, medium effort | checks for upstream releases and keeps `dev` level with `main` before each milestone PR (an import only when the owner asks) |
 
 No Windows machine is available (the Parallels entries in the home folder point to a missing VM, no Docker or Wine): Windows builds and tests run in GitHub Actions (Wine on ubuntu, `windows-2025`); the owner is installing CrossOver on the Mac as an extra local device, used only with exes from this repository's CI, in a bottle of its own (`ffs-test`).
 
