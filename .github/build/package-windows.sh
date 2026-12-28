@@ -6,6 +6,8 @@
 #   FreeFileSync/Resources/                              with cacert.pem: libcurl needs it besides the certificates Windows has fetched so far
 #   FreeFileSync/License.txt, ThirdPartyLicenses.txt
 # With FFS_SENTRY=1 (apps built with crash reporting): also FreeFileSync/Bin/crashpad_handler.exe, and its licenses in ThirdPartyLicenses.txt.
+#   The apps' debug files (<app>_x64.pdb) and the executables as shipped go into .build/debug-files (FFS_BUILD_DIR: another .build) for
+#   "sentry-cli debug-files upload", never into the zip. crashpad_handler.exe has none: it is linked without symbols.
 # Fails if a program imports a DLL that isn't part of Windows, contains a path of this checkout, or if a file is missing; if there is any
 # DLL in the package, above all crashpad_wer.dll (sentry-native would register it in the user's registry, which a portable package must
 # not write to); and if the apps have crash reporting without FFS_SENTRY=1 or the other way round.
@@ -38,6 +40,15 @@ case "${FFS_SENTRY:-}" in
         for exe in "$stage"/Bin/*.exe; do
             grep -qaF 'sentry.native' "$exe" || die "FFS_SENTRY=1, but $(basename "$exe") was built without crash reporting"
         done
+        debugDir="${FFS_BUILD_DIR:-$root/.build}/debug-files"
+        rm -rf "$debugDir"
+        mkdir -p "$debugDir"
+        for exe in "$stage"/Bin/*.exe; do
+            pdb="$(basename "$exe" .exe).pdb"
+            [ -s "$build/Bin/$pdb" ] || die "$pdb is missing (FFS_SENTRY=1 builds make it)"
+            cp "$exe" "$build/Bin/$pdb" "$debugDir/"
+            "$here/windows-report.sh" check-pdb "$debugDir/$(basename "$exe")" "$debugDir/$pdb" || die "$pdb does not belong to $(basename "$exe")"
+        done
         cp "$build/Bin/crashpad_handler.exe" "$stage/Bin/" ;;
     "") "$root/Tests/sentry/run.sh" --default-build "${apps[@]}" ;; # no Sentry code, no DSN
     *)  die "FFS_SENTRY must be empty or 1, not \"$FFS_SENTRY\"" ;;
@@ -59,6 +70,8 @@ done
 
 dlls="$(find "$stage" -iname '*.dll')"
 [ -z "$dlls" ] || die "DLLs in the package: $dlls"
+pdbs="$(find "$stage" -iname '*.pdb')"
+[ -z "$pdbs" ] || die "debug files in the package: $pdbs"
 
 find "$stage" -exec touch -h -d "@${SOURCE_DATE_EPOCH:-$(git -C "$root" log -1 --format=%ct)}" {} + # the same files give the same zip
 rm -f "$zip"

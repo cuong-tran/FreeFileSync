@@ -273,6 +273,19 @@ check_imports() {
     fi
 }
 
+# check_pdb <exe> <pdb>: the executable names this PDB, by its file name only, and both have the same ID (what Sentry finds it by)
+check_pdb() {
+    local exe="$1" pdb="$2" debugDir summary exeId pdbId name
+    debugDir="$(llvm-readobj --coff-debug-directory "$exe")" || return 1
+    summary="$(llvm-pdbutil dump --summary "$pdb")" || return 1
+    exeId="$(sed -nE 's/^ *PDBGUID: \{([0-9A-Fa-f-]+)\}.*/\1/p' <<<"$debugDir")"
+    pdbId="$(sed -nE 's/^ *GUID: \{([0-9A-Fa-f-]+)\}.*/\1/p' <<<"$summary")"
+    name="$(sed -nE 's/^ *PDBFileName: (.*)$/\1/p' <<<"$debugDir")"
+    echo "$(basename "$exe"): PDB \"$name\", ID ${exeId:-none}; $(basename "$pdb"): ID ${pdbId:-none}, $(wc -c <"$pdb" | tr -d ' ') bytes"
+    [ -n "$exeId" ] && [ "${exeId^^}" = "${pdbId^^}" ] || { echo "error: the IDs of $exe and $pdb differ" >&2; return 1; }
+    [ "$name" = "$(basename "$pdb")" ] || { echo "error: $exe names its PDB \"$name\" instead of $(basename "$pdb")" >&2; return 1; }
+}
+
 check_exe() {
     local prefix="${1:?usage: windows-report.sh check-exe <deps prefix> <output.exe>}" out="${2:?usage: windows-report.sh check-exe <deps prefix> <output.exe>}"
     local std cflags libs wxFlags wxLibs
@@ -322,10 +335,11 @@ start_check_exe() {
 
 case "${1:-}" in
     start-check-exe) shift; start_check_exe "$@"; exit ;;
+    check-pdb)       shift; check_pdb "${1:?usage: windows-report.sh check-pdb <exe> <pdb>}" "${2:?usage: windows-report.sh check-pdb <exe> <pdb>}"; exit ;;
     check-imports)   shift; check_imports "${1:?usage: windows-report.sh check-imports <exe>}"; exit ;;
     toolchain)   toolchain_report; exit 0 ;;
     zen-compile) shift; zen_compile "$@"; exit ;;
     check-exe)   shift; check_exe "$@"; exit ;;
     net-check-exe) shift; net_check_exe "$@"; exit ;;
-    *)           echo "usage: windows-report.sh toolchain | zen-compile <deps prefix> | check-exe <deps prefix> <output.exe> | net-check-exe <deps prefix> <output.exe> | start-check-exe <deps prefix> <output.exe> | check-imports <exe>" >&2; exit 2 ;;
+    *)           echo "usage: windows-report.sh toolchain | zen-compile <deps prefix> | check-exe <deps prefix> <output.exe> | net-check-exe <deps prefix> <output.exe> | start-check-exe <deps prefix> <output.exe> | check-imports <exe> | check-pdb <exe> <pdb>" >&2; exit 2 ;;
 esac

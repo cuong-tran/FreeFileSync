@@ -34,8 +34,13 @@ ifneq ($(shell $(sentryPkgConfig) --exists sentry-native && echo YES),YES)
 endif
 
 #debug info for symbolicating crash reports: .github/build/package.sh splits it off into separate files for the upload with
-#sentry-cli, so the shipped binaries stay as large as without it (the default build has none). Windows: none yet
-ifneq ($(TARGET_OS),win)
+#sentry-cli, so the shipped binaries stay as large as without it (the default build has none)
+ifeq ($(TARGET_OS),win)
+#Windows: in CodeView format, which the linker puts into <executable without .exe>.pdb right away. The executable names its PDB by the
+#file name only: the default is the absolute path, which is one of the build machine (%_PDB%: the linker's own variable)
+CXXFLAGS += -g -gcodeview
+LDFLAGS  += -g -Wl,--pdb= -Wl,-Xlink=-pdbaltpath:%_PDB%
+else
 CXXFLAGS += -g
 LDFLAGS  += -g
 endif

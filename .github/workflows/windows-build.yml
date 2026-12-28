@@ -333,13 +333,13 @@ jobs:
           .github/build/windows-report.sh check-imports "$prefix/bin/crashpad_handler.exe"
           .github/build/windows-report.sh check-imports "$prefix/bin/crashpad_wer.dll"
 
-      # the objects of the "Libraries" job of this run: the same commands, apart from crash_report_sentry.cpp and crash_scrub.cpp
+      # a cache of its own: with debug info the commands differ from those of the "Libraries" job
       - name: Restore ccache
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: ccache-apps-win-x86_64-${{ github.sha }}
-          restore-keys: ccache-apps-win-x86_64-
+          key: ccache-sentry-win-x86_64-${{ github.sha }}
+          restore-keys: ccache-sentry-win-x86_64-
 
       - name: Build the apps with crash reporting
         env:
@@ -358,6 +358,13 @@ jobs:
           ls -l FreeFileSync/Build/Bin
           exit $result
 
+      - name: Save ccache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-sentry-win-x86_64-${{ github.sha }}
+
       - name: Package with crash reporting
         id: package
         env:
@@ -371,6 +378,12 @@ jobs:
           rm FreeFileSync/Build/Resources/crashpad_wer.dll
           .github/build/package-windows.sh "$PWD/dist" | tee package.log
           { echo '### Package with crash reporting (not for release)'; echo '```'; cat package.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # the debug files as the upload to Sentry would take them (there is none here)
+          cli="$(.github/build/fetch-sentry-cli.sh)"
+          "$cli" --version
+          for f in .build/debug-files/*; do "$cli" debug-files check "$f"; done
+          ls -l .build/debug-files
+          if grep -laF -e "$GITHUB_WORKSPACE" .build/debug-files/*; then echo "::error::a path of the build machine in a debug file"; exit 1; fi
           mkdir -p sentry-apps
           cp "$(tail -n 1 package.log)" sentry-apps/
 

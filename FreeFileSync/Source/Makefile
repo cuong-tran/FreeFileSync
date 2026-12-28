@@ -415,6 +415,9 @@ ifeq ($(TARGET_OS),mac)
 	rm -rf $(macBundle)
 endif
 ifeq ($(FFS_SENTRY),1)
+ifeq ($(TARGET_OS),win)
+	rm -f $(buildRoot)/Bin/$(exeName).pdb
+endif
 	if ! compgen -G '$(buildRoot)/Bin/FreeFileSync_*' > /dev/null && ! compgen -G '$(buildRoot)/Bin/RealTimeSync_*' > /dev/null; then rm -f $(buildRoot)/Bin/crashpad_handler$(exeSuffix); fi #still needed by another binary?
 endif
 ifeq ($(BUILD),debug)
