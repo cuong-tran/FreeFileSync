@@ -67,7 +67,7 @@ jobs:
 
       # checks tools and disk space (an ::error:: line names what is missing; installs nothing), TMPDIR into $RUNNER_TEMP
       - name: Prepare the runner
-        run: .github/build/mac-runner.sh setup bash build timeout python3
+        run: .github/build/mac-runner.sh setup bash build timeout python3 disk-images
 
       - name: Select Xcode
         if: ${{ !cancelled() }} # also after a failed setup: one run lists everything missing

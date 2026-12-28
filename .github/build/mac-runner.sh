@@ -13,7 +13,9 @@
 #                                      TMPDIR into $RUNNER_TEMP; sets the trash log the tests write (FFS_TEST_TRASH_LOG); saves
 #                                      what "cleanup" restores.
 #                                      Needs: bash (bash 4.4+), build (coreutils, flock, pkg-config, GNU make, cmake), timeout
-#                                      (gtimeout), python3, ccache (optional), create-dmg (optional).
+#                                      (gtimeout), python3, ccache (optional), create-dmg (optional), disk-images (for jobs that
+#                                      attach any: detaches images an earlier job left, then creates, attaches and detaches a tiny
+#                                      one, each call with a time limit; fails if macOS doesn't manage that, see checkDiskImages)
 #   mac-runner.sh require-gui          fails on the self-hosted runner if its jobs have no window server session (apps cannot start)
 #   mac-runner.sh cache restore <key> <path>       self-hosted: a persistent cache folder next to the checkout
 #   mac-runner.sh cache save <kind> <key> <path>   ($RUNNER_WORKSPACE/ffs-ci-cache); "restore" copies an entry to <path> (APFS
@@ -22,15 +24,17 @@
 #                                      and keeps only the two most recently used entries of <kind> (entries unused for 14 days go
 #                                      as well). Entries belong to the checkout's folder: a runner moved elsewhere, cache included,
 #                                      misses. The output names keys only, never the entries' folders (see cacheEntry)
+#   mac-runner.sh detach-image <image file>   any runner: detaches this image if it is attached, whether its volume is mounted or not
+#                                      (after a failed or timed-out attach); succeeds if it is not attached
 #   mac-runner.sh cleanup              last step of every macOS job (if: always(), so also after a failure or a cancellation).
 #                                      Self-hosted: ends processes whose executable is in the checkout or $RUNNER_TEMP (resolved
-#                                      paths, from lsof), detaches disk images that live there, deletes what the tests moved to the
-#                                      trash (from the trash log, each path checked by trashItemOk), deletes
-#                                      crash reports of binaries from the checkout or $RUNNER_TEMP, unregisters test app bundles
-#                                      from Launch Services, restores the apps' preferences and saved window state as found
-#                                      (and removes their ~/Library/Caches and HTTPStorages folders if setup found none),
-#                                      removes the build output, evicts old cache entries. Each of these stages runs even if one
-#                                      before it failed; failed stages are named at the end and fail the step. Idempotent: a second
+#                                      paths, from lsof), restores the apps' preferences and saved window state as found (and
+#                                      removes their ~/Library/Caches and HTTPStorages folders if setup found none), detaches disk
+#                                      images that live there, deletes what the tests moved to the trash (from the trash log, each
+#                                      path checked by trashItemOk), deletes crash reports of binaries from the checkout or
+#                                      $RUNNER_TEMP, unregisters test app bundles from Launch Services, removes the build output,
+#                                      evicts old cache entries. Each of these stages has a time limit and runs even if one
+#                                      before it failed or ran out of time; failed stages are named at the end and fail the step. Idempotent: a second
 #                                      cleanup in the same job (TMPDIR and setup's state already gone) succeeds and changes nothing
 #   mac-runner.sh scrub <file>...      self-hosted: replaces the home folder, user, host and computer names in files about to be
 #                                      uploaded as artifacts (build logs); a no-op on GitHub's runners
@@ -38,8 +42,9 @@
 #                                      it is /Users/runner, on the self-hosted Mac the owner's), listing them with ~
 #   mac-runner.sh self-test            tests the path checks, the trash validator (hostile inputs), the cache trimming (a path
 #                                      with blanks) and failed restores, check-binaries with a home path full of sed's special
-#                                      characters, cleanup run twice and with a failing stage in a made-up job, and the disk image
-#                                      list parsing, in temporary folders; touches nothing else
+#                                      characters, cleanup run twice, with a failing stage and with an hdiutil that hangs in a
+#                                      made-up job, the disk image check of setup (fake hdiutil only), and the disk image list
+#                                      parsing, in temporary folders; touches nothing else
 #
 # Runs with macOS's bash 3.2: it has to work before Homebrew's bash is known to exist.
 set -euo pipefail
@@ -48,6 +53,8 @@ selfHosted=no
 [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] && selfHosted=yes
 BUNDLE_IDS="${FFS_CI_BUNDLE_IDS:-io.github.cuong-tran.freefilesync io.github.cuong-tran.realtimesync}" # FreeFileSync/Source/mac_bundle.sh (FFS_CI_BUNDLE_IDS: for the self-test)
 STATE_DIR="${RUNNER_TEMP:-/tmp}/ffs-ci-state" # what setup saved for cleanup (inside $RUNNER_TEMP, removed by cleanup)
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+TIME_LIMIT="$(dirname "$SELF")/time-limit.pl" # <seconds> <command>...: exit code 124 if it ran out of time
 CACHE_ROOT="${FFS_CI_CACHE:-${RUNNER_WORKSPACE:-$HOME}/ffs-ci-cache}"
 
 output() { [ -z "${GITHUB_OUTPUT:-}" ] || echo "$1=$2" >> "$GITHUB_OUTPUT"; echo "$1=$2"; }
@@ -97,7 +104,7 @@ cmd_setup()
     while IFS= read -r name; do echo "::add-mask::$name"; done < <(privateNames)
 
     # tools: checked, never installed (this is the owner's Homebrew)
-    local need missing="" optional="" prefix
+    local need missing="" optional="" prefix diskImages=no
     prefix="$(brew --prefix 2>/dev/null || echo /opt/homebrew)"
     for need in "$@"; do
         case "$need" in
@@ -114,6 +121,7 @@ cmd_setup()
             timeout)    command -v gtimeout >/dev/null || missing="$missing coreutils" ;;
             python3)    command -v python3 >/dev/null || missing="$missing python" ;;
             ccache)     command -v ccache >/dev/null || optional="$optional ccache" ;;
+            disk-images) diskImages=yes ;; # checked below
             create-dmg) command -v create-dmg >/dev/null || optional="$optional create-dmg" ;;
             *) echo "mac-runner.sh setup: unknown need $need" >&2; exit 2 ;;
         esac
@@ -144,6 +152,8 @@ cmd_setup()
     setenv TMPDIR "$RUNNER_TEMP/tmp"
     setenv FFS_TEST_TRASH_LOG "$STATE_DIR/trash.log"
     touch "$STATE_DIR/job-start"
+
+    [ "$diskImages" = no ] || checkDiskImages || exit 1
 
     # the apps' preferences and saved window state, as found: cleanup puts them back (the start checks give the apps a fresh
     # HOME, but macOS keeps both per bundle id in the real home folder). What cleanup may do is recorded explicitly: a saved
@@ -298,7 +308,7 @@ ourRoots()
         (cd -P -- "$r" 2>/dev/null && pwd -P) || true
     done | awk 'NF && !seen[$0]++'
 }
-ROOTS=""
+ROOTS="${ROOTS:-}" # (a cleanup stage gets it from runStage)
 
 ourPath() # <path>: true if it is inside one of $ROOTS
 {
@@ -313,7 +323,7 @@ ourPath() # <path>: true if it is inside one of $ROOTS
 # pids of this user's processes whose executable or command path is inside $ROOTS: the executable is the first "txt" file lsof
 # lists for a process (resolved, whatever path the program was started by; later "txt" entries are libraries and other mapped
 # files, which don't count: e.g. Spotlight's indexer may map a file of the checkout), the command path is what ps shows (the
-# path as started: absolute, as the workflows start the apps). Never this script or its parent.
+# path as started: absolute, as the workflows start the apps). Never this script, its parent or the cleanup it is a stage of.
 ourPids()
 {
     {
@@ -325,7 +335,7 @@ ourPids()
             esac
         done
         ps -x -o pid=,comm= | while read -r p exe; do if ourPath "$exe"; then echo "$p"; fi; done
-    } | awk -v self=$$ -v parent=$PPID 'NF && $1 != self && $1 != parent && !seen[$1]++'
+    } | awk -v self=$$ -v parent=$PPID -v cleanup="${CLEANUP_PID:-0}" 'NF && $1 != self && $1 != parent && $1 != cleanup && !seen[$1]++'
 }
 
 # trashItemOk <path>: true only for <home>/.Trash/<name> or <mount point>/.Trashes/<uid>/<name>, where <name> is one path component
@@ -363,14 +373,15 @@ trashItemOk()
 }
 
 # attachedImages <hdiutil info -plist file>: the whole-disk device (e.g. /dev/disk5) of each attached image whose image file is
-# inside $ROOTS; fails if the file can't be read as a property list (read with PlistBuddy: always there, unlike python3)
+# inside $ROOTS or is $ONLY_IMAGE; fails if the file can't be read as a property list (read with PlistBuddy: always there, unlike python3)
+ONLY_IMAGE=""
 attachedImages()
 {
     local f="$1" buddy=/usr/libexec/PlistBuddy i=0 j path dev best
     "$buddy" -c 'Print :' "$f" >/dev/null 2>&1 || return 1
     while "$buddy" -c "Print :images:$i" "$f" >/dev/null 2>&1; do
         path="$("$buddy" -c "Print :images:$i:image-path" "$f" 2>/dev/null || true)"
-        if [ -n "$path" ] && ourPath "$path"; then
+        if [ -n "$path" ] && { [ "$path" = "$ONLY_IMAGE" ] || ourPath "$path"; }; then
             j=0 best=""
             while dev="$("$buddy" -c "Print :images:$i:system-entities:$j:dev-entry" "$f" 2>/dev/null)"; do
                 if [ -z "$best" ] || [ "${#dev}" -lt "${#best}" ]; then best="$dev"; fi # /dev/disk5, not /dev/disk5s1
@@ -382,25 +393,108 @@ attachedImages()
     done
 }
 
-# cleanup runs in stages, each a subshell with set -e in force (a stage stops at its first unexpected failure) whatever the
-# stages before it did; the failed ones are listed at the end and make cleanup fail. Idempotent: a second cleanup in one job
+# detachImages <message prefix>: detaches the images attachedImages lists. A list that can't be had or read is an error, not
+# "0 detached". Every hdiutil call has a time limit; after two detaches that ran out of time the rest is not tried. Sets
+# DETACHED. (The list goes to a file in $RUNNER_TEMP itself, not under TMPDIR, which an earlier cleanup may have removed)
+DETACHED=0
+detachImages()
+{
+    local dev devs info rc failed=0 timeouts=0 dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+    DETACHED=0
+    info="$(mktemp "${dir%/}/ffs-hdiutil-info.XXXXXX")" || return 1
+    rc=0; "$TIME_LIMIT" 10 hdiutil info -plist > "$info" || rc=$?
+    if [ "$rc" -ne 0 ]; then rm -f "$info"; echo "::warning::$1hdiutil info failed (exit code $rc; 124: no answer): disk images of this job not checked"; return 1; fi
+    rc=0; devs="$(attachedImages "$info")" || rc=$?
+    rm -f "$info"
+    if [ "$rc" -ne 0 ]; then echo "::warning::$1hdiutil's image list could not be read: disk images of this job not checked"; return 1; fi
+    while IFS= read -r dev; do
+        [ -n "$dev" ] || continue
+        if [ "$timeouts" -ge 2 ]; then echo "::warning::$1$dev not detached either (not tried)"; continue; fi
+        rc=0; "$TIME_LIMIT" 20 hdiutil detach -force "$dev" > /dev/null 2>&1 || rc=$?
+        case "$rc" in
+            0)   DETACHED=$((DETACHED + 1)) ;;
+            124) echo "::warning::$1could not detach $dev: hdiutil did not answer within 20 s"; failed=1 timeouts=$((timeouts + 1)) ;;
+            *)   echo "::warning::$1could not detach $dev (exit code $rc)"; failed=1 ;;
+        esac
+    done <<< "$devs"
+    echo "$1$DETACHED disk image(s) detached"
+    return "$failed"
+}
+
+# setup's "disk-images": does attaching and detaching work at all? (On 2026-12-27 it hung for two hours on the owner's Mac, and every
+# job ran into time limits one by one.) Images an earlier job left are detached first: if that works, the job can go on
+checkDiskImages()
+{
+    local dir step rc start=$SECONDS limit=30 # (12 s for all three calls seen on a healthy Mac)
+    diskImageError()
+    {
+        echo "::error::disk images don't work on the self-hosted Mac: $1. The job stops here because its tests need them. Owner: see" \
+             "\"When disk images hang\" in CONTRIBUTING.md (what to look at while it lasts; a restart of the Mac may be needed), or set the" \
+             "repository variable MACOS_RUNNER=hosted"
+    }
+    ROOTS="$(ourRoots "${GITHUB_WORKSPACE:-}" "$RUNNER_TEMP")"
+    detachImages "disk images of earlier jobs: " || { diskImageError "an image an earlier job left can't be detached, or the list of images can't be had (see the warning above)"; return 1; }
+    [ "$DETACHED" -eq 0 ] || echo "::warning::$DETACHED disk image(s) of an earlier job were still attached (its cleanup did not finish?); detached now"
+
+    dir="$(mktemp -d "${RUNNER_TEMP%/}/ffs-disk-image-trial.XXXXXX")" && mkdir "$dir/mnt" || return 1
+    for step in create attach detach; do
+        case "$step" in
+            create) set -- -size 4m -fs HFS+ -volname FFSTRIAL "$dir/trial.dmg" ;;
+            attach) set -- -nobrowse -noverify -noautoopen -mountpoint "$dir/mnt" "$dir/trial.dmg" ;;
+            detach) set -- "$dir/mnt" ;;
+        esac
+        rc=0; "$TIME_LIMIT" "$limit" hdiutil "$step" -quiet "$@" > /dev/null 2>&1 || rc=$?
+        [ "$rc" -ne 0 ] || continue
+        [ "$step" = create ] || detachImages "disk image trial: " || true # also after a failed attach: it may be attached all the same
+        rm -rf "$dir" || true
+        if [ "$rc" -eq 124 ]; then rc="no answer within $limit s"; else rc="exit code $rc"; fi
+        diskImageError "\"hdiutil $step\" of a tiny test image failed ($rc)"
+        return 1
+    done
+    rm -rf "$dir"
+    echo "disk images: a test image was created, attached and detached in $((SECONDS - start)) s"
+}
+
+cmd_detach_image() # <image file>
+{
+    local dir
+    [ $# -eq 1 ] && [ -n "$1" ] || { echo "usage: mac-runner.sh detach-image <image file>" >&2; exit 2; }
+    dir="$(cd -P -- "$(dirname "$1")" && pwd -P)" || exit 1
+    ROOTS="" ONLY_IMAGE="${dir%/}/$(basename "$1")" # hdiutil lists resolved paths
+    detachImages "detach-image: "
+}
+
+# cleanup runs in stages, each a process of its own (mac-runner.sh __stage) with set -e in force (a stage stops at its first
+# unexpected failure) and a time limit, whatever the stages before it did; GitHub gives a cancelled job 5 minutes for all of them,
+# so the owner's preferences come before everything that may take long. The failed ones are listed at the end and make cleanup fail. Idempotent: a second cleanup in one job
 # (after the first removed $RUNNER_TEMP's folders, TMPDIR and the state of setup among them) finds nothing to do and succeeds.
 CLEANUP_FAILED=""
-runStage() # <name> <function>; not inside "if", "&&" or "||" (bash would ignore set -e in the stage)
+runStage() # <name> <time limit in seconds>
 {
-    local rc
-    set +e
-    (
-        set -e
-        if [ "${FFS_CI_SELF_TEST_FAIL_STAGE:-}" = "$1" ]; then echo "cleanup: $1: failure injected by the self-test"; exit 1; fi
-        "$2"
-    )
-    rc=$?
-    set -e
-    if [ "$rc" -ne 0 ]; then
-        echo "::error::cleanup: stage \"$1\" failed (exit code $rc); the other stages ran"
-        CLEANUP_FAILED="$CLEANUP_FAILED $1"
+    local rc=0
+    ROOTS="$ROOTS" CLEANUP_PID=$$ "$TIME_LIMIT" "$2" "$SELF" __stage "$1" || rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    if [ "$rc" -eq 124 ]; then
+        echo "::error::cleanup: stage \"$1\" ran out of time ($2 s) and was ended; the other stages run all the same"
+    else
+        echo "::error::cleanup: stage \"$1\" failed (exit code $rc); the other stages run all the same"
     fi
+    CLEANUP_FAILED="$CLEANUP_FAILED $1"
+}
+cmd_stage() # <name>: a stage, in the process runStage starts
+{
+    if [ "${FFS_CI_SELF_TEST_FAIL_STAGE:-}" = "$1" ]; then echo "cleanup: $1: failure injected by the self-test"; exit 1; fi
+    case "$1" in
+        processes)       cleanupProcesses ;;
+        preferences)     cleanupPreferences ;;
+        disk-images)     cleanupImages ;;
+        trash)           cleanupTrash ;;
+        crash-reports)   cleanupCrashReports ;;
+        launch-services) cleanupLaunchServices ;;
+        build-output)    cleanupBuildOutput ;;
+        cache)           cleanupCache ;;
+        *) echo "mac-runner.sh: unknown cleanup stage $1" >&2; exit 2 ;;
+    esac
 }
 
 # 1. processes from the checkout or $RUNNER_TEMP (apps, crashpad_handler, test binaries) that are still running
@@ -420,81 +514,8 @@ cleanupProcesses()
     echo "cleanup: $n leftover process(es) ended"
 }
 
-# 2. disk images attached from the checkout or $RUNNER_TEMP (the tests' FAT/APFS images, the DMG checks); a list that can't be
-#    read is an error, not "0 detached". The list goes to a file of its own in $RUNNER_TEMP, not under TMPDIR, which an earlier
-#    cleanup may have removed
-cleanupImages()
-{
-    command -v hdiutil > /dev/null || { echo "cleanup: no hdiutil (not macOS): no disk images to check"; return 0; }
-    local dev devs n=0 failed=0
-    info="$(mktemp "${RUNNER_TEMP%/}/ffs-cleanup-hdiutil.XXXXXX")"
-    trap 'rm -f "$info"' EXIT # (this stage's subshell; info is not local, so that the trap still sees it)
-    hdiutil info -plist > "$info" || { echo "::warning::cleanup: hdiutil info failed: disk images of this job not checked"; return 1; }
-    devs="$(attachedImages "$info")" || { echo "::warning::cleanup: hdiutil's image list could not be read: disk images of this job not checked"; return 1; }
-    while IFS= read -r dev; do
-        [ -n "$dev" ] || continue
-        hdiutil detach -force "$dev" > /dev/null 2>&1 && n=$((n + 1)) || { echo "::warning::cleanup: could not detach $dev"; failed=1; }
-    done <<< "$devs"
-    echo "cleanup: $n disk image(s) detached"
-    return "$failed"
-}
-
-# 3. what the tests moved to the trash and did not delete themselves (cancelled run): only listed paths that trashItemOk
-#    accepts; nothing else in the trash is looked at
-cleanupTrash()
-{
-    local item n=0 refused=0 failed=0
-    if [ -f "$STATE_DIR/trash.log" ]; then
-        while IFS= read -r item; do
-            [ -n "$item" ] || continue
-            # the tests note every place an item may end up at (e.g. also the trash of a volume that has none): only what is
-            # there is checked and deleted
-            [ -e "$item" ] || [ -L "$item" ] || continue
-            if ! trashItemOk "$item"; then refused=$((refused + 1)); continue; fi
-            rm -rf -- "$item" && n=$((n + 1)) || { echo "::warning::cleanup: could not delete a test item from the trash"; failed=1; }
-        done < "$STATE_DIR/trash.log"
-    fi
-    echo "cleanup: $n test item(s) deleted from the trash"
-    [ "$refused" -eq 0 ] || echo "::warning::cleanup: $refused existing path(s) in the trash log refused (not a test item directly in a trash folder): left alone"
-    return "$failed"
-}
-
-# 4. crash reports of our binaries written during this job (not uploaded, not printed: they hold machine details)
-cleanupCrashReports()
-{
-    local report reports n=0 r failed=0 patterns=() dir="$HOME/Library/Logs/DiagnosticReports"
-    while IFS= read -r r; do # each root as given and resolved, plain and as JSON writes it ("/" as "\/" in .ips files)
-        patterns+=(-e "$r/" -e "$(sed 's#/#\\/#g' <<< "$r/")")
-    done <<< "$ROOTS"
-    if [ -f "$STATE_DIR/job-start" ] && [ -d "$dir" ]; then
-        # (find fails on a subfolder it may not read: what it listed is still checked)
-        reports="$(find "$dir" -type f -newer "$STATE_DIR/job-start" 2>/dev/null)" || echo "::warning::cleanup: not all of DiagnosticReports could be searched"
-        while IFS= read -r report; do
-            [ -n "$report" ] || continue
-            if grep -qF "${patterns[@]}" "$report" 2>/dev/null; then rm -f "$report" && n=$((n + 1)) || failed=1; fi
-        done <<< "$reports"
-    fi
-    echo "cleanup: $n crash report(s) of test binaries deleted"
-    return "$failed"
-}
-
-# 5. Launch Services: forget app bundles registered from the checkout or $RUNNER_TEMP (started apps register themselves)
-cleanupLaunchServices()
-{
-    local lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-    local path n=0 failed=0
-    [ -x "$lsregister" ] || { echo "cleanup: no lsregister (not macOS): no app bundles to unregister"; return 0; }
-    dump="$(mktemp "${RUNNER_TEMP%/}/ffs-cleanup-lsregister.XXXXXX")"
-    trap 'rm -f "$dump"' EXIT
-    "$lsregister" -dump > "$dump" 2>/dev/null || { echo "::warning::cleanup: lsregister -dump failed: app bundles of this job not unregistered"; return 1; }
-    while IFS= read -r path; do
-        if ourPath "$path"; then "$lsregister" -u "$path" > /dev/null 2>&1 && n=$((n + 1)) || failed=1; fi
-    done < <(sed -nE 's/^path: +(.*\.app)( \(0x[0-9a-f]+\))?$/\1/p' "$dump" | sort -u)
-    echo "cleanup: $n app bundle(s) unregistered from Launch Services"
-    return "$failed"
-}
-
-# 6. the apps' preferences and saved window state as setup found them (see cmd_setup: only what it recorded is touched)
+# 2. the apps' preferences and saved window state as setup found them (see cmd_setup: only what it recorded is touched). After the
+#    processes: a running app writes its preferences when it ends
 cleanupPreferences()
 {
     [ -d "$STATE_DIR" ] || { echo "cleanup: no state of setup (an earlier cleanup of this job used it): preferences left as they are"; return 0; }
@@ -518,6 +539,69 @@ cleanupPreferences()
         done
     done
     echo "cleanup: preferences, saved state, caches and HTTP storage of the apps as found"
+    return "$failed"
+}
+
+# 3. disk images attached from the checkout or $RUNNER_TEMP (the tests' FAT/APFS images, the DMG checks). After the preferences:
+#    this is the stage that hangs when macOS's disk image service does
+cleanupImages()
+{
+    command -v hdiutil > /dev/null || { echo "cleanup: no hdiutil (not macOS): no disk images to check"; return 0; }
+    detachImages "cleanup: "
+}
+
+# 4. what the tests moved to the trash and did not delete themselves (cancelled run): only listed paths that trashItemOk
+#    accepts; nothing else in the trash is looked at
+cleanupTrash()
+{
+    local item n=0 refused=0 failed=0
+    if [ -f "$STATE_DIR/trash.log" ]; then
+        while IFS= read -r item; do
+            [ -n "$item" ] || continue
+            # the tests note every place an item may end up at (e.g. also the trash of a volume that has none): only what is
+            # there is checked and deleted
+            [ -e "$item" ] || [ -L "$item" ] || continue
+            if ! trashItemOk "$item"; then refused=$((refused + 1)); continue; fi
+            rm -rf -- "$item" && n=$((n + 1)) || { echo "::warning::cleanup: could not delete a test item from the trash"; failed=1; }
+        done < "$STATE_DIR/trash.log"
+    fi
+    echo "cleanup: $n test item(s) deleted from the trash"
+    [ "$refused" -eq 0 ] || echo "::warning::cleanup: $refused existing path(s) in the trash log refused (not a test item directly in a trash folder): left alone"
+    return "$failed"
+}
+
+# 5. crash reports of our binaries written during this job (not uploaded, not printed: they hold machine details)
+cleanupCrashReports()
+{
+    local report reports n=0 r failed=0 patterns=() dir="$HOME/Library/Logs/DiagnosticReports"
+    while IFS= read -r r; do # each root as given and resolved, plain and as JSON writes it ("/" as "\/" in .ips files)
+        patterns+=(-e "$r/" -e "$(sed 's#/#\\/#g' <<< "$r/")")
+    done <<< "$ROOTS"
+    if [ -f "$STATE_DIR/job-start" ] && [ -d "$dir" ]; then
+        # (find fails on a subfolder it may not read: what it listed is still checked)
+        reports="$(find "$dir" -type f -newer "$STATE_DIR/job-start" 2>/dev/null)" || echo "::warning::cleanup: not all of DiagnosticReports could be searched"
+        while IFS= read -r report; do
+            [ -n "$report" ] || continue
+            if grep -qF "${patterns[@]}" "$report" 2>/dev/null; then rm -f "$report" && n=$((n + 1)) || failed=1; fi
+        done <<< "$reports"
+    fi
+    echo "cleanup: $n crash report(s) of test binaries deleted"
+    return "$failed"
+}
+
+# 6. Launch Services: forget app bundles registered from the checkout or $RUNNER_TEMP (started apps register themselves)
+cleanupLaunchServices()
+{
+    local lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+    local path n=0 failed=0
+    [ -x "$lsregister" ] || { echo "cleanup: no lsregister (not macOS): no app bundles to unregister"; return 0; }
+    dump="$(mktemp "${RUNNER_TEMP%/}/ffs-cleanup-lsregister.XXXXXX")"
+    trap 'rm -f "$dump"' EXIT
+    "$lsregister" -dump > "$dump" 2>/dev/null || { echo "::warning::cleanup: lsregister -dump failed: app bundles of this job not unregistered"; return 1; }
+    while IFS= read -r path; do
+        if ourPath "$path"; then "$lsregister" -u "$path" > /dev/null 2>&1 && n=$((n + 1)) || failed=1; fi
+    done < <(sed -nE 's/^path: +(.*\.app)( \(0x[0-9a-f]+\))?$/\1/p' "$dump" | sort -u)
+    echo "cleanup: $n app bundle(s) unregistered from Launch Services"
     return "$failed"
 }
 
@@ -557,14 +641,14 @@ cmd_cleanup()
     [ -n "${GITHUB_WORKSPACE:-}" ] && [ -n "${RUNNER_TEMP:-}" ] || { echo "cleanup: GITHUB_WORKSPACE/RUNNER_TEMP not set" >&2; exit 2; }
 
     ROOTS="$(ourRoots "$GITHUB_WORKSPACE" "$RUNNER_TEMP")"
-    runStage processes      cleanupProcesses
-    runStage disk-images    cleanupImages
-    runStage trash          cleanupTrash
-    runStage crash-reports  cleanupCrashReports
-    runStage launch-services cleanupLaunchServices
-    runStage preferences    cleanupPreferences
-    runStage build-output   cleanupBuildOutput
-    runStage cache          cleanupCache
+    runStage processes       30
+    runStage preferences     30
+    runStage disk-images     75 # longer than detachImages' own limits together
+    runStage trash           30
+    runStage crash-reports   30
+    runStage launch-services 60
+    runStage build-output    120
+    runStage cache           60
     echo "cleanup: $(df -h "$GITHUB_WORKSPACE" | awk 'NR == 2 { print $4 }') free"
     if [ -n "$CLEANUP_FAILED" ]; then
         echo "::error::cleanup: failed stage(s):$CLEANUP_FAILED (see the warnings above); the Mac may need a look"
@@ -820,6 +904,63 @@ x"
     check 0 "cleanup: the failing stage is named"     grep -qF 'stage "disk-images" failed' "$job/cleanup.log"
     check 0 "cleanup: the stages after it ran"        test ! -e "$job/ws/.build" -a ! -e "$job/cache/.tmp.2"
 
+    # an hdiutil that hangs: every call ends, cleanup restores the preferences first and goes on after the disk image stage, setup's
+    # check fails. The fakes answer "info" with an empty list or one image of this job, and note their calls
+    local fake="$base/fake" info="$base/fake-info.plist"
+    mkdir -p "$fake" "$job/ws" "$job/rt"
+    cat > "$fake/hdiutil" <<'EOF'
+#!/bin/bash
+echo "$1" >> "$FAKE_LOG"
+case " $FAKE_HANG " in (*" $1 "*) exec sleep 300 ;; esac
+case " $FAKE_FAIL " in (*" $1 "*) exit 1 ;; esac
+if [ "$1" = info ]; then cat "$FAKE_INFO"; fi
+EOF
+    printf '#!/bin/bash\necho "defaults $1 $2" >> "$FAKE_LOG"\n' > "$fake/defaults"
+    chmod +x "$fake/hdiutil" "$fake/defaults"
+    fakeInfo() # [<image file>]: the image list
+    {
+        echo '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>images</key><array>'
+        [ $# -eq 0 ] || echo "<dict><key>image-path</key><string>$1</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk999</string></dict></array></dict>"
+        echo '</array></dict></plist>'
+    } > "$info"
+    trial() # <VAR=value>...
+    {
+        : > "$base/fake.log"
+        env PATH="$fake:$PATH" FAKE_INFO="$info" FAKE_LOG="$base/fake.log" FAKE_HANG="" FAKE_FAIL="" GITHUB_WORKSPACE="$job/ws" RUNNER_TEMP="$job/rt" "$@" \
+            "$0" __check-disk-images > "$base/trial.log" 2>&1
+    }
+    calls() { tr '\n' ' ' < "$base/fake.log"; }
+    if [ -x /usr/libexec/PlistBuddy ]; then
+        fakeInfo
+        check 0 "disk image check: passes"             trial
+        check 0 "disk image check: create, attach and detach tried" test "$(calls)" = "info create attach detach "
+        check 1 "disk image check: failed attach"      trial FAKE_FAIL=attach
+        check 0 "disk image check: ... looks for the image afterwards" test "$(calls)" = "info create attach info "
+        check 0 "disk image check: ... names the call and the advice" grep -qE '^::error::.*"hdiutil attach".*exit code 1.*When disk images hang' "$base/trial.log"
+        check 1 "disk image check: hanging list"       trial FAKE_HANG=info
+        check 0 "disk image check: ... fails with the advice" grep -q '^::error::.*When disk images hang' "$base/trial.log"
+        fakeInfo "$job/rt/tmp/x/volume.dmg"
+        check 0 "disk image check: leftover image detached" trial
+        check 0 "disk image check: ... before the trial, with a warning" test "$(calls)" = "info detach create attach detach " -a "$(grep -c '::warning::1 disk image' "$base/trial.log")" = 1
+        check 1 "disk image check: leftover image that can't be detached" trial FAKE_FAIL=detach
+        fakeInfo "/somewhere/else/volume.dmg"
+        check 0 "disk image check: other images left alone" trial
+        check 0 "disk image check: ... not detached"   test "$(calls)" = "info create attach detach "
+        check 1 "disk image check: no trial folder left" quiet ls -d "$job/rt"/ffs-*
+
+        fakeInfo "$job/rt/tmp/x/volume.dmg"
+        mkdir -p "$job/ws/.build/z" "$job/rt/ffs-ci-state"
+        touch "$job/rt/ffs-ci-state/io.github.cuong-tran.ffs-ci-self-test.plist" # what setup saved (the fake "defaults" notes the import)
+        : > "$base/fake.log"
+        check 1 "cleanup: a hanging detach fails cleanup" jobCleanup PATH="$fake:$PATH" FAKE_INFO="$info" FAKE_LOG="$base/fake.log" FAKE_HANG=detach FAKE_FAIL=""
+        check 0 "cleanup: ... with a message"          grep -qF 'could not detach /dev/disk999: hdiutil did not answer within 20 s' "$job/cleanup.log"
+        check 0 "cleanup: ... the preferences were restored before it" test "$(calls)" = "defaults import io.github.cuong-tran.ffs-ci-self-test info detach "
+        check 0 "cleanup: ... the stages after it ran" test ! -e "$job/ws/.build"
+        check 1 "cleanup: ... no other stage failed"   grep -qE 'stage "([^d]|d[^i])' "$job/cleanup.log"
+    else
+        echo "skipped: hanging hdiutil (no PlistBuddy: not macOS)"
+    fi
+
     # disk image list (macOS: PlistBuddy)
     if [ -x /usr/libexec/PlistBuddy ]; then
         ROOTS="$(ourRoots "$base/ws")"
@@ -848,11 +989,14 @@ case "${1:-}" in
     setup)          shift; cmd_setup "$@" ;;
     require-gui)    cmd_require_gui ;;
     cache)          shift; cmd_cache "$@" ;;
+    detach-image)   shift; cmd_detach_image "$@" ;;
     cleanup)        cmd_cleanup ;;
     scrub)          shift; cmd_scrub "$@" ;;
     check-binaries) shift; cmd_check_binaries "$@" ;;
     self-test)      cmd_self_test ;;
+    __stage)        cmd_stage "$2" ;; # for cleanup
+    __check-disk-images) checkDiskImages ;; # for the self-test
     __cache-entry)  cacheEntry "$2" > /dev/null ;; # for the self-test
     __trash-ok)     trashItemOk "$2" ;; # for the self-test (a fresh process for another FFS_CI_TRASH_HOME)
-    *) echo "usage: mac-runner.sh setup <need>... | require-gui | cache restore <key> <path> | cache save <kind> <key> <path> | cleanup | scrub <file>... | check-binaries <file>... | self-test" >&2; exit 2 ;;
+    *) echo "usage: mac-runner.sh setup <need>... | require-gui | cache restore <key> <path> | cache save <kind> <key> <path> | detach-image <image file> | cleanup | scrub <file>... | check-binaries <file>... | self-test" >&2; exit 2 ;;
 esac

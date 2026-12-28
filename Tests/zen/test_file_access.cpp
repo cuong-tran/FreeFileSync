@@ -8,6 +8,7 @@
 #include <zen/process_exec.h>
 #include <zen/extra_log.h>
 #include "test.h"
+#include "disk_image_mac.h"
 
 using namespace zen;
 using namespace zentest;
@@ -610,10 +611,8 @@ TEST_CASE(fileAccessMacSecondVolume)
     const Zstring imagePath = appendPath(testDir, "fat.dmg");
     const Zstring mountPath = appendPath(testDir, "mnt");
     createDirectory(mountPath);
-    runShell("hdiutil create -quiet -size 32m -fs MS-DOS -volname ZENTEST " + escapeCommandArg(imagePath)); //throw SysError
-    runShell("hdiutil attach -quiet -nobrowse -noverify -noautoopen -mountpoint " + escapeCommandArg(mountPath) + ' ' + escapeCommandArg(imagePath));
-    ZEN_ON_SCOPE_EXIT(try { runShell("hdiutil detach -quiet -force " + escapeCommandArg(mountPath)); }
-                      catch (const SysError& e) { reportFailure(__FILE__, __LINE__, "hdiutil detach: " + utfTo<std::string>(e.toString())); });
+    DiskImage image(imagePath, "32m", "MS-DOS", "ZENTEST"); //throw SysError
+    image.attach(mountPath); //throw SysError; detached at the end of the test
     (void)fetchExtraLog(); //start empty
 
     int64_t freeSpace = 0;

@@ -172,6 +172,8 @@ TEST_ROOT="$SANDBOX/tests"
 if [ ${#RUNNER[@]} -gt 0 ] && [[ "$(basename "${RUNNER[0]}")" == wine* ]]; then
     TEST_ROOT="$(winepath -w "$TEST_ROOT")"
 fi
+# FFS_TEST_TOOLS: time-limit.pl and mac-runner.sh, which the macOS tests use for disk images (Tests/zen/disk_image_mac.h)
+FFS_TEST_TOOLS="$ROOT/.github/build" \
 ZEN_TEST_REAL_HOME="${HOME:-}" HOME="$SANDBOX/home" XDG_DATA_HOME="$SANDBOX/home/.local/share" XDG_CONFIG_HOME="$SANDBOX/home/.config" \
 ZEN_TEST_SANDBOX="$SANDBOX" ZEN_TEST_VAR="zen test value" ZEN_TEST_EMPTY="" \
     "${RUNNER[@]}" "$BIN/zen_test$EXE" --root "$TEST_ROOT" "$@"

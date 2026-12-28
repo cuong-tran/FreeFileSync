@@ -14,6 +14,7 @@ on:
       - '.github/workflows/zen-tests.yml'
       - '.github/build/common.sh' #FFS_MACOS_DEPLOYMENT_TARGET, FFS_LLVM_MINGW_VERSION
       - '.github/build/mac-runner.sh' #macOS runner setup and cleanup
+      - '.github/build/time-limit.pl'
       - '.github/build/select-xcode.sh'
       - '.github/build/fetch-llvm-mingw.sh' #Windows toolchain
       - 'FreeFileSync/Source/platform.mk' #winTargetFlags
@@ -24,6 +25,7 @@ on:
       - '.github/workflows/zen-tests.yml'
       - '.github/build/common.sh' #FFS_MACOS_DEPLOYMENT_TARGET, FFS_LLVM_MINGW_VERSION
       - '.github/build/mac-runner.sh' #macOS runner setup and cleanup
+      - '.github/build/time-limit.pl'
       - '.github/build/select-xcode.sh'
       - '.github/build/fetch-llvm-mingw.sh' #Windows toolchain
       - 'FreeFileSync/Source/platform.mk' #winTargetFlags
@@ -114,7 +116,7 @@ jobs:
       #self-hosted: masks private names, checks the tools (installs nothing), TMPDIR into $RUNNER_TEMP
       - name: Prepare the runner (macOS)
         if: matrix.platform == 'macos'
-        run: .github/build/mac-runner.sh setup bash
+        run: .github/build/mac-runner.sh setup bash disk-images
       - name: Select Xcode
         if: ${{ !cancelled() && matrix.platform == 'macos' }} #also after a failed setup: one run lists everything missing
         run: .github/build/select-xcode.sh --github-env

@@ -24,6 +24,7 @@ on:
       - 'wx+/**' #headers of config.h, icon_buffer.cpp and afs/abstract.h (image_holder.h)
       - 'Tests/sync/**'
       - 'Tests/zen/test.h'
+      - 'Tests/zen/disk_image_mac.h'
       - '.github/build/**'
       - 'Bugs.txt'
       - '.github/workflows/sync-tests.yml'
@@ -161,7 +162,7 @@ jobs:
       - name: Prepare the runner (macOS)
         if: matrix.platform == 'macos'
         id: runner
-        run: .github/build/mac-runner.sh setup bash build python3 ccache
+        run: .github/build/mac-runner.sh setup bash build python3 ccache disk-images
 
       - name: Select Xcode
         if: ${{ !cancelled() && matrix.platform == 'macos' }} #also after a failed setup: one run lists everything missing

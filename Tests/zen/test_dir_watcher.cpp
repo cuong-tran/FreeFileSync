@@ -3,10 +3,9 @@
 #include <thread>
 #include <zen/dir_watcher.h>
 #include <zen/file_access.h>
-#include <zen/process_exec.h>
-#include <zen/scope_guard.h>
 #include "test.h"
 #include "watcher_helper.h"
+#include "disk_image_mac.h"
 
 using namespace zen;
 using namespace zentest;
@@ -150,23 +149,12 @@ TEST_CASE(dirWatcher)
 
 
 #ifdef ZEN_MAC
-namespace
-{
-void runShell(const Zstring& cmdLine) //throw SysError
-{
-    if (const auto [exitCode, output] = consoleExecute(cmdLine, std::nullopt); //throw SysError, SysErrorTimeOut
-        exitCode != 0)
-        throw SysError(L"exit code " + numberTo<std::wstring>(exitCode) + L": " + utfTo<std::wstring>(cmdLine) + L"\n" + utfTo<std::wstring>(output));
-}
-}
-
-
 //macOS: unmounting a volume below the watched folder is a change of that folder, unmounting the watched folder's own volume
 //makes the base folder unavailable (disk images, attached without admin rights)
 TEST_CASE(dirWatcherUnmount)
 {
     const Zstring imagePath = appendPath(testDir, "volume.dmg");
-    runShell("hdiutil create -quiet -size 16m -fs APFS -volname ZENWATCH " + escapeCommandArg(imagePath)); //throw SysError
+    DiskImage image(imagePath, "16m", "APFS", "ZENWATCH"); //throw SysError
 
     auto waitAny = [](DirWatcher& watcher, std::vector<DirWatcher::Change>& changes, std::chrono::milliseconds duration) //collect all changes
     {
@@ -185,13 +173,10 @@ TEST_CASE(dirWatcherUnmount)
         const Zstring mountPath = appendPath(watchedPath, "mnt");
         createDirectory(watchedPath);
         createDirectory(mountPath);
-        runShell("hdiutil attach -quiet -nobrowse -noverify -noautoopen -mountpoint " + escapeCommandArg(mountPath) + ' ' + escapeCommandArg(imagePath));
-        bool attached = true;
-        ZEN_ON_SCOPE_EXIT(if (attached) try { runShell("hdiutil detach -quiet -force " + escapeCommandArg(mountPath)); } catch (SysError&) {});
+        image.attach(mountPath); //throw SysError
 
         DirWatcher watcher(watchedPath); //throw FileError
-        runShell("hdiutil detach -quiet " + escapeCommandArg(mountPath));
-        attached = false;
+        image.detach(false /*force*/); //throw SysError
 
         std::vector<DirWatcher::Change> changes;
         waitAny(watcher, changes, std::chrono::seconds(2));
@@ -214,15 +199,12 @@ TEST_CASE(dirWatcherUnmount)
     {
         const Zstring mountPath = appendPath(testDir, "mnt2");
         createDirectory(mountPath);
-        runShell("hdiutil attach -quiet -nobrowse -noverify -noautoopen -mountpoint " + escapeCommandArg(mountPath) + ' ' + escapeCommandArg(imagePath));
-        bool attached = true;
-        ZEN_ON_SCOPE_EXIT(if (attached) try { runShell("hdiutil detach -quiet -force " + escapeCommandArg(mountPath)); } catch (SysError&) {});
+        image.attach(mountPath); //throw SysError
 
         const Zstring watchedPath = appendPath(mountPath, "watched on volume");
         createDirectory(watchedPath);
         DirWatcher watcher(watchedPath); //throw FileError
-        runShell("hdiutil detach -quiet -force " + escapeCommandArg(mountPath));
-        attached = false;
+        image.detach(true /*force*/); //throw SysError
 
         std::vector<DirWatcher::Change> backlog;
         if (!waitForChange(watcher, [&](const DirWatcher::Change& c)
