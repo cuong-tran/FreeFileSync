@@ -161,7 +161,7 @@ cmd_setup()
 
     # what an earlier job's cleanup could not restore comes first: saving now would take the tests' preferences for the owner's
     rm -f "$STATE_DIR/owner-state-saved"
-    if ls "$OWNER_STATE"/*.print > /dev/null 2>&1 && ! PREFERENCES_CALL_LIMIT=30 "$TIME_LIMIT" 300 "$SELF" __stage preferences; then
+    if anyOwed && ! PREFERENCES_CALL_LIMIT=30 "$TIME_LIMIT" 300 "$SELF" __stage preferences; then
         echo "::error::the owner's app preferences, which the cleanup of an earlier job could not restore, can't be restored now either. They are" \
              "kept, and the job stops here, before it changes anything. Owner: see \"When preferences can't be restored\" in CONTRIBUTING.md"
         exit 1
@@ -170,18 +170,18 @@ cmd_setup()
     [ "$diskImages" = no ] || checkDiskImages || exit 1
 
     # the apps' preferences and saved window state, as found: cleanup puts them back (the start checks give the apps a fresh
-    # HOME, but macOS keeps both per bundle id in the real home folder). What can't be read is not saved, and cleanup leaves it
-    # alone: never taken for "there was none", or cleanup would delete the owner's preferences.
-    local id d rc CALL_LIMIT=30
+    # HOME, but macOS keeps both per bundle id in the real home folder). What can't be saved, and
+    # isn't known to be absent, stops the job before it starts an app: without a copy the tests' state would stay, and the next job
+    # would save it as the owner's.
+    local id d CALL_LIMIT="${SETUP_CALL_LIMIT:-30}" # (the variable is for the self-test)
     mkdir -p -m 700 "$OWNER_STATE"
     for id in $BUNDLE_IDS; do
         for d in plist savedState; do
-            rc=0; saveItem "$id" "$d" 2>/dev/null || rc=$? # (errors would show paths)
-            case "$rc" in
-                0) ;;
-                2) echo "::warning::the $d of $id could not be read: cleanup leaves it alone" ;;
-                *) echo "::error::could not save the $d of $id for cleanup"; exit 1 ;;
-            esac
+            saveItem "$id" "$d" 2>/dev/null || { # (errors would show paths)
+                echo "::error::the $d of $id could not be read and saved for cleanup: the job stops here, before it changes anything. Owner: see" \
+                     "\"When preferences can't be restored\" in CONTRIBUTING.md"
+                exit 1
+            }
         done
         # what macOS keeps per bundle id beside them (seen on the owner's Mac): removed by cleanup only if setup found none
         for d in Caches HTTPStorages; do
@@ -194,71 +194,101 @@ cmd_setup()
 
 # --- the owner's app preferences and saved window state ---
 # An item is one of them for one bundle id: "plist" (the defaults domain) or "savedState" (the folder). $OWNER_STATE holds, for each
-# item that is not known to be restored:
-#   <id>.<item>.print   fingerprint of the owner's state ("absent": there was none); written last, makes the item count
-#   <id>.<item>.data    the owner's state
-#   <id>.<item>.left    fingerprint of the state the job left behind, if cleanup could take it
+# item that is not known to be restored, a folder <id>.<item> (made complete and removed by renaming it, so it is never half there):
+#   print      fingerprint of the owner's state ("absent": there was none)
+#   data       the owner's state
+#   left       fingerprint of the state the job left behind, if cleanup could take it
+#   restored   it is restored, only the folder could not be removed
 # A kept item is a restore that is owed, and doubt resolves towards the owner's copy: a later job restores it unless the state in the
 # home folder is known to be newer, i.e. there is a .left, and the state is neither that one nor empty. Whatever is not used is put
 # aside (aside.*), never deleted, unless it is known to be the job's.
 CALL_LIMIT="${PREFERENCES_CALL_LIMIT:-8}" # seconds for one "defaults" or "ditto" call: cleanup's; setup has more time (30)
 
+owed() { [ -f "$OWNER_STATE/$1.$2/print" ] && [ ! -e "$OWNER_STATE/$1.$2/restored" ]; } # <id> <item>
+anyOwed()
+{
+    local id
+    for id in $BUNDLE_IDS; do if owed "$id" plist || owed "$id" savedState; then return 0; fi; done
+    return 1
+}
+
 itemPrint() # <id> <item>: fingerprint of the state in the home folder, "absent" also for an empty one; fails if it can't be read
 {
-    local dir out
+    local out dir="$HOME/Library/Saved Application State/$1.savedState"
     case "$2" in
         plist) # a domain that does not exist, or was deleted (then "defaults read" prints an empty dictionary), exports as an empty one
             out="$("$TIME_LIMIT" "$CALL_LIMIT" defaults export "$1" - 2>/dev/null)" && [ -n "$out" ] || return 1
             if grep -qx '<dict/>' <<< "$out"; then echo absent; return 0; fi # (not indented: the top level)
             printf '%s\n' "$out" | shasum -a 256 ;;
         savedState)
-            dir="$HOME/Library/Saved Application State/$1.savedState"
-            if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then echo absent; return 0; fi
-            out="$(cd "$dir" && find . | LC_ALL=C sort && find . -type l -exec readlink {} \; && # names and content, no times
-                   find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort)" || return 1
-            printf '%s\n' "$out" | shasum -a 256 ;;
+            if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then echo absent; else dataPrint "$dir"; fi ;;
     esac
 }
 
-copyItem() # <id> <item> <target>: the state in the home folder
+dataPrint() # <file or folder>: the fingerprint of a copy, the same as itemPrint's of its original
 {
-    case "$2" in
-        plist)      "$TIME_LIMIT" "$CALL_LIMIT" defaults export "$1" - > "$3" 2>/dev/null ;;
-        savedState) "$TIME_LIMIT" "$CALL_LIMIT" ditto "$HOME/Library/Saved Application State/$1.savedState" "$3" 2>/dev/null ;;
-    esac
-}
-
-saveItem() # <id> <item>: 0 saved, 2 can't be read, 1 can't be saved
-{
-    local f="$OWNER_STATE/$1.$2" print out
-    rm -rf "$f.print" "$f.data" "$f.left" || return 1
-    if [ "$2" = plist ] && ! out="$("$TIME_LIMIT" "$CALL_LIMIT" defaults read "$1" 2>&1 > /dev/null)"; then
-        case "$out" in (*"does not exist"*|*"' not found"*) ;; (*) return 2 ;; esac # an error must not pass for "there are none"; (macOS 27: the latter)
+    local out
+    if [ -d "$1" ]; then
+        out="$(cd "$1" && find . | LC_ALL=C sort && find . -type l -exec readlink {} \; && # names and content, no times
+               find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort)" || return 1
+    else
+        out="$(cat "$1")" || return 1
     fi
-    print="$(itemPrint "$1" "$2")" || return 2
-    [ "$print" = absent ] || copyItem "$1" "$2" "$f.data" || return 1
-    echo "$print" > "$f.part" && mv "$f.part" "$f.print"
+    printf '%s\n' "$out" | shasum -a 256
+}
+
+copyItem() # <id> <item> <target>: copies the state in the home folder and prints its fingerprint; fails if the copy is not the same
+{
+    local print
+    print="$(itemPrint "$1" "$2")" || return 1
+    if [ "$print" != absent ]; then
+        case "$2" in
+            plist)      "$TIME_LIMIT" "$CALL_LIMIT" defaults export "$1" - > "$3" || return 1 ;;
+            savedState) "$TIME_LIMIT" "$CALL_LIMIT" ditto "$HOME/Library/Saved Application State/$1.savedState" "$3" || return 1 ;;
+        esac
+        [ "$(dataPrint "$3")" = "$print" ] || return 1 # (e.g. a full disk)
+    fi
+    echo "$print"
+}
+
+saveItem() # <id> <item>
+{
+    local f="$OWNER_STATE/$1.$2" print out try
+    if [ "$2" = plist ] && ! out="$("$TIME_LIMIT" "$CALL_LIMIT" defaults read "$1" 2>&1 > /dev/null)"; then
+        case "$out" in (*"does not exist"*|*"' not found"*) ;; (*) return 1 ;; esac # an error must not pass for "there are none"; (macOS 27: the latter)
+    fi
+    for try in 1 2 3; do # (an app of the owner's may be changing it just now)
+        [ "$try" = 1 ] || sleep 1
+        rm -rf "$f" "$f.new" "$f.done" && mkdir "$f.new" || return 1
+        if print="$(copyItem "$1" "$2" "$f.new/data")"; then
+            echo "$print" > "$f.new/print" && [ "$(cat "$f.new/print")" = "$print" ] && mv "$f.new" "$f"
+            return
+        fi
+    done
+    rm -rf "$f.new"
+    return 1
 }
 
 noteLeft() # <id> <item>: notes the state the job left behind. If that fails, a later job restores the item without comparing
 {
     local f="$OWNER_STATE/$1.$2" now
-    [ -f "$f.print" ] || return 0
-    rm -rf "$f.left"
-    now="$(itemPrint "$1" "$2")" && echo "$now" > "$f.part" && mv "$f.part" "$f.left" ||
+    owed "$1" "$2" || return 0
+    rm -rf "$f/left"
+    now="$(itemPrint "$1" "$2")" && echo "$now" > "$f/part" && mv "$f/part" "$f/left" ||
         echo "cleanup: the $2 of $1 the job left behind could not be noted"
 }
 
 restoreItem() # <id> <item> <yes: this job saved it, so what is there now is the job's; no: from an earlier job>
 {
-    local f="$OWNER_STATE/$1.$2" now="" want left="" dir="$HOME/Library/Saved Application State/$1.savedState"
-    [ -f "$f.print" ] || return 0
-    want="$(cat "$f.print")" || return 1
+    local f="$OWNER_STATE/$1.$2" now="" want left="" ok=yes dir="$HOME/Library/Saved Application State/$1.savedState"
+    owed "$1" "$2" || return 0
+    want="$(cat "$f/print")" || return 1
+    [ "$want" = absent ] || [ "$(dataPrint "$f/data")" = "$want" ] || return 1 # a damaged copy: nothing is done with it
     if [ "$2" = savedState ]; then # a swap (below) that was interrupted
         if [ ! -e "$dir" ] && [ -e "$dir.ffs-ci-old" ]; then mv "$dir.ffs-ci-old" "$dir" || return 1; fi
         rm -rf "$dir.ffs-ci-old" "$dir.ffs-ci-new" || return 1
     fi
-    left="$(grep -xE 'absent|[0-9a-f]{64}  -' "$f.left" 2>/dev/null)" || left=""
+    left="$(grep -xE 'absent|[0-9a-f]{64}  -' "$f/left" 2>/dev/null)" || left=""
     if [ "$3" = yes ]; then
         now="$left" # just noted; empty: unknown, but the job's all the same
     else
@@ -277,46 +307,51 @@ restoreItem() # <id> <item> <yes: this job saved it, so what is there now is the
     fi
     if [ "$now" != "$want" ]; then
         case "$2" in
-            plist)      restorePlist "$1" "$now" "$want" || return 1 ;;
-            savedState) # copied next to it, then swapped: never half a state
-                if [ "$want" != absent ]; then "$TIME_LIMIT" "$CALL_LIMIT" ditto "$f.data" "$dir.ffs-ci-new" || return 1; fi
-                if [ -e "$dir" ] || [ -L "$dir" ]; then mv "$dir" "$dir.ffs-ci-old" || return 1; fi
-                if [ "$want" != absent ]; then mv "$dir.ffs-ci-new" "$dir" || return 1; fi
-                rm -rf "$dir.ffs-ci-old" || return 1 ;;
+            plist)      restorePlist "$1" "$now" "$want" || ok=no ;;
+            savedState) restoreWindows "$f/data" "$dir" "$want" || ok=no ;;
         esac
+        # whatever the commands said: "defaults" ends with 0 even if a write was refused (locked file, full disk)
+        if [ "$ok" = no ] || [ "$(itemPrint "$1" "$2")" != "$want" ]; then noteLeft "$1" "$2"; return 1; fi
     fi
-    rm -rf "$f.print" "$f.data" "$f.left"
+    if ! { rm -rf "$f.done" && mv "$f" "$f.done"; }; then # the mark keeps a later job from restoring it again, over the owner's changes
+        touch "$f/restored" || return 1
+        return 0
+    fi
+    rm -rf "$f.done" || true
+}
+
+restoreWindows() # <data> <folder> <want>: copied next to it, checked, then swapped: never half a state
+{
+    if [ "$3" != absent ]; then
+        "$TIME_LIMIT" "$CALL_LIMIT" ditto "$1" "$2.ffs-ci-new" && [ "$(dataPrint "$2.ffs-ci-new")" = "$3" ] || return 1
+    fi
+    if [ -e "$2" ] || [ -L "$2" ]; then mv "$2" "$2.ffs-ci-old" || return 1; fi
+    if [ "$3" != absent ]; then mv "$2.ffs-ci-new" "$2" || return 1; fi
+    rm -rf "$2.ffs-ci-old"
 }
 
 # Deleted first, because "defaults import" only adds and replaces keys. The other order (import, then delete the surplus keys one by one)
 # would leave mixtures behind when it is interrupted, which no later job could tell from the owner's changes; this one leaves the job's
 # state, none, or the owner's, and a later job knows what to do with each. If deleting fails, the import is done all the same
-restorePlist() # <id> <now> <want>
+restorePlist() # <id> <now> <want>; the caller checks the result
 {
-    local f="$OWNER_STATE/$1.plist" deleted=yes
+    local f="$OWNER_STATE/$1.plist"
     if [ "$2" != absent ]; then
-        "$TIME_LIMIT" "$CALL_LIMIT" defaults delete "$1" > /dev/null 2>&1 || [ "$(itemPrint "$1" plist)" = absent ] || deleted=no
+        "$TIME_LIMIT" "$CALL_LIMIT" defaults delete "$1" > /dev/null 2>&1 || true
+        # not deleted: a mixture follows, neither the noted state nor the owner's work
+        [ "$3" = absent ] || [ "$(itemPrint "$1" plist)" = absent ] || rm -rf "$f/left" || return 1
     fi
-    if [ "$3" = absent ]; then [ "$deleted" = yes ]; return; fi
-    [ "$deleted" = yes ] || rm -rf "$f.left" || return 1 # a mixture follows: not the noted state any more, nor the owner's work
-    if "$TIME_LIMIT" "$CALL_LIMIT" defaults import "$1" "$f.data" > /dev/null 2>&1 && [ "$deleted" = yes ]; then return 0; fi
-    [ "$(itemPrint "$1" plist)" != "$3" ] || return 0
-    [ "$deleted" = yes ] || noteLeft "$1" plist
-    return 1
+    [ "$3" = absent ] || "$TIME_LIMIT" "$CALL_LIMIT" defaults import "$1" "$f/data" > /dev/null 2>&1 || true
 }
 
 putAside() # <id> <item> <saved: the kept copy; found: the state in the home folder>
 {
-    local aside f
+    local aside
     aside="$OWNER_STATE/aside.$(date +%Y%m%d-%H%M%S).$1.$2.$3"
+    [ ! -e "$aside" ] || return 1
+    if [ "$3" = saved ]; then mv "$OWNER_STATE/$1.$2" "$aside"; return; fi # as a whole
     mkdir "$aside" || return 1
-    if [ "$3" = found ]; then
-        copyItem "$1" "$2" "$aside/data" || { rm -rf "$aside"; return 1; }
-        return 0
-    fi
-    for f in data left print; do # .print last: without it the item no longer counts
-        [ ! -e "$OWNER_STATE/$1.$2.$f" ] || mv "$OWNER_STATE/$1.$2.$f" "$aside/$f" || return 1
-    done
+    copyItem "$1" "$2" "$aside/data" > /dev/null || { rm -rf "$aside"; return 1; }
 }
 
 cmd_require_gui()
@@ -662,7 +697,7 @@ cleanupPreferences()
         for item in savedState plist; do # all of them first: the restore of one may use up the time limit
             for id in $BUNDLE_IDS; do noteLeft "$id" "$item" 2>/dev/null || true; done # (errors would show paths)
         done
-    elif ! ls "$OWNER_STATE"/*.print > /dev/null 2>&1; then
+    elif ! anyOwed; then
         echo "cleanup: no saved preferences (setup did not get that far, or an earlier cleanup of this job restored them): left as they are"
         return 0
     fi
@@ -678,6 +713,10 @@ cleanupPreferences()
             fi
         done
     done
+    if [ "$own" = no ]; then
+        [ "$failed" -ne 0 ] || echo "cleanup: the preferences and saved state still kept are dealt with; setup of this job saved none"
+        return "$failed"
+    fi
     [ "$failed" -ne 0 ] || echo "cleanup: preferences, saved state, caches and HTTP storage of the apps as found"
     return "$failed"
 }
@@ -1130,6 +1169,7 @@ EOF
 f="$HOME/domains/$2"
 case " $FAKE_FAIL " in (*" $1 "*) exit 1 ;; esac
 case " $FAKE_SLOW " in (*" $1 "*) sleep 4 ;; esac
+case " $FAKE_NOOP " in (*" $1 "*) exit 0 ;; esac
 none() { echo "Error: Domain '$1' not found." >&2; exit 1; }
 case "$1" in # like the real one: a deleted domain (here an empty file) reads as an empty dictionary, and a second "delete" fails
     read)   [ -f "$f" ] || none "$2"; if [ -s "$f" ]; then cat "$f"; else printf '{\n}\n'; fi ;;
@@ -1138,7 +1178,7 @@ case "$1" in # like the real one: a deleted domain (here an empty file) reads as
     delete) [ -s "$f" ] || none "$2"; : > "$f" ;;
 esac
 EOF
-    printf '#!/bin/bash\ncase " $FAKE_FAIL " in (*" ditto "*) mkdir "$2"; exit 1 ;; esac\ncase " $FAKE_SLOW " in (*" ditto "*) mkdir "$2"; sleep 4 ;; esac\nexec /bin/cp -R "$1/" "$2"\n' > "$tools/ditto"
+    printf '#!/bin/bash\ncase " $FAKE_FAIL " in (*" ditto "*) mkdir "$2"; exit 1 ;; esac\ncase " $FAKE_NOOP " in (*" ditto "*) exit 0 ;; esac\ncase " $FAKE_SLOW " in (*" ditto "*) mkdir "$2"; sleep 4 ;; esac\nexec /bin/cp -R "$1/" "$2"\n' > "$tools/ditto"
     chmod +x "$tools/defaults" "$tools/ditto"
     prefsJob() # <setup|cleanup> <VAR=value>...: like the runner, "setup" starts with an empty $RUNNER_TEMP
     {
@@ -1148,7 +1188,7 @@ EOF
         [ "$cmd" = setup ] || set -- FFS_CI_SELF_TEST_PREFERENCES_LIMIT=20 PREFERENCES_CALL_LIMIT=2 "$@"
         env PATH="$tools:$PATH" HOME="$home" RUNNER_ENVIRONMENT=self-hosted RUNNER_WORKSPACE="$pjob" GITHUB_WORKSPACE="$pjob/ws" RUNNER_TEMP="$pjob/rt" \
             TMPDIR="$base" GITHUB_ENV="" GITHUB_OUTPUT="" FFS_CI_CACHE="$pjob/cache" FFS_CI_BUNDLE_IDS="$id" FFS_CI_MIN_FREE_GB=0 \
-            FAKE_FAIL="" FAKE_SLOW="" "$@" "$0" "$cmd" > "$pjob/$cmd.log" 2>&1
+            FAKE_FAIL="" FAKE_SLOW="" FAKE_NOOP="" "$@" "$0" "$cmd" > "$pjob/$cmd.log" 2>&1
     }
     setState() { echo "$1" > "$home/domains/$id"; rm -rf "$win"; mkdir -p "$win"; echo "$1" > "$win/windows"; } # <content>
     isState() { [ "$(cat "$home/domains/$id")" = "$1" ] && [ "$(cat "$win/windows")" = "$1" ] && [ "$(ls "$home/Library/Saved Application State" | wc -l | tr -d ' ')" = 1 ]; }
@@ -1161,9 +1201,10 @@ EOF
     check 0 "preferences: ... and keeps no copy"       noneKept
     asideIs() { [ "$(cat "$pjob/ffs-ci-owner-state"/aside.*."$1"/data "$pjob/ffs-ci-owner-state"/aside.*."$1"/data/windows 2>/dev/null)" = "$2
 $2" ]; } # <saved|found> <content>: both items are there
-    local how
+    local how limit
     for how in FAKE_SLOW={read,export,delete,import,ditto} FAKE_FAIL={read,export,delete,import,ditto} \
-               "FAKE_SLOW=read export delete import" "FAKE_FAIL=read export delete import" "FAKE_FAIL=read export import"; do
+               "FAKE_SLOW=read export delete import" "FAKE_FAIL=read export delete import" "FAKE_FAIL=read export import" \
+               FAKE_NOOP={delete,import,ditto} "FAKE_NOOP=delete import"; do
         prefsJob setup; setState test
         prefsJob cleanup "$how" || true # it may succeed: e.g. a slow or failing "read" is no obstacle
         check 1 "preferences ($how): no path in the messages" grep -qF -e "$base" -e "$HOME" "$pjob/cleanup.log"
@@ -1171,7 +1212,7 @@ $2" ]; } # <saved|found> <content>: both items are there
             check 1 "preferences ($how): copy kept"    noneKept
             check 0 "preferences ($how): ... and the job says so" grep -q 'the saved copy is kept' "$pjob/cleanup.log"
         fi
-        case "$how" in ("FAKE_FAIL=import"|"FAKE_FAIL=ditto"|"FAKE_FAIL=read export import") # fails again: that job stops before it saves or changes anything
+        case "$how" in ("FAKE_FAIL=import"|"FAKE_FAIL=ditto"|"FAKE_NOOP=import"|"FAKE_NOOP=ditto"|"FAKE_NOOP=delete import"|"FAKE_FAIL=read export import") # fails again: that job stops before it saves or changes anything
             check 1 "preferences ($how): next setup fails too" prefsJob setup "$how"
             check 0 "preferences ($how): ... and says so" grep -q "^::error::the owner's app preferences" "$pjob/setup.log"
             prefsJob cleanup "$how" || true ;;
@@ -1185,6 +1226,34 @@ $2" ]; } # <saved|found> <content>: both items are there
         rm -rf "$pjob/ffs-ci-owner-state"/aside.*.found
         check 0 "preferences ($how): ... no copy left" noneKept
     done
+    # setup can't read or copy the state: the job stops, and nothing is taken for the owner's later
+    for how in FAKE_FAIL={read,export,ditto} FAKE_NOOP=ditto FAKE_SLOW=read; do
+        limit=(); case "$how" in (FAKE_SLOW=*) limit=(SETUP_CALL_LIMIT=2) ;; esac
+        check 1 "preferences: setup with $how stops the job" prefsJob setup "$how" ${limit[@]+"${limit[@]}"}
+        check 0 "preferences: ... with an error"       grep -qE '^::error::the (plist|savedState) of .* could not be read and saved' "$pjob/setup.log"
+        prefsJob cleanup || true
+        check 1 "preferences: ... its cleanup does not say \"as found\"" grep -q 'as found' "$pjob/cleanup.log"
+        check 0 "preferences: ... they are unchanged"  isState owner
+        check 0 "preferences: ... and nothing is owed" noneKept
+    done
+    if [ "$uid" -ne 0 ]; then
+        chmod 000 "$win/windows"
+        check 1 "preferences: setup with unreadable window state stops the job" prefsJob setup
+        chmod 644 "$win/windows"
+        prefsJob cleanup || true
+    fi
+    # none before the job, and a "delete" without effect
+    rm -rf "$win" "$home/domains/$id"; prefsJob setup; setState test
+    check 1 "preferences: none before, delete without effect" prefsJob cleanup FAKE_NOOP=delete
+    check 0 "preferences: ... healthy setup"           prefsJob setup
+    check 0 "preferences: ... removes the job's"       test ! -e "$win" -a ! -s "$home/domains/$id"
+    prefsJob cleanup; setState owner
+    # a damaged copy is never used
+    prefsJob setup; setState test; prefsJob cleanup FAKE_FAIL="import delete ditto" || true
+    echo damaged > "$pjob/ffs-ci-owner-state/$id.plist/data"
+    check 1 "preferences: damaged copy: setup stops the job" prefsJob setup
+    check 0 "preferences: ... it is not used"          test "$(cat "$home/domains/$id")" = test
+    rm -rf "$pjob/ffs-ci-owner-state"; setState owner
     # ended between "delete" and "import", and nothing noted because the folder could not be written
     prefsJob setup; setState test; prefsJob cleanup FAKE_FAIL="import ditto" || true
     check 0 "preferences: domain deleted, not imported" test ! -s "$home/domains/$id"
@@ -1196,8 +1265,12 @@ $2" ]; } # <saved|found> <content>: both items are there
         chmod 700 "$pjob/ffs-ci-owner-state"
         check 0 "preferences: kept folder not writable: restored all the same" isState owner
         check 1 "preferences: ... no path in the messages" grep -qF -e "$base" -e "$HOME" "$pjob/cleanup.log"
-        prefsJob setup; prefsJob cleanup
+        setState "newer owner"
+        check 0 "preferences: ... the next setup"      prefsJob setup
+        check 0 "preferences: ... does not restore them again" isState "newer owner"
+        prefsJob cleanup
         check 0 "preferences: ... nothing left of it"  noneKept
+        setState owner
     fi
     # the owner has used the app after a failed restore (the state differs from the noted one): the newer state is never overwritten
     prefsJob setup; setState test; prefsJob cleanup FAKE_FAIL="import ditto" || true

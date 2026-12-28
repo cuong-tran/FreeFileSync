@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 # Run a command with a time limit (macOS has no "timeout" command, and CI installs nothing on the self-hosted Mac).
 #   time-limit.pl <seconds> <command> [<argument>...]
-# Exit code: the command's (128 + n if signal n ended it), 127 if it can't be started, 124 if it ran out of time: then its process
+# Exit code: the command's (128 + n if signal n ended it; 1 instead of 0 if its output could not be written), 127 if it can't be started, 124 if it ran out of time: then its process
 # group is ended (SIGTERM, SIGKILL after 3 s) and a message on stderr names the command.
 # - It returns after the limit plus about 5 s even if the command can't be ended (stuck in the kernel).
 # - The command's output goes through temporary files and is printed when it is over: so a process that is left over never keeps
@@ -64,14 +64,15 @@ sub waitForGroup # <time>: until no process of the command's group is left, not 
     waitUntil($stop);
     sleep(0.05) while kill(0, -$pid) && time() < $stop;
 }
+my $unwritten = 0; # part of the output is lost, e.g. redirected to a file on a full disk
 sub printOutput
 {
     for ([$out, \*STDOUT], [$err, \*STDERR])
     {
         my ($from, $to) = @$_;
         seek($from, 0, 0);
-        while (read($from, my $buf, 65536)) { print $to $buf; }
-        $to->flush();
+        while (read($from, my $buf, 65536)) { print $to $buf or $unwritten = 1; }
+        $to->flush() or $unwritten = 1;
     }
 }
 use IO::Handle;
@@ -80,6 +81,7 @@ waitUntil(time() + $limit, 1);
 if (defined $status)
 {
     printOutput();
+    exit 1 if $unwritten && $status == 0;
     exit($status & 127 ? 128 + ($status & 127) : $status >> 8);
 }
 
