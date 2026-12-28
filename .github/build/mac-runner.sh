@@ -10,8 +10,9 @@
 #                                      each <need> and fails with one "brew install ..." line for everything missing (installs
 #                                      nothing); fails below $FFS_CI_MIN_FREE_GB GB of free disk space (default 10 with the
 #                                      "build" need, which may build the libraries, else 3); points
-#                                      TMPDIR into $RUNNER_TEMP; sets the trash log the tests write (FFS_TEST_TRASH_LOG); saves
-#                                      what "cleanup" restores.
+#                                      TMPDIR into $RUNNER_TEMP; sets the trash log the tests write (FFS_TEST_TRASH_LOG); restores
+#                                      app preferences an earlier job's cleanup could not restore (or fails); saves what
+#                                      "cleanup" restores.
 #                                      Needs: bash (bash 4.4+), build (coreutils, flock, pkg-config, GNU make, cmake), timeout
 #                                      (gtimeout), python3, ccache (optional), create-dmg (optional), disk-images (for jobs that
 #                                      attach any: detaches images an earlier job left, then creates, attaches and detaches a tiny
@@ -43,7 +44,7 @@
 #   mac-runner.sh self-test            tests the path checks, the trash validator (hostile inputs), the cache trimming (a path
 #                                      with blanks) and failed restores, check-binaries with a home path full of sed's special
 #                                      characters, cleanup run twice, with a failing stage and with an hdiutil that hangs in a
-#                                      made-up job, the disk image check of setup (fake hdiutil only), and the disk image list
+#                                      made-up job, preferences whose restore is slow or fails (fake "defaults", own home folder), the disk image check of setup (fake hdiutil only), and the disk image list
 #                                      parsing, in temporary folders; touches nothing else
 #
 # Runs with macOS's bash 3.2: it has to work before Homebrew's bash is known to exist.
@@ -53,6 +54,9 @@ selfHosted=no
 [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] && selfHosted=yes
 BUNDLE_IDS="${FFS_CI_BUNDLE_IDS:-io.github.cuong-tran.freefilesync io.github.cuong-tran.realtimesync}" # FreeFileSync/Source/mac_bundle.sh (FFS_CI_BUNDLE_IDS: for the self-test)
 STATE_DIR="${RUNNER_TEMP:-/tmp}/ffs-ci-state" # what setup saved for cleanup (inside $RUNNER_TEMP, removed by cleanup)
+# the owner's app preferences and window state while a job runs, and until a cleanup has really restored them: next to the checkout
+# like the cache, because the runner empties $RUNNER_TEMP between jobs and actions/checkout cleans the checkout
+OWNER_STATE="${RUNNER_WORKSPACE:-}/ffs-ci-owner-state"
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 TIME_LIMIT="$(dirname "$SELF")/time-limit.pl" # <seconds> <command>...: exit code 124 if it ran out of time
 CACHE_ROOT="${FFS_CI_CACHE:-${RUNNER_WORKSPACE:-$HOME}/ffs-ci-cache}"
@@ -102,6 +106,8 @@ cmd_setup()
 
     local name
     while IFS= read -r name; do echo "::add-mask::$name"; done < <(privateNames)
+
+    [ -n "${RUNNER_WORKSPACE:-}" ] || { echo "mac-runner.sh setup: RUNNER_WORKSPACE not set" >&2; exit 2; }
 
     # tools: checked, never installed (this is the owner's Homebrew)
     local need missing="" optional="" prefix diskImages=no
@@ -153,36 +159,131 @@ cmd_setup()
     setenv FFS_TEST_TRASH_LOG "$STATE_DIR/trash.log"
     touch "$STATE_DIR/job-start"
 
+    # what an earlier job's cleanup could not restore comes first: saving now would take the tests' preferences for the owner's
+    rm -f "$STATE_DIR/owner-state-saved"
+    if ls "$OWNER_STATE"/*.print > /dev/null 2>&1 && ! "$TIME_LIMIT" 120 "$SELF" __stage preferences; then
+        echo "::error::the owner's app preferences, which the cleanup of an earlier job could not restore, can't be restored now either. They are" \
+             "kept, and the job stops here, before it changes anything. Owner: see \"When preferences can't be restored\" in CONTRIBUTING.md"
+        exit 1
+    fi
+
     [ "$diskImages" = no ] || checkDiskImages || exit 1
 
     # the apps' preferences and saved window state, as found: cleanup puts them back (the start checks give the apps a fresh
-    # HOME, but macOS keeps both per bundle id in the real home folder). What cleanup may do is recorded explicitly: a saved
-    # copy (restore it), "<id>.absent" (there was none: delete what the job made), or nothing (couldn't be read: leave alone).
-    # Never "absent" because a read failed: cleanup would delete the owner's preferences.
-    local id saved d
+    # HOME, but macOS keeps both per bundle id in the real home folder). What can't be read is not saved, and cleanup leaves it
+    # alone: never taken for "there was none", or cleanup would delete the owner's preferences.
+    local id d rc
+    mkdir -p -m 700 "$OWNER_STATE"
     for id in $BUNDLE_IDS; do
-        if defaults read "$id" > /dev/null 2> "$STATE_DIR/defaults.err"; then
-            defaults export "$id" "$STATE_DIR/$id.plist.part" && mv "$STATE_DIR/$id.plist.part" "$STATE_DIR/$id.plist" ||
-                { echo "::error::could not save the preferences of $id for cleanup"; exit 1; }
-        elif grep -q 'does not exist' "$STATE_DIR/defaults.err"; then
-            touch "$STATE_DIR/$id.absent"
-        else
-            echo "::warning::the preferences of $id could not be read: cleanup leaves them alone"
-        fi
-        saved="$HOME/Library/Saved Application State/$id.savedState"
-        if [ -e "$saved" ] || [ -L "$saved" ]; then
-            ditto "$saved" "$STATE_DIR/$id.savedState" && touch "$STATE_DIR/$id.savedState.saved" ||
-                { echo "::error::could not save the saved application state of $id for cleanup"; exit 1; }
-        else
-            touch "$STATE_DIR/$id.savedState.absent"
-        fi
+        for d in plist savedState; do
+            rc=0; saveItem "$id" "$d" || rc=$?
+            case "$rc" in
+                0) ;;
+                2) echo "::warning::the $d of $id could not be read: cleanup leaves it alone" ;;
+                *) echo "::error::could not save the $d of $id for cleanup"; exit 1 ;;
+            esac
+        done
         # what macOS keeps per bundle id beside them (seen on the owner's Mac): removed by cleanup only if setup found none
         for d in Caches HTTPStorages; do
             [ -e "$HOME/Library/$d/$id" ] || [ -L "$HOME/Library/$d/$id" ] || touch "$STATE_DIR/$id.$d.absent"
         done
     done
-    rm -f "$STATE_DIR/defaults.err"
+    touch "$STATE_DIR/owner-state-saved" # last: from here on what differs from the saved state is this job's work
     echo "self-hosted runner prepared: names masked, TMPDIR in \$RUNNER_TEMP, app preferences saved for cleanup"
+}
+
+# --- the owner's app preferences and saved window state ---
+# An item is one of them for one bundle id: "plist" (the defaults domain) or "savedState" (the folder). $OWNER_STATE holds, for each
+# item that is not known to be restored:
+#   <id>.<item>.print   fingerprint of the owner's state ("absent": there was none); written last, makes the item count
+#   <id>.<item>.data    the owner's state
+#   <id>.<item>.left    fingerprints of what cleanup may overwrite: the state the job left behind, noted before the restore starts,
+#                       and "absent" for a restore that was interrupted halfway
+# A later job restores an item only if the state in the home folder is still one of those in .left: anything else means that somebody,
+# most likely the owner, has used the app since, and then the newer state wins and the old copy is only put aside (setAside).
+
+itemPrint() # <id> <item>: fingerprint of the state in the home folder; fails if it can't be read
+{
+    local dir out
+    case "$2" in
+        plist)
+            if ! out="$("$TIME_LIMIT" 20 defaults read "$1" 2>&1 > /dev/null)"; then
+                case "$out" in (*"does not exist"*|*"' not found"*) echo absent; return 0 ;; esac # (the latter: macOS 27)
+                return 1
+            fi
+            out="$("$TIME_LIMIT" 20 defaults export "$1" -)" || return 1
+            printf '%s\n' "$out" | shasum -a 256 ;;
+        savedState)
+            dir="$HOME/Library/Saved Application State/$1.savedState"
+            if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then echo absent; return 0; fi
+            out="$(cd "$dir" && find . | LC_ALL=C sort && find . -type l -exec readlink {} \; && # names and content, no times
+                   find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort)" || return 1
+            printf '%s\n' "$out" | shasum -a 256 ;;
+    esac
+}
+
+saveItem() # <id> <item>: 0 saved, 2 can't be read, 1 can't be saved
+{
+    local f="$OWNER_STATE/$1.$2" print
+    rm -rf "$f.print" "$f.data" "$f.left" || return 1
+    print="$(itemPrint "$1" "$2")" || return 2
+    if [ "$print" != absent ]; then
+        case "$2" in
+            plist)      "$TIME_LIMIT" 20 defaults export "$1" - > "$f.data" || return 1 ;;
+            savedState) ditto "$HOME/Library/Saved Application State/$1.savedState" "$f.data" || return 1 ;;
+        esac
+    fi
+    echo "$print" > "$f.part" && mv "$f.part" "$f.print"
+}
+
+noteLeft() # <id> <item>: this job's cleanup, before it restores anything: what is there now may be overwritten, also by a later job
+{
+    local f="$OWNER_STATE/$1.$2" now
+    [ -f "$f.print" ] || return 0
+    now="$(itemPrint "$1" "$2")" || return 0 # (then only this job's cleanup may restore it)
+    printf '%s\nabsent\n' "$now" > "$f.part" && mv "$f.part" "$f.left"
+}
+
+restoreItem() # <id> <item> <yes: this job saved it, so what is there now is the job's; no: from an earlier job>
+{
+    local f="$OWNER_STATE/$1.$2" now="" dir="$HOME/Library/Saved Application State/$1.savedState"
+    [ -f "$f.print" ] || return 0
+    if [ "$2" = savedState ]; then # a swap (below) that was interrupted
+        if [ ! -e "$dir" ] && [ -e "$dir.ffs-ci-old" ]; then mv "$dir.ffs-ci-old" "$dir" || return 1; fi
+        rm -rf "$dir.ffs-ci-old" "$dir.ffs-ci-new" || return 1
+    fi
+    now="$(itemPrint "$1" "$2")" || { [ "$3" = yes ] && now=""; } || return 1
+    if [ "$now" != "$(cat "$f.print")" ]; then
+        if [ "$3" = yes ]; then
+            [ -z "$now" ] || echo "$now" >> "$f.left" || return 1 # (a test app that was still running may have changed it)
+        elif ! grep -qxF -e "$now" "$f.left" 2>/dev/null; then
+            setAside "$1" "$2"
+            return
+        fi
+        case "$2" in
+            plist) # deleted first: "defaults import" only adds and replaces keys
+                [ "$now" = absent ] || defaults delete "$1" > /dev/null 2>&1 || return 1
+                [ ! -e "$f.data" ] || defaults import "$1" "$f.data" > /dev/null 2>&1 || return 1 ;;
+            savedState) # copied next to it, then swapped: never half a state
+                if [ -e "$f.data" ]; then ditto "$f.data" "$dir.ffs-ci-new" || return 1; fi
+                if [ -e "$dir" ] || [ -L "$dir" ]; then mv "$dir" "$dir.ffs-ci-old" || return 1; fi
+                if [ -e "$f.data" ]; then mv "$dir.ffs-ci-new" "$dir" || return 1; fi
+                rm -rf "$dir.ffs-ci-old" || return 1 ;;
+        esac
+    fi
+    rm -rf "$f.print" "$f.data" "$f.left"
+}
+
+setAside() # <id> <item>
+{
+    local aside f
+    aside="$OWNER_STATE/aside.$(date +%Y%m%d-%H%M%S).$1.$2"
+    mkdir "$aside" || return 1
+    for f in data left print; do # .print last: without it the item no longer counts
+        [ ! -e "$OWNER_STATE/$1.$2.$f" ] || mv "$OWNER_STATE/$1.$2.$f" "$aside/$f" || return 1
+    done
+    echo "::warning::the $2 of $1 that the cleanup of an earlier job could not restore is NOT restored now, because the one in use has changed" \
+         "since (the owner used the app?). The old copy is put aside. Owner: see \"When preferences can't be restored\" in CONTRIBUTING.md"
 }
 
 cmd_require_gui()
@@ -328,7 +429,8 @@ ourPids()
 {
     {
         local line pid="" first=no p exe
-        { lsof -a -u "$(id -u)" -d txt -Fpn 2>/dev/null || true; } | while IFS= read -r line; do
+        # (a limit: lsof may block on a stuck volume; what ps shows below is then all there is, enough for apps started by path)
+        { "$TIME_LIMIT" 6 lsof -a -u "$(id -u)" -d txt -Fpn 2>/dev/null || true; } | while IFS= read -r line; do
             case "$line" in
                 (p*) pid="${line#p}" first=yes ;;
                 (n*) if [ "$first" = yes ] && ourPath "${line#n}"; then echo "$pid"; fi; first=no ;;
@@ -394,7 +496,7 @@ attachedImages()
 }
 
 # detachImages <message prefix>: detaches the images attachedImages lists. A list that can't be had or read is an error, not
-# "0 detached". Every hdiutil call has a time limit; after two detaches that ran out of time the rest is not tried. Sets
+# "0 detached". Every hdiutil call has a time limit; after a detach that ran out of time the rest is not tried. Sets
 # DETACHED. (The list goes to a file in $RUNNER_TEMP itself, not under TMPDIR, which an earlier cleanup may have removed)
 DETACHED=0
 detachImages()
@@ -409,7 +511,7 @@ detachImages()
     if [ "$rc" -ne 0 ]; then echo "::warning::$1hdiutil's image list could not be read: disk images of this job not checked"; return 1; fi
     while IFS= read -r dev; do
         [ -n "$dev" ] || continue
-        if [ "$timeouts" -ge 2 ]; then echo "::warning::$1$dev not detached either (not tried)"; continue; fi
+        if [ "$timeouts" -ge 1 ]; then echo "::warning::$1$dev not detached either (not tried)"; continue; fi
         rc=0; "$TIME_LIMIT" 20 hdiutil detach -force "$dev" > /dev/null 2>&1 || rc=$?
         case "$rc" in
             0)   DETACHED=$((DETACHED + 1)) ;;
@@ -516,30 +618,31 @@ cleanupProcesses()
 }
 
 # 2. the apps' preferences and saved window state as setup found them (see cmd_setup: only what it recorded is touched). After the
-#    processes: a running app writes its preferences when it ends
+#    processes: a running app writes its preferences when it ends. Items that can't be restored stay in $OWNER_STATE, where the next
+#    setup or cleanup finds them, also if this stage is ended by its time limit. Setup runs it too, for an earlier job's items
 cleanupPreferences()
 {
-    [ -d "$STATE_DIR" ] || { echo "cleanup: no state of setup (an earlier cleanup of this job used it): preferences left as they are"; return 0; }
-    local id saved d failed=0
+    local id item d failed=0 own=no
+    if [ -f "$STATE_DIR/owner-state-saved" ]; then
+        own=yes
+        for id in $BUNDLE_IDS; do # all of them first: the restore of one may use up the time limit
+            for item in plist savedState; do noteLeft "$id" "$item"; done
+        done
+    elif ! ls "$OWNER_STATE"/*.print > /dev/null 2>&1; then
+        echo "cleanup: no saved preferences (setup did not get that far, or an earlier cleanup of this job restored them): left as they are"
+        return 0
+    fi
     for id in $BUNDLE_IDS; do
-        if [ -f "$STATE_DIR/$id.plist" ]; then
-            defaults import "$id" "$STATE_DIR/$id.plist" 2>/dev/null || { echo "::warning::cleanup: could not restore the preferences of $id"; failed=1; }
-        elif [ -f "$STATE_DIR/$id.absent" ]; then
-            defaults delete "$id" > /dev/null 2>&1 || true # (fails when the job made none: nothing to delete)
-        fi
-        saved="$HOME/Library/Saved Application State/$id.savedState"
-        if [ -f "$STATE_DIR/$id.savedState.saved" ]; then
-            { rm -rf "$saved" && ditto "$STATE_DIR/$id.savedState" "$saved"; } || { echo "::warning::cleanup: could not restore the saved state of $id"; failed=1; }
-        elif [ -f "$STATE_DIR/$id.savedState.absent" ]; then
-            rm -rf "$saved" || { echo "::warning::cleanup: could not remove the saved state of $id"; failed=1; }
-        fi
+        for item in plist savedState; do
+            restoreItem "$id" "$item" "$own" || { echo "::warning::cleanup: could not restore the $item of $id; the saved copy is kept for the next job"; failed=1; }
+        done
         for d in Caches HTTPStorages; do
             if [ -f "$STATE_DIR/$id.$d.absent" ]; then
                 rm -rf "$HOME/Library/$d/$id" || { echo "::warning::cleanup: could not remove ~/Library/$d/$id"; failed=1; }
             fi
         done
     done
-    echo "cleanup: preferences, saved state, caches and HTTP storage of the apps as found"
+    [ "$failed" -ne 0 ] || echo "cleanup: preferences, saved state, caches and HTTP storage of the apps as found"
     return "$failed"
 }
 
@@ -639,17 +742,20 @@ cleanupCache()
 cmd_cleanup()
 {
     [ "$selfHosted" = yes ] || return 0
-    [ -n "${GITHUB_WORKSPACE:-}" ] && [ -n "${RUNNER_TEMP:-}" ] || { echo "cleanup: GITHUB_WORKSPACE/RUNNER_TEMP not set" >&2; exit 2; }
+    [ -n "${GITHUB_WORKSPACE:-}" ] && [ -n "${RUNNER_TEMP:-}" ] && [ -n "${RUNNER_WORKSPACE:-}" ] ||
+        { echo "cleanup: GITHUB_WORKSPACE/RUNNER_TEMP/RUNNER_WORKSPACE not set" >&2; exit 2; }
 
     ROOTS="$(ourRoots "$GITHUB_WORKSPACE" "$RUNNER_TEMP")"
+    # Together 250 s, and at most 4 s more for each stage that has to be ended: within the 5 minutes GitHub gives a cancelled job, unless
+    # the steps before this one took much of them. Then the last stages don't run; the next checkout and cleanup do their work
     runStage processes       30
-    runStage preferences     30
-    runStage disk-images     75 # longer than detachImages' own limits together
-    runStage trash           30
-    runStage crash-reports   30
-    runStage launch-services 60
-    runStage build-output    120
-    runStage cache           60
+    runStage preferences     "${FFS_CI_SELF_TEST_PREFERENCES_LIMIT:-40}" # not enough: the next job's setup goes on, with 120 s
+    runStage disk-images     45 # longer than detachImages' own limits together
+    runStage trash           15
+    runStage crash-reports   15
+    runStage launch-services 25
+    runStage build-output    65
+    runStage cache           15
     echo "cleanup: $(df -h "$GITHUB_WORKSPACE" | awk 'NR == 2 { print $4 }') free"
     if [ -n "$CLEANUP_FAILED" ]; then
         echo "::error::cleanup: failed stage(s):$CLEANUP_FAILED (see the warnings above); the Mac may need a look"
@@ -889,7 +995,7 @@ x"
     chmod 555 "$job/rt/tmp/test dir"
     jobCleanup() # <VAR=value>...
     {
-        env RUNNER_ENVIRONMENT=self-hosted GITHUB_WORKSPACE="$job/ws" RUNNER_TEMP="$job/rt" TMPDIR="$job/rt/tmp" \
+        env RUNNER_ENVIRONMENT=self-hosted RUNNER_WORKSPACE="$job" GITHUB_WORKSPACE="$job/ws" RUNNER_TEMP="$job/rt" TMPDIR="$job/rt/tmp" \
             FFS_CI_CACHE="$job/cache" FFS_CI_BUNDLE_IDS=io.github.cuong-tran.ffs-ci-self-test "$@" "$0" cleanup > "$job/cleanup.log" 2>&1
     }
     check 0 "cleanup: first run"                      jobCleanup
@@ -932,8 +1038,7 @@ case " $FAKE_HANG " in (*" $1 "*) exec sleep 300 ;; esac
 case " $FAKE_FAIL " in (*" $1 "*) exit 1 ;; esac
 if [ "$1" = info ]; then cat "$FAKE_INFO"; fi
 EOF
-    printf '#!/bin/bash\necho "defaults $1 $2" >> "$FAKE_LOG"\n' > "$fake/defaults"
-    chmod +x "$fake/hdiutil" "$fake/defaults"
+    chmod +x "$fake/hdiutil"
     fakeInfo() # [<image file>]: the image list
     {
         echo '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>images</key><array>'
@@ -968,17 +1073,99 @@ EOF
         check 1 "disk image check: no trial folder left" quiet ls -d "$job/rt"/ffs-*
 
         fakeInfo "$job/rt/tmp/x/volume.dmg"
-        mkdir -p "$job/ws/.build/z" "$job/rt/ffs-ci-state"
-        touch "$job/rt/ffs-ci-state/io.github.cuong-tran.ffs-ci-self-test.plist" # what setup saved (the fake "defaults" notes the import)
+        mkdir -p "$job/ws/.build/z"
         : > "$base/fake.log"
         check 1 "cleanup: a hanging detach fails cleanup" jobCleanup PATH="$fake:$PATH" FAKE_INFO="$info" FAKE_LOG="$base/fake.log" FAKE_HANG=detach FAKE_FAIL=""
         check 0 "cleanup: ... with a message"          grep -qF 'could not detach /dev/disk999: hdiutil did not answer within 20 s' "$job/cleanup.log"
-        check 0 "cleanup: ... the preferences were restored before it" test "$(calls)" = "defaults import io.github.cuong-tran.ffs-ci-self-test info detach "
+        check 0 "cleanup: ... the preferences come before it" test "$(grep -n '^cleanup: no saved preferences' "$job/cleanup.log" | cut -d: -f1)" -lt "$(grep -n 'did not answer' "$job/cleanup.log" | cut -d: -f1)"
         check 0 "cleanup: ... the stages after it ran" test ! -e "$job/ws/.build"
         check 1 "cleanup: ... no other stage failed"   grep -qE 'stage "([^d]|d[^i])' "$job/cleanup.log"
     else
         echo "skipped: hanging hdiutil (no PlistBuddy: not macOS)"
     fi
+
+    # the owner's app preferences and window state: setup and cleanup of made-up jobs with a home folder of their own, a fake
+    # "defaults" that keeps each domain in a file, and restores that are slow or fail
+    local home="$base/prefs home" tools="$base/fake prefs" pjob="$base/prefs job" id=io.github.cuong-tran.ffs-ci-self-test win
+    win="$home/Library/Saved Application State/$id.savedState"
+    mkdir -p "$home/domains" "$home/Library/Saved Application State" "$tools"
+    cat > "$tools/defaults" <<'EOF'
+#!/bin/bash
+f="$HOME/domains/$2"
+case " $FAKE_FAIL " in (*" $1 "*) exit 1 ;; esac
+case " $FAKE_SLOW " in (*" $1 "*) sleep 6 ;; esac
+case "$1" in
+    read)   [ -f "$f" ] || { echo "Error: Domain '$2' not found." >&2; exit 1; } ;;
+    export) cat "$f" ;;
+    import) cat "$3" >> "$f" ;; # merges, like the real one
+    delete) rm "$f" ;;
+esac
+EOF
+    printf '#!/bin/bash\ncase " $FAKE_FAIL " in (*" ditto "*) mkdir "$2"; exit 1 ;; esac\ncase " $FAKE_SLOW " in (*" ditto "*) mkdir "$2"; sleep 6 ;; esac\nexec /bin/cp -R "$1/" "$2"\n' > "$tools/ditto"
+    chmod +x "$tools/defaults" "$tools/ditto"
+    prefsJob() # <setup|cleanup> <VAR=value>...: like the runner, "setup" starts with an empty $RUNNER_TEMP
+    {
+        local cmd="$1"; shift
+        [ "$cmd" != setup ] || rm -rf "$pjob/rt"
+        mkdir -p "$pjob/ws" "$pjob/rt"
+        env PATH="$tools:$PATH" HOME="$home" RUNNER_ENVIRONMENT=self-hosted RUNNER_WORKSPACE="$pjob" GITHUB_WORKSPACE="$pjob/ws" RUNNER_TEMP="$pjob/rt" \
+            TMPDIR="$base" GITHUB_ENV="" GITHUB_OUTPUT="" FFS_CI_CACHE="$pjob/cache" FFS_CI_BUNDLE_IDS="$id" FFS_CI_MIN_FREE_GB=0 \
+            FFS_CI_SELF_TEST_PREFERENCES_LIMIT=4 FAKE_FAIL="" FAKE_SLOW="" "$@" "$0" "$cmd" > "$pjob/$cmd.log" 2>&1
+    }
+    setState() { echo "$1" > "$home/domains/$id"; rm -rf "$win"; mkdir -p "$win"; echo "$1" > "$win/windows"; } # <content>
+    isState() { [ "$(cat "$home/domains/$id")" = "$1" ] && [ "$(cat "$win/windows")" = "$1" ] && [ "$(ls "$home/Library/Saved Application State" | wc -l | tr -d ' ')" = 1 ]; }
+    noneKept() { ! ls "$pjob/ffs-ci-owner-state"/* > /dev/null 2>&1; }
+    setState owner
+    check 0 "preferences: setup"                       prefsJob setup
+    setState test
+    check 0 "preferences: cleanup"                     prefsJob cleanup
+    check 0 "preferences: ... restores them"           isState owner
+    check 0 "preferences: ... and keeps no copy"       noneKept
+    local how
+    for how in FAKE_SLOW=import FAKE_SLOW=ditto FAKE_FAIL=import FAKE_FAIL=ditto FAKE_FAIL=delete; do
+        prefsJob setup; setState test
+        check 1 "preferences ($how): cleanup fails"    prefsJob cleanup "$how"
+        check 1 "preferences ($how): ... not restored" isState owner
+        check 1 "preferences ($how): ... copy kept"    noneKept
+        check 1 "preferences ($how): ... no path in the messages" grep -qF -e "$base" -e "$HOME" "$pjob/cleanup.log"
+        case "$how" in
+            (FAKE_FAIL=*) # fails again in the next job: that one stops before it saves or changes anything
+                check 1 "preferences ($how): next setup fails too" prefsJob setup "$how"
+                check 0 "preferences ($how): ... and says so" grep -q "^::error::the owner's app preferences" "$pjob/setup.log"
+                check 1 "preferences ($how): ... its cleanup too" prefsJob cleanup "$how" ;;
+        esac
+        check 0 "preferences ($how): a later setup"    prefsJob setup
+        check 0 "preferences ($how): ... restores them" isState owner
+        setState "test of the later job"
+        check 0 "preferences ($how): ... and its cleanup" prefsJob cleanup
+        check 0 "preferences ($how): ... restores the owner's state again" isState owner
+        check 0 "preferences ($how): ... no copy left" noneKept
+    done
+    prefsJob setup; setState test; prefsJob cleanup FAKE_FAIL="import ditto" || true
+    check 0 "preferences: restored by a cleanup without a setup" prefsJob cleanup
+    check 0 "preferences: ... the owner's state"       isState owner
+    # the owner has used the app after a failed restore: the newer state is never overwritten
+    prefsJob setup; setState test; prefsJob cleanup FAKE_FAIL="import ditto" || true
+    setState "newer owner"
+    check 0 "preferences changed since: next setup"    prefsJob setup
+    check 0 "preferences changed since: ... leaves them alone" isState "newer owner"
+    check 0 "preferences changed since: ... with warnings" test "$(grep -c '^::warning::.*NOT restored now' "$pjob/setup.log")" = 2
+    check 0 "preferences changed since: ... the old copies are put aside" test "$(cat "$pjob/ffs-ci-owner-state"/aside.*/data "$pjob/ffs-ci-owner-state"/aside.*/data/windows 2>/dev/null)" = "owner
+owner"
+    setState test
+    check 0 "preferences changed since: ... its cleanup" prefsJob cleanup
+    check 0 "preferences changed since: ... restores the newer state" isState "newer owner"
+    rm -rf "$pjob/ffs-ci-owner-state"
+    # a job that ended without any cleanup: what is there can't be told from the owner's work, so it stays
+    prefsJob setup; setState test
+    check 0 "preferences after a job without cleanup: next setup" prefsJob setup
+    check 0 "preferences after a job without cleanup: ... leaves them alone, with warnings" test "$(grep -c '^::warning::.*NOT restored now' "$pjob/setup.log")" = 2
+    rm -rf "$pjob/ffs-ci-owner-state" "$win" "$home/domains/$id"
+    # there were none
+    check 0 "preferences: setup without any"           prefsJob setup
+    setState test
+    check 0 "preferences: cleanup without any"         prefsJob cleanup
+    check 0 "preferences: ... removes the job's"       test ! -e "$win" -a ! -e "$home/domains/$id"
 
     # disk image list (macOS: PlistBuddy)
     if [ -x /usr/libexec/PlistBuddy ]; then
