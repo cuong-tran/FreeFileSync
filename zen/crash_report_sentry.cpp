@@ -430,6 +430,11 @@ void zen::initCrashReporting(const CrashReportConfig& cfg) //throw SysError
 #else
     sentry_options_set_http_retry(opts, 1); //also retries uploads that failed for network reasons
 #endif
+#if defined ZEN_WIN
+    //only the part of each stack that is in use, as on the other platforms: by default Crashpad copies all of it, with what functions that
+    //returned long ago have left there, e.g. paths
+    sentry_options_set_crashpad_limit_stack_capture_to_sp(opts, 1);
+#endif
     sentry_options_set_auto_session_tracking(opts, 0); //no release health sessions: they are neither crashes nor errors
     sentry_options_set_max_breadcrumbs(opts, 50);
     sentry_options_set_attach_stacktrace(opts, 1); //group internal errors by call site
