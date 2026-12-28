@@ -391,6 +391,10 @@ To use a state that was put aside, quit the app, then for `plist` run `defaults 
 
 Then start the runner (`./svc.sh start`). If a job says that the current state "could not be read and saved" and no such folder is there, it is the app's own preferences or saved state in the home folder that can't be read: `defaults export <bundle id> -` shows whether it works again.
 
+A leftover folder whose name ends in `.done` or `.new` could not be deleted: `chmod -R u+w` it and delete it; it is not needed any more. The same `chmod -R u+w` helps if a folder `<bundle id>.plist` or `<bundle id>.savedState` in `ffs-ci-owner-state` is not writable; don't delete that one, a restore is owed for it: the next job does it. (The scripts do both themselves where they are allowed to.)
+
+If `setup` says that an earlier version of `mac-runner.sh` kept preferences, there are single files `<bundle id>.<plist or savedState>.data`, `.print` and `.left` in `ffs-ci-owner-state`: bring the `.data` one back as above, if you want that state (no `.data`: there was none), and then move these files away.
+
 Nothing removes the `aside.*` folders: delete them when they aren't needed any more. There is no lock on `ffs-ci-owner-state` either: this relies on one runner for this repository.
 
 **On the owner's screen.** The start checks, the batch run and the Sentry tests start FreeFileSync and RealTimeSync for a few seconds each (around 20 starts per arm64 run of `macos-build.yml`, none for x86_64 without Rosetta 2); their windows appear on the screen and may take the focus. They are started directly, not through `open`, because the checks need their exit codes; wxOSX does not activate a bundled app by itself.

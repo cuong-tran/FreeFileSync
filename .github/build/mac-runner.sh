@@ -160,7 +160,14 @@ cmd_setup()
     touch "$STATE_DIR/job-start"
 
     # what an earlier job's cleanup could not restore comes first: saving now would take the tests' preferences for the owner's
+    local f
     rm -f "$STATE_DIR/owner-state-saved"
+    for f in "$OWNER_STATE"/*.print "$OWNER_STATE"/*.data "$OWNER_STATE"/*.left; do # single files: what earlier versions of this script kept
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        echo "::error::preferences of the owner that an earlier version of mac-runner.sh kept are still there; this version can't restore them, and" \
+             "the job stops here, before it changes anything. Owner: see \"When preferences can't be restored\" in CONTRIBUTING.md"
+        exit 1
+    done
     if anyOwed && ! PREFERENCES_CALL_LIMIT=30 "$TIME_LIMIT" 300 "$SELF" __stage preferences; then
         echo "::error::the owner's app preferences, which the cleanup of an earlier job could not restore, can't be restored now either. They are" \
              "kept, and the job stops here, before it changes anything. Owner: see \"When preferences can't be restored\" in CONTRIBUTING.md"
@@ -237,6 +244,15 @@ dataPrint() # <file or folder>: the fingerprint of a copy, the same as itemPrint
     printf '%s\n' "$out" | shasum -a 256
 }
 
+removeKept() # <folder in $OWNER_STATE>...: the copies in it have the modes of their originals, which may be read-only
+{
+    local d
+    for d in "$@"; do
+        [ ! -d "$d" ] || chmod -R u+rwX "$d" || true # (follows no symlinks)
+        rm -rf "$d" || return 1
+    done
+}
+
 copyItem() # <id> <item> <target>: copies the state in the home folder and prints its fingerprint; fails if the copy is not the same
 {
     local print
@@ -259,13 +275,13 @@ saveItem() # <id> <item>
     fi
     for try in 1 2 3; do # (an app of the owner's may be changing it just now)
         [ "$try" = 1 ] || sleep 1
-        rm -rf "$f" "$f.new" "$f.done" && mkdir "$f.new" || return 1
+        removeKept "$f" "$f.new" "$f.done" && mkdir "$f.new" || return 1
         if print="$(copyItem "$1" "$2" "$f.new/data")"; then
             echo "$print" > "$f.new/print" && [ "$(cat "$f.new/print")" = "$print" ] && mv "$f.new" "$f"
             return
         fi
     done
-    rm -rf "$f.new"
+    removeKept "$f.new"
     return 1
 }
 
@@ -273,15 +289,18 @@ noteLeft() # <id> <item>: notes the state the job left behind. If that fails, a 
 {
     local f="$OWNER_STATE/$1.$2" now
     owed "$1" "$2" || return 0
+    chmod u+rwx "$f" || true
     rm -rf "$f/left"
     now="$(itemPrint "$1" "$2")" && echo "$now" > "$f/part" && mv "$f/part" "$f/left" ||
         echo "cleanup: the $2 of $1 the job left behind could not be noted"
 }
 
+RESTORED="" # by restoreItem: newer (the current state stays), restored (and read back), unchanged
 restoreItem() # <id> <item> <yes: this job saved it, so what is there now is the job's; no: from an earlier job>
 {
     local f="$OWNER_STATE/$1.$2" now="" want left="" ok=yes dir="$HOME/Library/Saved Application State/$1.savedState"
     owed "$1" "$2" || return 0
+    RESTORED=unchanged
     want="$(cat "$f/print")" || return 1
     [ "$want" = absent ] || [ "$(dataPrint "$f/data")" = "$want" ] || return 1 # a damaged copy: nothing is done with it
     if [ "$2" = savedState ]; then # a swap (below) that was interrupted
@@ -296,6 +315,7 @@ restoreItem() # <id> <item> <yes: this job saved it, so what is there now is the
         if [ "$now" != "$want" ] && [ "$now" != absent ] && [ "$now" != "$left" ]; then
             if [ -n "$left" ]; then
                 putAside "$1" "$2" saved || return 1
+                RESTORED=newer
                 echo "::warning::the $2 of $1 has changed since the cleanup of an earlier job could not restore it (the owner used the app?): it stays" \
                      "as it is, and the older copy is put aside. Owner: see \"When preferences can't be restored\" in CONTRIBUTING.md"
                 return 0
@@ -312,12 +332,13 @@ restoreItem() # <id> <item> <yes: this job saved it, so what is there now is the
         esac
         # whatever the commands said: "defaults" ends with 0 even if a write was refused (locked file, full disk)
         if [ "$ok" = no ] || [ "$(itemPrint "$1" "$2")" != "$want" ]; then noteLeft "$1" "$2"; return 1; fi
+        RESTORED=restored
     fi
-    if ! { rm -rf "$f.done" && mv "$f" "$f.done"; }; then # the mark keeps a later job from restoring it again, over the owner's changes
+    if ! { removeKept "$f.done" && mv "$f" "$f.done"; }; then # the mark keeps a later job from restoring it again, over the owner's changes
         touch "$f/restored" || return 1
         return 0
     fi
-    rm -rf "$f.done" || true
+    removeKept "$f.done" || true # (else the next setup tries again)
 }
 
 restoreWindows() # <data> <folder> <want>: copied next to it, checked, then swapped: never half a state
@@ -351,7 +372,7 @@ putAside() # <id> <item> <saved: the kept copy; found: the state in the home fol
     [ ! -e "$aside" ] || return 1
     if [ "$3" = saved ]; then mv "$OWNER_STATE/$1.$2" "$aside"; return; fi # as a whole
     mkdir "$aside" || return 1
-    copyItem "$1" "$2" "$aside/data" > /dev/null || { rm -rf "$aside"; return 1; }
+    copyItem "$1" "$2" "$aside/data" > /dev/null || { removeKept "$aside"; return 1; }
 }
 
 cmd_require_gui()
@@ -691,7 +712,7 @@ cleanupProcesses()
 #    setup or cleanup finds them, also if this stage is ended by its time limit. Setup runs it too, for an earlier job's items
 cleanupPreferences()
 {
-    local id item d failed=0 own=no
+    local id item d failed=0 own=no counts="" unchanged restored newer owed
     if [ -f "$STATE_DIR/owner-state-saved" ]; then
         own=yes
         for item in savedState plist; do # all of them first: the restore of one may use up the time limit
@@ -702,10 +723,19 @@ cleanupPreferences()
         return 0
     fi
     for item in savedState plist; do
+        unchanged=0 restored=0 newer=0 owed=0
         for id in $BUNDLE_IDS; do
-            restoreItem "$id" "$item" "$own" 2>/dev/null || { echo "::warning::cleanup: could not restore the $item of $id; the saved copy is kept for the next job"; failed=1; }
+            owed "$id" "$item" || continue
+            if restoreItem "$id" "$item" "$own" 2>/dev/null; then
+                case "$RESTORED" in (unchanged) unchanged=$((unchanged + 1)) ;; (restored) restored=$((restored + 1)) ;; (newer) newer=$((newer + 1)) ;; esac
+            else
+                owed=$((owed + 1)) failed=1
+                echo "::warning::cleanup: could not restore the $item of $id; the saved copy is kept for the next job"
+            fi
         done
+        counts="$counts${counts:+; }$item: $unchanged unchanged, $restored restored and verified, $newer newer and left alone, $owed still owed"
     done
+    echo "cleanup: $counts"
     for id in $BUNDLE_IDS; do
         for d in Caches HTTPStorages; do
             if [ -f "$STATE_DIR/$id.$d.absent" ]; then
@@ -1178,7 +1208,7 @@ case "$1" in # like the real one: a deleted domain (here an empty file) reads as
     delete) [ -s "$f" ] || none "$2"; : > "$f" ;;
 esac
 EOF
-    printf '#!/bin/bash\ncase " $FAKE_FAIL " in (*" ditto "*) mkdir "$2"; exit 1 ;; esac\ncase " $FAKE_NOOP " in (*" ditto "*) exit 0 ;; esac\ncase " $FAKE_SLOW " in (*" ditto "*) mkdir "$2"; sleep 4 ;; esac\nexec /bin/cp -R "$1/" "$2"\n' > "$tools/ditto"
+    printf '#!/bin/bash\ncase " $FAKE_FAIL " in (*" ditto "*) mkdir "$2"; exit 1 ;; esac\ncase " $FAKE_NOOP " in (*" ditto "*) exit 0 ;; esac\ncase " $FAKE_SLOW " in (*" ditto "*) mkdir "$2"; sleep 4 ;; esac\n[ ! -x /usr/bin/ditto ] || exec /usr/bin/ditto "$1" "$2"\nexec /bin/cp -Rp "$1/" "$2"\n' > "$tools/ditto"
     chmod +x "$tools/defaults" "$tools/ditto"
     prefsJob() # <setup|cleanup> <VAR=value>...: like the runner, "setup" starts with an empty $RUNNER_TEMP
     {
@@ -1199,6 +1229,28 @@ EOF
     check 0 "preferences: cleanup"                     prefsJob cleanup
     check 0 "preferences: ... restores them"           isState owner
     check 0 "preferences: ... and keeps no copy"       noneKept
+    check 0 "preferences: ... and counts them"         grep -qx "cleanup: savedState: 0 unchanged, 1 restored and verified, 0 newer and left alone, 0 still owed; plist: 0 unchanged, 1 restored and verified, 0 newer and left alone, 0 still owed" "$pjob/cleanup.log"
+    prefsJob setup; prefsJob cleanup
+    check 0 "preferences: ... and counts unchanged ones" grep -q "savedState: 1 unchanged, 0 restored.*plist: 1 unchanged, 0 restored" "$pjob/cleanup.log"
+    # a read-only window state folder: its copies are read-only, too
+    chmod 555 "$win"
+    check 0 "preferences: read-only window state: setup" prefsJob setup
+    chmod 755 "$win"; setState test
+    check 0 "preferences: ... cleanup"                 prefsJob cleanup
+    check 0 "preferences: ... restored, with its mode" test "$(cat "$win/windows")" = owner -a "$(ls -ld "$win" | cut -c1-10)" = dr-xr-xr-x
+    check 0 "preferences: ... no copy left"            noneKept
+    check 0 "preferences: ... the next setup"          prefsJob setup
+    chmod 555 "$pjob/ffs-ci-owner-state/$id.savedState" "$pjob/ffs-ci-owner-state/$id.plist"
+    chmod 755 "$win"; setState test
+    check 0 "preferences: read-only item folders: cleanup" prefsJob cleanup
+    check 0 "preferences: ... no copy left"            noneKept
+    chmod 755 "$win"
+    # files an earlier version kept
+    mkdir -p "$pjob/ffs-ci-owner-state"; echo absent > "$pjob/ffs-ci-owner-state/$id.plist.print"
+    check 1 "preferences: files of an earlier version: setup stops the job" prefsJob setup
+    check 0 "preferences: ... and says so"             grep -q '^::error::.*earlier version' "$pjob/setup.log"
+    check 0 "preferences: ... they stay"               test -f "$pjob/ffs-ci-owner-state/$id.plist.print"
+    rm "$pjob/ffs-ci-owner-state/$id.plist.print"
     asideIs() { [ "$(cat "$pjob/ffs-ci-owner-state"/aside.*."$1"/data "$pjob/ffs-ci-owner-state"/aside.*."$1"/data/windows 2>/dev/null)" = "$2
 $2" ]; } # <saved|found> <content>: both items are there
     local how limit
