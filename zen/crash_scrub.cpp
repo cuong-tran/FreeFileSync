@@ -45,11 +45,56 @@ bool startsWithQuote(std::string_view str)
 }
 
 
+//a quote that ends a word: any double or typographic quote; an apostrophe only when not between letters ("John's" goes on)
+bool isQuoteAt(std::string_view text, size_t i)
+{
+    if (text[i] == '\'')
+        return !(i > 0 && isAsciiAlnum(text[i - 1]) && i + 1 < text.size() && isAsciiAlnum(text[i + 1]));
+    return startsWithQuote(text.substr(i));
+}
+
+//does the word look like more of a path: it contains a path separator, or ends in a file extension ("b.txt")
+bool looksLikePathPart(std::string_view word)
+{
+    if (word.find_first_of("/\\") != std::string_view::npos)
+        return true;
+    const size_t dot = word.rfind('.');
+    return dot != std::string_view::npos && dot > 0 && dot + 1 < word.size() && word.size() - dot - 1 <= 8 &&
+           std::all_of(word.begin() + dot + 1, word.end(), isAsciiAlnum);
+}
+
+size_t findWordEnd(std::string_view text, size_t i)
+{
+    while (i < text.size() && !isSpace(text[i]) && !isQuoteAt(text, i))
+        ++i;
+    return i;
+}
+
+/*  Windows path without a drive: "\Users\jane\x", "\??\C:\Users\jane", "\Device\HarddiskVolume3\Users\jane". A single backslash means other
+    things too ("\n", a regex), so there must be more of a path: in the word itself, or a backslash in the next one ("\Jane Doe\x").
+    Quoted: in all of the text between the quotes.                                                                                  */
+bool isRootedPathStart(std::string_view str, bool quoted)
+{
+    if (str.size() < 2 || str[0] != '\\' || isSpace(str[1]) || startsWithQuote(str.substr(1)))
+        return false;
+    if (quoted)
+        return looksLikePathPart(str.substr(1));
+
+    const size_t end = findWordEnd(str, 1);
+    if (looksLikePathPart(str.substr(1, end - 1)))
+        return true;
+    if (end + 1 >= str.size() || str[end] != ' ')
+        return false;
+    const std::string_view nextWord = str.substr(end + 1, findWordEnd(str, end + 1) - (end + 1));
+    return nextWord.find('\\', 1) != std::string_view::npos; //not at its start: a path of its own
+}
+
+
 //schemes of FreeFileSync's path phrases and of URLs that may carry user names, host names or credentials
 constexpr std::array<std::string_view, 4> PHRASE_PREFIXES{"gdrive:", "mtp:", "zip:", "sftp:"}; //"sftp:" also without "//"
 
-//does a path or path phrase start here?
-bool isPathStart(std::string_view str)
+//does a path or path phrase start here? quoted: str is the text between quotes
+bool isPathStart(std::string_view str, bool quoted)
 {
     if (str.size() < 2)
         return false;
@@ -63,6 +108,8 @@ bool isPathStart(std::string_view str)
     //UNC or long path: "\\server\share", "\\?\C:\"
     if (str[0] == '\\' && str[1] == '\\')
         return str.size() > 2 && !isSpace(str[2]);
+    if (isRootedPathStart(str, quoted))
+        return true;
     //drive: "C:\", "C:/"
     if (str.size() >= 3 && isAsciiAlpha(str[0]) && str[1] == ':' && (str[2] == '\\' || str[2] == '/'))
         return true;
@@ -109,37 +156,13 @@ std::string makePlaceholder(std::string_view path)
 }
 
 
-//a quote that ends a word: any double or typographic quote; an apostrophe only when not between letters ("John's" goes on)
-bool isQuoteAt(std::string_view text, size_t i)
-{
-    if (text[i] == '\'')
-        return !(i > 0 && isAsciiAlnum(text[i - 1]) && i + 1 < text.size() && isAsciiAlnum(text[i + 1]));
-    return startsWithQuote(text.substr(i));
-}
-
-//does the word look like more of a path: it contains a path separator, or ends in a file extension ("b.txt")
-bool looksLikePathPart(std::string_view word)
-{
-    if (word.find_first_of("/\\") != std::string_view::npos)
-        return true;
-    const size_t dot = word.rfind('.');
-    return dot != std::string_view::npos && dot > 0 && dot + 1 < word.size() && word.size() - dot - 1 <= 8 &&
-           std::all_of(word.begin() + dot + 1, word.end(), isAsciiAlnum);
-}
-
 /*  End of an unquoted path starting at "pos": the next whitespace or quote; trailing sentence punctuation is not part of
     it. Paths have spaces too ("C:\Program Files\x", "/home/john/John's Files/tax.txt"): the path goes on over spaces (not
     over a line break) while the next word still looks like a part of it. When in doubt, more is scrubbed.
     Each character is looked at a bounded number of times: linear time.                                                */
 size_t findUnquotedPathEnd(std::string_view text, size_t pos)
 {
-    auto wordEnd = [&](size_t i)
-    {
-        while (i < text.size() && !isSpace(text[i]) && !isQuoteAt(text, i))
-            ++i;
-        return i;
-    };
-    size_t end = wordEnd(pos);
+    size_t end = findWordEnd(text, pos);
     for (;;)
     {
         size_t next = end;
@@ -147,7 +170,7 @@ size_t findUnquotedPathEnd(std::string_view text, size_t pos)
             ++next;
         if (next == end || next >= text.size())
             break;
-        const size_t nextEnd = wordEnd(next);
+        const size_t nextEnd = findWordEnd(text, next);
         if (nextEnd == next || !looksLikePathPart(text.substr(next, nextEnd - next)))
             break;
         end = nextEnd;
@@ -187,38 +210,61 @@ private:
 };
 
 
+//call onHit(<position>) for each place where the word stands as a whole word; short ones ("a", "pc") are too likely to be a part of normal text
+template <class Function>
+void forEachSensitiveWord(std::string_view text, std::string_view word, Function onHit)
+{
+    if (word.size() < 3)
+        return;
+    for (size_t pos = 0; pos + word.size() <= text.size();)
+        if (!startsWithNoCase(text.substr(pos), word))
+            ++pos;
+        else
+        {
+            if ((pos == 0 || !isAsciiAlnum(text[pos - 1])) &&
+                (pos + word.size() == text.size() || !isAsciiAlnum(text[pos + word.size()])))
+                onHit(pos);
+            pos += word.size();
+        }
+}
+
+
 std::string replaceSensitiveWords(const std::string& text, const std::vector<std::string>& words)
 {
     std::string out = text;
     for (const std::string& word : words)
     {
-        if (word.size() < 3) //"a", "pc": too likely to be a part of normal text
-            continue;
         std::string tmp;
-        size_t pos = 0;
-        for (;;)
+        size_t done = 0;
+        forEachSensitiveWord(out, word, [&](size_t pos)
         {
-            const size_t hit = [&]
-            {
-                for (size_t i = pos; i + word.size() <= out.size(); ++i)
-                    if (startsWithNoCase(std::string_view(out).substr(i), word))
-                        return i;
-                return std::string::npos;
-            }();
-            if (hit == std::string::npos)
-                break;
-            const bool wholeWord = (hit == 0 || !isAsciiAlnum(out[hit - 1])) &&
-                                   (hit + word.size() == out.size() || !isAsciiAlnum(out[hit + word.size()]));
-            tmp.append(out, pos, hit - pos);
-            if (wholeWord)
-                tmp += REDACTED_PLACEHOLDER;
-            else
-                tmp.append(out, hit, word.size());
-            pos = hit + word.size();
-        }
-        tmp.append(out, pos);
+            tmp.append(out, done, pos - done);
+            tmp += REDACTED_PLACEHOLDER;
+            done = pos + word.size();
+        });
+        tmp.append(out, done);
         out = std::move(tmp);
     }
+    return out;
+}
+
+
+/*  An unquoted path ends at a blank: "C:\Users\Jane Doe: access denied" would leave "Doe". The blanks inside of a known name are no
+    end: they are another character while the paths are looked for. (Not the names replaced first: that would change what looks
+    like a path, e.g. "gdrive:/x" for the user "gdrive".)                                                                  */
+const char BLANK_IN_NAME = '\x01';
+
+std::string joinSensitiveWords(std::string_view text, const std::vector<std::string>& words)
+{
+    std::string out(text);
+    for (const std::string& word : words)
+        if (word.find(' ') != std::string::npos)
+            forEachSensitiveWord(text, word, [&](size_t pos)
+        {
+            for (size_t i = pos; i < pos + word.size(); ++i)
+                if (out[i] == ' ')
+                    out[i] = BLANK_IN_NAME;
+        });
     return out;
 }
 }
@@ -233,8 +279,11 @@ std::string_view zen::getPathFileName(std::string_view path)
 }
 
 
-std::string zen::scrubPaths(std::string_view text, const std::vector<std::string>& sensitiveWords)
+std::string zen::scrubPaths(std::string_view originalText, const std::vector<std::string>& sensitiveWords)
 {
+    const std::string joinedText = joinSensitiveWords(originalText, sensitiveWords);
+    const std::string_view text = joinedText;
+
     std::string out;
     out.reserve(text.size());
 
@@ -259,7 +308,7 @@ std::string zen::scrubPaths(std::string_view text, const std::vector<std::string
             if (closePos > lineEnd)
                 closePos = std::string_view::npos; //a quoted path doesn't span lines
 
-            if (isPathStart(text.substr(contentPos, (closePos == std::string_view::npos ? lineEnd : closePos) - contentPos)))
+            if (isPathStart(text.substr(contentPos, (closePos == std::string_view::npos ? lineEnd : closePos) - contentPos), true /*quoted*/))
             {
                 out += itQ->open;
                 if (closePos != std::string_view::npos)
@@ -280,7 +329,7 @@ std::string zen::scrubPaths(std::string_view text, const std::vector<std::string
             continue;
         }
 
-        if (isBoundaryBefore(text, i) && isPathStart(rest))
+        if (isBoundaryBefore(text, i) && isPathStart(rest, false /*quoted*/))
         {
             const size_t end = findUnquotedPathEnd(text, i);
             out += makePlaceholder(text.substr(i, end - i));
@@ -292,5 +341,7 @@ std::string zen::scrubPaths(std::string_view text, const std::vector<std::string
         ++i;
     }
 
+    if (joinedText != originalText)
+        std::replace(out.begin(), out.end(), BLANK_IN_NAME, ' ');
     return replaceSensitiveWords(out, sensitiveWords);
 }
