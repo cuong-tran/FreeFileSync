@@ -71,7 +71,8 @@ size_t findWordEnd(std::string_view text, size_t i)
 }
 
 /*  Windows path without a drive: "\Users\jane\x", "\??\C:\Users\jane", "\Device\HarddiskVolume3\Users\jane". A single backslash means other
-    things too ("\n", a regex), so there must be more of a path: in the word itself, or a backslash in the next one ("\Jane Doe\x").
+    things too ("\n", "\d+"), so there must be more of a path: in the word itself, or a backslash in the next one ("\Jane Doe\x").
+    Several escapes in one word look the same and are scrubbed ("\d+\.\d+"): when in doubt, more is scrubbed.
     Quoted: in all of the text between the quotes.                                                                                  */
 bool isRootedPathStart(std::string_view str, bool quoted)
 {

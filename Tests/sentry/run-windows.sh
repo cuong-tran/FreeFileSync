@@ -156,7 +156,7 @@ stop()
 dump_clean()
 {
     "$PYTHON" -I -X utf8 "$(forPython "$HERE/check_minidump.py")" "$(forPython "$1/part-upload_file_minidump")" \
-        'USERNAME=' 'COMPUTERNAME=' 'USERPROFILE=' private-value 'private job' 'private folder' "$APP_USER" "$HOST_NAME" | sed 's/^/    /'
+        "$APP_USER" "$HOST_NAME" 'USERNAME=' 'COMPUTERNAME=' 'USERPROFILE=' private-value 'private job' 'private folder' | sed 's/^/    /'
 }
 
 # report_ok <crash|internal> <minidump|envelope> <app>: the first request of that kind passes check_report.py, a dump also dump_clean

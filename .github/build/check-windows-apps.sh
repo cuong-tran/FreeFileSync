@@ -24,6 +24,10 @@ else # Git Bash on Windows has none
 fi
 install="$unpacked/FreeFileSync"
 [ -x "$install/Bin/FreeFileSync_x64.exe" ] || chmod +x "$install"/*.exe "$install"/Bin/*.exe
+if [ -f "$install/Bin/crashpad_handler.exe" ] && [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
+    # its apps would revoke the user's consent to crash reports and delete the kept ones, from the first start on
+    echo "error: a package with crash reporting is only checked on machines of GitHub" >&2; exit 2
+fi
 echo "== package: $(basename "${zips[0]}"), $(find "$install" -type f | wc -l | tr -d ' ') files, $(du -sh "$install" | cut -f1)"
 
 work="$apps/work & more" # ...and with such a one for the data
@@ -176,9 +180,7 @@ kill "$realTimeSync" || true
 wait "$realTimeSync" 2> /dev/null || true
 if [ -s "$work/post-sync.txt" ]; then echo "ok: the batch job ran"; else echo "::error::RealTimeSync did not run the batch job"; result=1; fi
 
-if [ -f "$install/Bin/crashpad_handler.exe" ] && [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
-    skip "crash reporting (deletes the user's crash reports and changes the answer about them: machines of GitHub only)"
-elif [ -f "$install/Bin/crashpad_handler.exe" ]; then
+if [ -f "$install/Bin/crashpad_handler.exe" ]; then
     if [ ${#runner[@]} -gt 0 ]; then appData="$(echo "${WINEPREFIX:-$HOME/.wine}"/drive_c/users/*/AppData/Roaming/FreeFileSync)"; else appData="$(cygpath "$APPDATA")/FreeFileSync"; fi
     dumps() { find "$appData/CrashReports/FreeFileSync/reports" -name '*.dmp' 2> /dev/null | wc -l | tr -d ' '; }
     dumpCountIs() { [ "$(dumps)" -eq "$1" ]; }

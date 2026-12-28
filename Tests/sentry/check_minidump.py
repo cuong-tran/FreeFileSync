@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # Looks for private texts in a Windows crash dump, as UTF-16 and as UTF-8 (python3 standard library only). Used by Tests/sentry/run-windows.sh.
 #
-#   check_minidump.py <minidump> <text>...
+#   check_minidump.py <minidump> <user name> <text>...
 #
 # Where a text is found decides (the memory ranges and names are taken from the dump's own streams):
 #   process data   memory that Crashpad adds for the whole process: must not have any of the texts. As Crashpad comes, that is the environment
 #                  block, the command line, the current directory and more (see build-sentry-native.sh, which takes them out)
 #   thread block, elsewhere   must not have any either
 #   module name    the path of a loaded program file: part of every dump, documented in README.md: allowed
-#   stack          a thread's stack: can't be cleaned, documented as well: allowed, but printed
+#   stack          a thread's stack: can't be cleaned. The user name is allowed there (part of the settings folder's path, documented as well), but
+#                  printed; the other texts are not
 # Exit code 0: no text where it must not be; 1: found, or the file is no dump that can be checked.
 import struct
 import sys
@@ -17,7 +18,7 @@ THREAD_LIST, MODULE_LIST, MEMORY_LIST = 3, 4, 5
 
 
 def main():
-    path, texts = sys.argv[1], [t for t in sys.argv[2:] if t]
+    path, user_name, texts = sys.argv[1], sys.argv[2], [t for t in sys.argv[2:] if t]
     with open(path, "rb") as f:
         data = f.read()
 
@@ -88,7 +89,7 @@ def main():
                 found.setdefault(kind, []).append("".join(c if " " <= c <= "~" else "." for c in context))
                 offset = lower.find(needle.lower(), offset + 1)
         for kind, contexts in found.items():
-            allowed = kind in ("stack", "module name")
+            allowed = kind == "module name" or (kind == "stack" and text == user_name)
             failed |= not allowed
             print(f"{'note' if allowed else 'FAILED'}: {text!r} is in the dump: {kind}, {len(contexts)}x, e.g. \"{contexts[0]}\"")
     sys.exit(1 if failed else 0)
