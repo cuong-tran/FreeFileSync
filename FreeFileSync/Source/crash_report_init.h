@@ -184,7 +184,7 @@ inline void startCrashReportSettingWatch(const Zstring& globalCfgFilePath, const
     {
         setCurrentThreadName(Zstr("Crash report setting"));
 #if defined ZEN_WIN
-        const std::filesystem::path path(utfTo<std::wstring>(globalCfgFilePath)); //a std::string would be read in the system's code page
+        const std::filesystem::path path(toWinApiPath(globalCfgFilePath)); //UTF-16, and with "\\?\" for more than 260 characters
 #else
         const std::filesystem::path path(utfTo<std::string>(globalCfgFilePath));
 #endif
