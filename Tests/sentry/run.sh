@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end test of crash reporting (zen/crash_report.h) against a fake Sentry endpoint on 127.0.0.1 (fake_sentry.py):
 #   (a) FFS_TEST_CRASH=segv (FreeFileSync) and abort (RealTimeSync): a minidump upload arrives, with the expected release,
-#       environment and app tag, and no user name, host name or home folder in sentry-native's event and breadcrumbs
+#       environment and app tag, and no user name, host name or home folder in sentry-native's event and breadcrumbs, and
+#       without the arguments and the environment of the app in the dump (check_minidump.py; see dump_clean)
 #   (b) FFS_TEST_CRASH=internal-error (FreeFileSync): an envelope arrives whose message has its paths scrubbed
 #   (c) reporting turned off: GlobalSettings.xml <CrashReports Enabled="false"/> (both apps): a real crash, nothing arrives;
 #       FFS_NO_CRASH_REPORT=1: no reporter, so no test crash either: the app starts normally, nothing arrives
@@ -123,14 +124,21 @@ if [ "$(id -u)" -eq 0 ]; then
     APP_USER=nobody
 fi
 HOST_NAME="$(hostname 2>/dev/null || true)"
-# texts that must not be in an event: user and host name (only when long enough to be meaningful), the app's home folder
+# texts that must not be in an event: user and host name (only when long enough to be meaningful), the app's home folder, the made-up texts below
 forbidden()
 {
-    local words=("$1")
+    local words=("$1" "$PRIVATE_VALUE" "$PRIVATE_FOLDER")
     [ "${#APP_USER}" -ge 3 ] && words+=("$APP_USER")
     [ "${#HOST_NAME}" -ge 3 ] && words+=("$HOST_NAME")
     printf '%s\n' "${words[@]}"
 }
+
+# made-up texts that private_crash puts into the app's environment and into an argument; dump_clean looks for them in the dump
+marker="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+[ "${#marker}" -eq 16 ] || { echo "error: no random marker" >&2; exit 2; }
+PRIVATE_VALUE="private-value-$marker"
+PRIVATE_FOLDER="private-folder-$marker"
+python3 -I "$HERE/check_minidump_selftest.py" || { echo "error: check_minidump.py does not work here" >&2; exit 2; }
 
 # placeholder for the image the upstream source zip lacks (see linux-build.yml): a first start would show an error otherwise
 if [ ! -f "$RES_DIR/Animal.dat" ]; then
@@ -190,6 +198,8 @@ new_home()
 # run_app <name> <binary> <env assignments...>: start the app under Xvfb; return once it has exited by itself, or once
 # "$STOP_WHEN <name>" is true (default: a request arrived; the app is stopped then), WAIT_SECONDS at most.
 # Output: $WORK/<name>/app.log, exit code: $WORK/<name>/exit.
+# APP_ARG=<text>: an argument for the app (private_crash). A shell in front of the app then writes down in $WORK/<name>/private-passed
+# what it is about to pass on, so that a test for these texts can't pass because the app never had them.
 # The app is stopped with SIGKILL, never SIGTERM: STOP_WHEN fires while the app is still starting up, and the apps' SIGTERM
 # handler (upstream's, application.cpp) is not async-signal-safe: it can crash there, which makes a crash report of its own (a dump
 # "kept" or a request too many), or deadlock. SIGKILL makes none. So STOP_WHEN must wait for everything the scenario checks: on
@@ -201,13 +211,18 @@ run_app()
     shift 2
     local home="$WORK/$name/home"
     rm -f "$WORK/$name/exit" # from an earlier run of the same scenario
+    local start=("$bin")
+    if [ -n "${APP_ARG:-}" ]; then
+        # shellcheck disable=SC2016 # expanded by that shell
+        start=(/bin/sh -c 'printf "%s\n" "$FFS_TEST_PRIVATE" "$3" ${HOME:+HOME} ${USER:+USER} ${LOGNAME:+LOGNAME} > "$1"; shift; exec "$@"' sh "$WORK/$name/private-passed" "$bin" "$APP_ARG")
+    fi
     # crashpad_handler gets --database=<home>/.config/...: wait_handler_done() and cleanup() find it by that
     ( rc=0 # not "cmd; echo $?": set -e would end the subshell at a crashed app
       if [ "$OS" = Darwin ]; then # the window server is there: no Xvfb
-          env -i PATH="$PATH" HOME="$home" LANG=en_US.UTF-8 ${FFS_CRASH_REPORT_DEBUG:+FFS_CRASH_REPORT_DEBUG=1} "$@" "$bin" > "$WORK/$name/app.log" 2>&1 || rc=$?
+          env -i PATH="$PATH" HOME="$home" LANG=en_US.UTF-8 ${FFS_CRASH_REPORT_DEBUG:+FFS_CRASH_REPORT_DEBUG=1} "$@" "${start[@]}" > "$WORK/$name/app.log" 2>&1 || rc=$?
       else
           "${RUN_AS[@]}" env -i PATH="$PATH" HOME="$home" XDG_CONFIG_HOME="$home/.config" LANG=C.UTF-8 NO_AT_BRIDGE=1 "$@" \
-              xvfb-run -a -s "-screen 0 1280x1024x24" "$bin" > "$WORK/$name/app.log" 2>&1 || rc=$?
+              xvfb-run -a -s "-screen 0 1280x1024x24" "${start[@]}" > "$WORK/$name/app.log" 2>&1 || rc=$?
       fi
       echo "$rc" > "$WORK/$name/exit" ) &
     local pid=$! i
@@ -219,15 +234,40 @@ run_app()
     if [ ! -f "$WORK/$name/exit" ]; then
         # still running (repeated: xvfb-run may not have started the app yet); xvfb-run ends after the app
         for (( i = 0; i < 100; ++i )); do
-            kill_app "$bin"
+            kill_app "$bin${APP_ARG:+ $APP_ARG}"
             sleep 0.1
             [ -f "$WORK/$name/exit" ] && break
         done
     fi
     wait "$pid" 2>/dev/null || true
 }
-# kill_app <binary>: SIGKILL to the running app (see run_app), not to its crashpad_handler
+# kill_app <command line>: SIGKILL to the running app (see run_app), not to its crashpad_handler
 kill_app() { pkill -KILL -x -f -- "$(sed 's/[][\\.*^$+?(){}|]/\\&/g' <<<"$1")" 2>/dev/null || true; }
+
+# private_crash <name> <binary> <FFS_TEST_CRASH value>: run_app with texts in the environment and in an argument that must not be in the
+# dump. The argument is a configuration file that doesn't exist: the app crashes before it opens it. USER and LOGNAME as in a user's session
+private_crash()
+{
+    local ext=ffs_batch; [ "$2" != "$RTS" ] || ext=ffs_real
+    rm -f "$WORK/$1/private-passed"
+    APP_ARG="$WORK/$PRIVATE_FOLDER/job.$ext" run_app "$1" "$2" FFS_TEST_CRASH="$3" FFS_TEST_PRIVATE="$PRIVATE_VALUE" USER="$APP_USER" LOGNAME="$APP_USER"
+}
+
+# dump_clean <name>: the crash dump that arrived has neither the arguments nor the environment of the app, nor the host name. The user name may be
+# in a stack in use and in the paths of the modules (README.md); the rule is described in check_minidump.py. Prints labels, kinds of memory and
+# numbers only: on the self-hosted Mac a dump holds a person's data, so nothing else of it may get into a log or an artifact, on any runner
+dump_clean()
+{
+    local platform=linux passed; [ "$OS" != Darwin ] || platform=macos
+    passed="$(cat "$WORK/$1/private-passed" 2>/dev/null || true)"
+    case "$passed" in
+        "$PRIVATE_VALUE"$'\n'*"/$PRIVATE_FOLDER/"*$'\nHOME\nUSER\nLOGNAME') ;;
+        *) echo "    FAILED: the app did not get the texts to look for"; return 1 ;;
+    esac
+    python3 -I "$HERE/check_minidump.py" --platform "$platform" "$(first_request "$1" minidump)/part-upload_file_minidump" \
+        --user "$APP_USER" --host "$HOST_NAME" --host "${HOST_NAME%%.*}" --marker environment="$PRIVATE_VALUE" --marker argument="$PRIVATE_FOLDER" \
+        --variable HOME --variable USER --variable LOGNAME 2>&1 | sed 's/^/    /'
+}
 
 request_arrived() { [ -n "$(ls "$WORK/$1/received" 2>/dev/null)" ]; }
 
@@ -327,13 +367,15 @@ crash_test() # <name> <binary> <app tag> <FFS_TEST_CRASH value>
     start_server "$name"
     local home; home="$(new_home "$name")"
     settings "$name" true
-    run_app "$name" "$bin" FFS_TEST_CRASH="$kind"
+    private_crash "$name" "$bin" "$kind"
     if wait_for_request "$name"; then
         local forbid; mapfile -t forbid < <(forbidden "$home")
-        if python3 -I "$HERE/check_report.py" crash "$(first_request "$name")" "$RELEASE_PREFIX" "$ENVIRONMENT" "$app" "${forbid[@]}"; then
-            pass "$name: crash report of $app ($kind) arrived and is clean"
-        else
+        if ! python3 -I "$HERE/check_report.py" crash "$(first_request "$name")" "$RELEASE_PREFIX" "$ENVIRONMENT" "$app" "${forbid[@]}"; then
             fail "$name: crash report of $app ($kind)"
+        elif ! dump_clean "$name"; then
+            fail "$name: crash report of $app ($kind): private texts in the dump"
+        else
+            pass "$name: crash report of $app ($kind) arrived and is clean"
         fi
     else
         show_logs "$name"
@@ -485,7 +527,7 @@ kept_test() # <name> <answer: true|false>
     STOP_WHEN=has_kept_envelope run_app "$name" "$FFS" FFS_TEST_CRASH=internal-error
     cp "$WORK/$name/app.log" "$WORK/$name/app-first-run.log" 2>/dev/null || true # for show_logs: the run before the crash
     echo "internal-error run: $(cat "$WORK/$name/exit" 2>/dev/null)" > "$WORK/$name/exits"
-    run_app "$name" "$FFS" FFS_TEST_CRASH=segv
+    private_crash "$name" "$FFS" segv
     cp "$WORK/$name/app.log" "$WORK/$name/app-second-run.log" 2>/dev/null || true
     echo "segv run: $(cat "$WORK/$name/exit" 2>/dev/null)" >> "$WORK/$name/exits"
     wait_handler_done "$name"
@@ -531,7 +573,8 @@ run_app_bg_until_requests() # <name> <count>
         if [ "$kinds" = "envelope minidump " ] &&
            python3 -I "$HERE/check_report.py" internal "$env_dir" "$RELEASE_PREFIX" "$ENVIRONMENT" FreeFileSync "${forbid[@]}" &&
            python3 -I "$HERE/check_report.py" crash "$dmp_dir" "$RELEASE_PREFIX" "$ENVIRONMENT" FreeFileSync "${forbid[@]}"; then
-            pass "$name: kept while not asked, both sent after \"send\""
+            if dump_clean "$name"; then pass "$name: kept while not asked, both sent after \"send\""
+            else fail "$name: both sent after \"send\", but private texts in the dump"; fi
         else
             show_logs "$name"
             fail "$name: after \"send\": expected the kept envelope and minidump, got: $kinds"
