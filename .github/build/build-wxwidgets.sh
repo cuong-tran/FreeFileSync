@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a static GTK 3 wxWidgets with wxUSE_EXCEPTIONS=0 (FreeFileSync's application.cpp
+# Build a static GTK 3 wxWidgets (wxOSX on macOS, wxMSW on Windows) with wxUSE_EXCEPTIONS=0 (FreeFileSync's application.cpp
 # refuses wx's uncaught exception handling), with the Bugs.txt fixes applied. The dark mode fix adds the
 # wxColorHook API that wx+/darkmode.cpp uses for full dark mode support; without it the makefiles warn and
 # build a fallback without the higher-contrast gray text.
@@ -13,7 +13,11 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 WXWIDGETS_VERSION="${1:-${WXWIDGETS_VERSION:-3.3.4}}"
 NAME="wxWidgets-$WXWIDGETS_VERSION"
 
-if is_installed "$NAME"; then
+DEPS=()
+[ "$FFS_TARGET" != win-x86_64 ] || DEPS+=(zlib) # Windows: zlib from the prefix (build-zlib.sh), elsewhere the system's
+
+# ${DEPS[@]+...}: an empty array is an unbound variable for "set -u" in bash before 4.4
+if is_installed "$NAME" ${DEPS[@]+"${DEPS[@]}"}; then
     log "$NAME already installed in $INSTALL_DIR"
     exit 0
 fi
@@ -25,6 +29,24 @@ if [ "$FFS_TARGET" = linux ]; then
     "$SOURCE_DIR/$NAME/configure" \
         --prefix="$INSTALL_DIR" \
         --with-gtk=3 \
+        --disable-shared \
+        --disable-exceptions \
+        --disable-stc \
+        --disable-webview \
+        --disable-mediactrl \
+        --disable-webrequest \
+        --disable-tests
+elif [ "$FFS_TARGET" = win-x86_64 ]; then
+    # Windows: wxMSW with the same feature set, cross-compiled with llvm-mingw (clang++ and libc++, windres for wx's resources).
+    # --disable-sys-libs: wx's bundled image/regex/expat libraries (nothing of the Linux host can be used); zlib is the one in
+    # the prefix (build-zlib.sh), which zen/zlib_wrap.cpp, libcurl and libssh2 use too. Of the Bugs.txt fixes, wx/settings.h
+    # (the color hook), src/aui and src/common apply to wxMSW; the src/gtk and src/unix hunks are patched in but not compiled.
+    "$SOURCE_DIR/$NAME/configure" \
+        --host="$AUTOCONF_HOST" \
+        --prefix="$INSTALL_DIR" \
+        --with-msw \
+        --disable-sys-libs \
+        --with-zlib=sys \
         --disable-shared \
         --disable-exceptions \
         --disable-stc \
@@ -55,4 +77,4 @@ fi
 make -j "$JOBS"
 make install
 [ "$FFS_TARGET" = linux ] || verify_target_arch "$(find "$INSTALL_DIR/lib" -maxdepth 1 -name 'libwx_*core*.a' -print -quit)"
-mark_installed "$NAME"
+mark_installed "$NAME" ${DEPS[@]+"${DEPS[@]}"}

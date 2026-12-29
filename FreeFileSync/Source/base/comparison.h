@@ -37,4 +37,7 @@ FolderComparison compare(WarningDialogs& warnings,
                          std::unique_ptr<LockHolder>& dirLocks, //out
                          const std::vector<FolderPairCfg>& fpCfgList,
                          ProcessCallback& callback /*throw X*/); //throw X
+
+//change of this fork: names that differ only in case are a conflict, if one of the folders is local (Windows, macOS; Linux: always false)
+bool namesClashIfOnlyCaseDiffers(const AbstractPath& folderPathL, const AbstractPath& folderPathR);
 }

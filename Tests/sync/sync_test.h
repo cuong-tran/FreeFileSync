@@ -78,19 +78,27 @@ struct SyncCfg
 
     fff::FilterConfig filter;
     bool copyPermissions = false;
+    bool verifyCopiedFiles = false; //the setting "verify copied files"
+    size_t autoRetryCount = 0; //the setting "automatic retry"
+    bool stopOnError = false;  //a batch job's "stop synchronization at first error", which includes warnings (BatchStatusHandler); default: like "ignore errors"
 };
 
 struct RunResult
 {
     //recorded by the ProcessCallback
-    std::vector<std::string> errors;   //reportError() (always answered "ignore"), reportFatalError(), logMessage(error)
+    std::vector<std::string> errors;   //reportError() (answered "ignore" after SyncCfg::autoRetryCount retries), reportFatalError(), logMessage(error)
+    std::vector<std::string> retries;  //reportError() answered "retry": FreeFileSync logs them as information, not as error
+    std::vector<std::string> extraErrors; //logExtraError(): FreeFileSync adds them to the log at the end of a sync, as errors
     std::vector<std::string> warnings; //reportWarning(), logMessage(warning)
+
+    fff::SyncVariant syncVar = fff::SyncVariant::mirror; //SyncCfg::syncVar
 
     //what compare() planned, active rows only
     std::map<fff::SyncOperation, int> ops;
     std::vector<std::string> plan; //"<rel path>: <operation>", for diagnostics
     int conflicts = 0;
     bool allEqual = false; //compare() found nothing to do
+    bool stopped = false;  //SyncCfg::stopOnError
 
     int opCount(fff::SyncOperation op) const { auto it = ops.find(op); return it != ops.end() ? it->second : 0; }
     std::string toString() const; //plan, errors and warnings, for failure messages
@@ -98,6 +106,9 @@ struct RunResult
 
 RunResult compareOnly(const SyncCfg& cfg); //throws on engine exceptions it should never let through
 RunResult runSync    (const SyncCfg& cfg); //compare() + synchronize(), with the directory locks held across both, like a batch run
+
+//TempFileBuffer::createTempFiles(): what the GUI does before it opens items of a server; errors go into result
+void createTempFiles(fff::TempFileBuffer& tempFiles, const std::set<fff::FileDescriptor>& workLoad, RunResult& result);
 
 //the run must report no error (warnings are allowed unless the test checks them)
 #define CHECK_NO_ERRORS(res)                                                                         \

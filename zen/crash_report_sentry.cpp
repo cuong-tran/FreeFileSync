@@ -17,6 +17,9 @@
     #include <pthread.h>
     #include <unistd.h>
 #endif
+#if defined ZEN_WIN
+    #include "win.h" //before sentry.h, which includes windows.h
+#endif
 #include <sentry.h>
 #include "file_access.h"
 #include "file_traverser.h"
@@ -191,7 +194,26 @@ std::string toSentryPath(const Zstring& path) { return utfTo<std::string>(path);
     - <database>/cache: sentry-native's envelopes (internal errors) captured while the consent was not given
     - <database>/pending: Crashpad's crash reports, kept while uploads are paused (they only move on to "completed" when
       uploaded or when uploads are disabled without pausing)
-    Crashpad's attachments of a deleted report are removed by its own database cleanup.                                 */
+    Crashpad's attachments of a deleted report are removed by its own database cleanup.
+    Windows: Crashpad has no folder per state there, but one for all dumps, "reports", with the states in the file "metadata", which
+    ignores entries whose dump is gone. So all dumps are deleted, the uploaded ones too, and their attachments with them. A file
+    that is in use (another process is writing or uploading it) can't be deleted and must not keep the others from it.      */
+#if defined ZEN_WIN
+void deleteKeptReports(const Zstring& databasePath)
+{
+    for (const Zchar* folderName : {Zstr("cache"), Zstr("reports"), Zstr("attachments")})
+        try
+        {
+            const Zstring folderPath = appendPath(databasePath, folderName);
+            if (!itemExists(folderPath)) //throw FileError
+                continue;
+            traverseFolder(folderPath,
+            [](const FileInfo& fi) { try { removeFilePlain(fi.fullPath); } /*throw FileError*/ catch (FileError&) {} },
+            [](const FolderInfo& fi) { try { removeDirectoryPlainRecursion(fi.fullPath); } /*throw FileError*/ catch (FileError&) {} }, nullptr); //throw FileError
+        }
+        catch (FileError&) {} //best effort, as below
+}
+#else
 void deleteKeptReports(const Zstring& databasePath)
 {
     for (const Zchar* folderName : {Zstr("cache"), Zstr("pending")})
@@ -205,6 +227,7 @@ void deleteKeptReports(const Zstring& databasePath)
         }
         catch (FileError&) {} //best effort: another process may be deleting the same files right now
 }
+#endif
 
 
 #if defined ZEN_MAC
@@ -338,7 +361,11 @@ const CrashReportBuildInfo& zen::getCrashReportBuildInfo()
         .dsn         = ZEN_CRASH_REPORT_DSN,
         .environment = ZEN_CRASH_REPORT_ENVIRONMENT,
         .gitSha      = ZEN_CRASH_REPORT_GIT_SHA,
+#if defined ZEN_WIN
+        .handlerFileName = "crashpad_handler.exe",
+#else
         .handlerFileName = "crashpad_handler", //here, not in the app: a default build mentions no crash handler at all
+#endif
     };
     return info;
 }
@@ -402,6 +429,11 @@ void zen::initCrashReporting(const CrashReportConfig& cfg) //throw SysError
     sentry_options_set_http_retry(opts, storedRevoked ? 0 : 1);
 #else
     sentry_options_set_http_retry(opts, 1); //also retries uploads that failed for network reasons
+#endif
+#if defined ZEN_WIN
+    //only the part of each stack that is in use, as on the other platforms: by default Crashpad copies all of it, with what functions that
+    //returned long ago have left there, e.g. paths
+    sentry_options_set_crashpad_limit_stack_capture_to_sp(opts, 1);
 #endif
     sentry_options_set_auto_session_tracking(opts, 0); //no release health sessions: they are neither crashes nor errors
     sentry_options_set_max_breadcrumbs(opts, 50);
@@ -519,6 +551,20 @@ void zen::triggerTestCrash(TestCrash kind)
             std::abort();
             break;
 
+#if defined ZEN_WIN
+        case TestCrash::heapCorruption:
+        {
+            //free a block twice: the heap of a 64-bit process ends the program with STATUS_HEAP_CORRUPTION
+            const HANDLE heap = ::GetProcessHeap();
+            void* volatile block = ::HeapAlloc(heap, 0, 100); //volatile: the compiler can't know what is freed
+            ::HeapFree(heap, 0, block);
+            ::HeapFree(heap, 0, block);
+            break;
+        }
+        case TestCrash::fastFail:
+            __fastfail(7 /*FAST_FAIL_FATAL_APP_EXIT*/);
+            break;
+#endif
         case TestCrash::internalError:
         {
             //with what must be scrubbed, so Tests/sentry/run.sh can check it: the database path (in the user's home), a Windows

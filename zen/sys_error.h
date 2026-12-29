@@ -15,13 +15,19 @@
     #include <glib.h>
 #elif defined ZEN_MAC
     struct __CFError; //CFErrorRef = __CFError*, see formatCFError()
+#elif defined ZEN_WIN
+    #include "win.h" //GetLastError
 #endif
     #include <cerrno>
 
 namespace zen
 {
 //evaluate GetLastError()/errno and assemble specific error message
+#if defined ZEN_WIN
+    using ErrorCode = DWORD;
+#else
     using ErrorCode = int;
+#endif
 
 ErrorCode getLastError();
 
@@ -33,6 +39,9 @@ std::wstring formatSystemError(const std::string& functionName, ErrorCode ec);
     //CoreFoundation/Cocoa errors (implementation: sys_error_mac.mm); NSError* is toll-free bridged: pass (__bridge CFErrorRef)nsError
     std::wstring formatCFError(const std::string& functionName, ::__CFError* error); //error may be nullptr
     std::wstring formatOSStatus(const std::string& functionName, int /*OSStatus*/ status);
+#elif defined ZEN_WIN
+    //COM and Windows Runtime errors: "0x80070002 (ERROR_FILE_NOT_FOUND): <message>" (a Win32 error in an HRESULT is named)
+    std::wstring formatHResult(const std::string& functionName, HRESULT hr);
 #endif
 
 
@@ -69,7 +78,11 @@ private:
 inline
 ErrorCode getLastError()
 {
+#if defined ZEN_WIN
+    return ::GetLastError(); //errno is set by the C runtime only, never by Win32
+#else
     return errno; //don't use "::" prefix, errno is a macro!
+#endif
 }
 
 

@@ -5,6 +5,7 @@
 // *****************************************************************************
 #pragma once
 
+#include <cstdlib> //std::abs(int64_t)
 #include "globals.h"
 #include "string_tools.h"
 #include "format_unit.h"

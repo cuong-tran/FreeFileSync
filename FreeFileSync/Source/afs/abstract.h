@@ -245,7 +245,7 @@ struct AbstractFileSystem //THREAD-SAFETY: "const" member functions must model t
     using TraverserWorkload = std::vector<std::pair<AfsPath, std::shared_ptr<TraverserCallback> /*throw X*/>>;
 
     //- client needs to handle duplicate file reports! (FilePlusTraverser fallback, retrying to read directory contents, ...)
-    static void traverseFolderRecursive(const AfsDevice& afsDevice, const TraverserWorkload& workload /*throw X*/, size_t parallelOps) { afsDevice.ref().traverseFolderRecursive(workload, parallelOps); }
+    static void traverseFolderRecursive(const AfsDevice& afsDevice, const TraverserWorkload& workload /*throw X*/, size_t parallelOps) { afsDevice.ref().traverseFolderRecursive(afsDevice.ref().checkItemNames(workload), parallelOps); }
 
     static void traverseFolder(const AbstractPath& folderPath, //throw FileError
                                const std::function<void(const FileInfo&    fi)>& onFile,    //
@@ -340,6 +340,12 @@ protected:
                         const std::function<void(const FileInfo&    fi)>& onFile,           //
                         const std::function<void(const FolderInfo&  fi)>& onFolder,         //optional
                         const std::function<void(const SymlinkInfo& si)>& onSymlink) const; //
+
+#if defined ZEN_WIN //every folder listing goes through this, whatever the file system: see abstract.cpp
+    TraverserWorkload checkItemNames(const TraverserWorkload& workload) const;
+#else
+    static const TraverserWorkload& checkItemNames(const TraverserWorkload& workload) { return workload; }
+#endif
 
     //already existing: undefined behavior! (e.g. fail/overwrite/auto-rename)
     FileCopyResult copyFileAsStream(const AfsPath& sourcePath, const StreamAttributes& sourceAttr, //throw FileError, ErrorFileLocked, X

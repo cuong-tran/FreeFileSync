@@ -11,6 +11,8 @@
     #include "process_exec.h"
 #if defined ZEN_MAC
     #include <sys/sysctl.h> //sysctlbyname
+#elif defined ZEN_WIN
+    #include "win.h"
 #endif
 
 using namespace zen;
@@ -18,7 +20,32 @@ using namespace zen;
 
 OsVersionDetail impl::getOsVersionRaw() //throw SysError
 {
-#if defined ZEN_MAC
+#if defined ZEN_WIN
+    /*  RtlGetVersion(): the real version; GetVersionEx() reports Windows 8 (6.2) to a program without a manifest that declares
+        Windows 10 support. Windows 11 still reports 10.0 and is told apart by its build number (22000 and later).
+        Under Wine: the Windows version the Wine prefix emulates, with Wine's own version added to the name.  */
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll)
+        THROW_LAST_SYS_ERROR("GetModuleHandle(ntdll.dll)");
+
+    const auto rtlGetVersion = reinterpret_cast<RtlGetVersionFn>(reinterpret_cast<void*>(::GetProcAddress(ntdll, "RtlGetVersion")));
+    if (!rtlGetVersion)
+        THROW_LAST_SYS_ERROR("GetProcAddress(RtlGetVersion)");
+
+    OSVERSIONINFOW vi = {};
+    vi.dwOSVersionInfoSize = sizeof(vi);
+    if (const LONG rv = rtlGetVersion(&vi); rv != 0 /*STATUS_SUCCESS*/)
+        throw SysError(formatSystemError("RtlGetVersion", L"NTSTATUS 0x" + printNumber<std::wstring>(L"%08x", static_cast<unsigned int>(rv)), L""));
+
+    std::wstring osName = vi.dwMajorVersion == 10 && vi.dwBuildNumber >= 22000 ? L"Windows 11" : L"Windows";
+    using WineGetVersionFn = const char*(CDECL*)();
+    if (const auto wineGetVersion = reinterpret_cast<WineGetVersionFn>(reinterpret_cast<void*>(::GetProcAddress(ntdll, "wine_get_version"))))
+        osName += L" (Wine " + utfTo<std::wstring>(wineGetVersion()) + L')';
+
+    const std::wstring osVersion = numberTo<std::wstring>(vi.dwMajorVersion) + L'.' + numberTo<std::wstring>(vi.dwMinorVersion) + L'.' +
+                                   numberTo<std::wstring>(vi.dwBuildNumber); //e.g. "10.0.26100"
+#elif defined ZEN_MAC
     //e.g. "15.6.1"; available since macOS 10.13.4 (unlike NSProcessInfo, no Objective-C needed)
     size_t bufSize = 0;
     if (::sysctlbyname("kern.osproductversion", nullptr, &bufSize, nullptr, 0) != 0)

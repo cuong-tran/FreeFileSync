@@ -71,9 +71,10 @@ struct FileIconHolder
     explicit operator bool() const { return static_cast<bool>(gicon); }
 };
 
-#elif defined ZEN_MAC
+#elif defined ZEN_MAC || defined ZEN_WIN
 struct FileIconHolder
 {
+    //Windows: base/icon_loader_win.cpp, the same idea
     //AppKit renders icons on worker threads (NSWorkspace, NSImage are thread-safe for this), so unlike GTK's GIcon
     //the icon arrives as a finished image (base/icon_loader_mac.mm); only the conversion to wxImage is left for the main thread
     FileIconHolder() {};

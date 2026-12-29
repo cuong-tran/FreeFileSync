@@ -33,6 +33,9 @@ void makeLinkTrees(const Zstring& left, const Zstring& right)
 
 TEST_CASE(syncSymlinksExclude)
 {
+    if (wineLacks("symbolic links (CreateSymbolicLink)"))
+        return;
+
     const Zstring left  = appendPath(testDir, "left");
     const Zstring right = appendPath(testDir, "right");
     makeLinkTrees(left, right);
@@ -52,6 +55,9 @@ TEST_CASE(syncSymlinksExclude)
 
 TEST_CASE(syncSymlinksAsLink)
 {
+    if (wineLacks("symbolic links (CreateSymbolicLink)"))
+        return;
+
     const Zstring left  = appendPath(testDir, "left");
     const Zstring right = appendPath(testDir, "right");
     makeLinkTrees(left, right);
@@ -66,6 +72,9 @@ TEST_CASE(syncSymlinksAsLink)
 
 TEST_CASE(syncSymlinksFollow)
 {
+    if (wineLacks("symbolic links (CreateSymbolicLink)"))
+        return;
+
     const Zstring left  = appendPath(testDir, "left");
     const Zstring right = appendPath(testDir, "right");
     makeLinkTrees(left, right);

@@ -2,6 +2,7 @@ name: ZIP AFS test
 
 #builds the read-only ZIP AbstractFileSystem (FreeFileSync/Source/afs/zip.cpp) with its zen dependencies and runs Tests/zip_afs against archives made by Python zipfile and Info-ZIP
 #matrix: g++ and clang + libc++ on Ubuntu; Xcode's clang on macOS for arm64 and x86_64 (cross-compiled on the arm64 runner, run under Rosetta 2);
+#Windows x64: zip_afs_test.exe cross-built on Ubuntu with llvm-mingw, run under Wine there and natively on windows-2025 (the same .exe and archives);
 #the macOS entries run on the owner's self-hosted Mac, except for pull requests from forks (see runs-on and CONTRIBUTING.md)
 on:
   push:
@@ -12,7 +13,11 @@ on:
       - 'Tests/zip_afs/**'
       - '.github/build/common.sh' #FFS_MACOS_DEPLOYMENT_TARGET
       - '.github/build/mac-runner.sh' #macOS runner setup and cleanup
+      - '.github/build/time-limit.pl'
       - '.github/build/select-xcode.sh'
+      - '.github/build/fetch-llvm-mingw.sh' #Windows toolchain and zlib
+      - '.github/build/build-zlib.sh'
+      - 'FreeFileSync/Source/platform.mk' #winTargetFlags
       - '.github/workflows/zip-sync.yml'
   pull_request:
     paths:
@@ -21,12 +26,20 @@ on:
       - 'Tests/zip_afs/**'
       - '.github/build/common.sh' #FFS_MACOS_DEPLOYMENT_TARGET
       - '.github/build/mac-runner.sh' #macOS runner setup and cleanup
+      - '.github/build/time-limit.pl'
       - '.github/build/select-xcode.sh'
+      - '.github/build/fetch-llvm-mingw.sh' #Windows toolchain and zlib
+      - '.github/build/build-zlib.sh'
+      - 'FreeFileSync/Source/platform.mk' #winTargetFlags
       - '.github/workflows/zip-sync.yml'
   workflow_dispatch:
     inputs:
       hosted:
         description: "Run the macOS jobs on GitHub's macos-15 instead of the self-hosted Mac (like the repository variable MACOS_RUNNER=hosted, for this run)"
+        type: boolean
+        default: false
+      windows_only:
+        description: "Run the Windows entries only (Wine and windows-2025), not the Linux and macOS ones"
         type: boolean
         default: false
 
@@ -40,6 +53,7 @@ permissions:
 jobs:
   zip-afs-test:
     name: ZIP AFS test (${{ matrix.name }})
+    if: ${{ !inputs.windows_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -71,8 +85,9 @@ jobs:
             stdlib: ''
             arch: x86_64
     #macOS entries: the owner's self-hosted Mac for trusted events (push, manual run, pull request from this repository) unless the
-    #repository variable MACOS_RUNNER is "hosted"; GitHub's macos-15 (matrix.runner) for pull requests from forks. See
-    #"Self-hosted macOS runner" in CONTRIBUTING.md
+    #repository variable MACOS_RUNNER is "hosted"; GitHub's macos-15 (matrix.runner) for pull requests from forks. This only routes
+    #honest forks: a fork's pull request runs the workflow files of the fork, which may say anything here. The real barrier is the
+    #repository's approval setting for outside contributors. See "Self-hosted macOS runner" ("Trust rule") in CONTRIBUTING.md
     runs-on: ${{ matrix.platform == 'macos' && ((vars.MACOS_RUNNER != 'hosted' && !inputs.hosted && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'))) && fromJSON('["self-hosted","macOS"]') || matrix.runner) || matrix.runner }}
     #entries without a container run directly on the runner; the g++ entry runs as root in its container, the clang entry as the
     #unprivileged runner user, so both are covered
@@ -131,3 +146,59 @@ jobs:
       - name: Clean up the self-hosted Mac
         if: always() && matrix.platform == 'macos' && runner.environment == 'self-hosted'
         run: .github/build/mac-runner.sh cleanup
+
+  #Windows: zip_afs_test.exe cross-built with llvm-mingw (static, UCRT), run under Ubuntu's Wine; the same program and archives are
+  #used natively on windows-2025 in the next job
+  zip-afs-test-wine:
+    name: ZIP AFS test (Windows x64, Wine)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      FFS_TARGET: win-x86_64
+      WINEPREFIX: ${{ github.workspace }}/.wine
+      WINEARCH: win64
+      WINEDEBUG: -all
+      WINEDLLOVERRIDES: mscoree,mshtml= #no Mono or Gecko installer prompts
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine wine64 zip python3 make cmake pkg-config curl xz-utils
+          wine --version
+      - name: Fetch llvm-mingw
+        run: .github/build/fetch-llvm-mingw.sh
+      - name: Build zlib
+        run: .github/build/build-zlib.sh
+      - name: Prepare the Wine prefix
+        run: wineboot --init && wineserver --wait
+      - name: Build and run ZIP tests
+        run: ZIP_TEST_KEEP="$PWD/zip-test-bin" bash Tests/zip_afs/run.sh
+      - name: Upload the test program and archives
+        if: ${{ !cancelled() }} #also when the tests failed under Wine: a difference between Wine and Windows is worth knowing
+        uses: actions/upload-artifact@v7
+        with:
+          name: zip-test-win-x86_64
+          path: zip-test-bin/tests.tar
+          if-no-files-found: error
+
+  zip-afs-test-windows:
+    name: ZIP AFS test (Windows x64, windows-2025)
+    needs: zip-afs-test-wine
+    if: ${{ !cancelled() }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash #Git Bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: zip-test-win-x86_64
+          path: zip-test-bin
+      - name: Run ZIP tests
+        run: ZIP_TEST_PREBUILT="$(cygpath -u "$GITHUB_WORKSPACE")/zip-test-bin" bash Tests/zip_afs/run.sh

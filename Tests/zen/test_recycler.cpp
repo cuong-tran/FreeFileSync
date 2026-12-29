@@ -2,9 +2,9 @@
 //
 // Linux: run.sh points HOME and XDG_DATA_HOME into its temporary folder, so a successful move ends up in a trash folder there
 // instead of the user's real recycle bin.
-// macOS: the trash can't be redirected (NSFileManager uses the user's ~/.Trash, or <volume>/.Trashes/<uid>), so the test
+// macOS, Windows: the trash can't be redirected (macOS: ~/.Trash, or <volume>/.Trashes/<uid>), so the test
 // moves its items through impl::moveToRecycleBinGetTrashPath() (what moveToRecycleBin() calls) and deletes them from the trash
-// by the path it returns; nothing else in the trash is touched. The names are unique to the run ("zen_test <number> ..."), and
+// by the path it returns (Windows: C:\$Recycle.Bin\<user SID>\$R<id>, with the item's old path in $I<id>); nothing else in the trash is touched. The names are unique to the run ("zen_test <number> ..."), and
 // the expected trash paths are noted first (noteTrashPath), so that a cancelled run's leftovers can be found by the CI cleanup.
 
 #include <random>
@@ -18,6 +18,9 @@ using namespace zentest;
 
 SANDBOX_TEST_CASE(recycler)
 {
+    if (wineLacks("the recycle bin (IFileOperation)"))
+        return;
+
     const Zstring prefix = Zstr("zen_test ") + numberTo<Zstring>(std::random_device()()) + Zstr(' ');
     const Zstring filePath = appendPath(testDir, prefix + Zstr("to recycle.txt"));
     writeFile(filePath, "recycle me");
@@ -29,10 +32,12 @@ SANDBOX_TEST_CASE(recycler)
     for (const Zstring& itemPath : {filePath, dirPath})
         try
         {
+#if defined ZEN_MAC || defined ZEN_WIN
 #ifdef ZEN_MAC
             //the home folder's trash (run.sh passes the real home: HOME points into the sandbox); another volume's is noted below
             if (const char* realHome = std::getenv("ZEN_TEST_REAL_HOME"); realHome && *realHome)
                 noteTrashPath(appendPath(appendPath(Zstring(realHome), Zstr(".Trash")), getItemName(itemPath)));
+#endif
             const Zstring trashPath = impl::moveToRecycleBinGetTrashPath(itemPath); //throw FileError, RecycleBinUnavailable
             if (!trashPath.empty())
                 noteTrashPath(trashPath);
@@ -51,6 +56,9 @@ SANDBOX_TEST_CASE(recycler)
                     removeDirectoryPlainRecursion(trashPath); //throw FileError
                 }
                 CHECK(!pathExists(trashPath));
+#ifdef ZEN_WIN
+                removeTrashInfo(trashPath);
+#endif
             }
 #else
             moveToRecycleBin(itemPath); //throw FileError, RecycleBinUnavailable

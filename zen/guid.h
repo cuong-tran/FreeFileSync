@@ -5,9 +5,14 @@
 // *****************************************************************************
 #pragma once
 
+#include <zen/sys_error.h>
+#if defined ZEN_WIN
+    #include "win.h"
+    #include <bcrypt.h> //BCryptGenRandom
+#else
     #include <fcntl.h> //open
     #include <unistd.h> //close, getentropy
-    #include <zen/sys_error.h>
+#endif
 #if defined ZEN_MAC
     #include <sys/random.h> //getentropy (macOS 10.12+)
 #endif
@@ -20,7 +25,13 @@ std::string generateGUID() //creates a 16-byte GUID
 {
     std::string guid(16, '\0');
 
-#if defined ZEN_MAC
+#if defined ZEN_WIN
+    //the system's preferred random number generator (no algorithm handle to open): cryptographically secure, like getentropy()
+    if (const NTSTATUS rv = ::BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(guid.data()), static_cast<ULONG>(guid.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        rv != 0 /*STATUS_SUCCESS*/)
+        throw std::runtime_error(std::string(__FILE__) + '[' + numberTo<std::string>(__LINE__) + "] Failed to generate GUID." + "\n\n" +
+                                 utfTo<std::string>(formatSystemError("BCryptGenRandom", L"NTSTATUS 0x" + printNumber<std::wstring>(L"%08x", static_cast<unsigned int>(rv)), L"")));
+#elif defined ZEN_MAC
     if (::getentropy(guid.data(), guid.size()) != 0)  //"The maximum permitted value for the length argument is 256"
         throw std::runtime_error(std::string(__FILE__) + '[' + numberTo<std::string>(__LINE__) + "] Failed to generate GUID." + "\n\n" +
                                  utfTo<std::string>(formatSystemError("getentropy", errno)));

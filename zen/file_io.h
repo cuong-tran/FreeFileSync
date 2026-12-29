@@ -12,7 +12,11 @@
 
 namespace zen
 {
+#if defined ZEN_WIN
+    const char LINE_BREAK[] = "\r\n"; //what Windows programs (Notepad before 2018, batch files) expect in text files
+#else
     const char LINE_BREAK[] = "\n"; //since OS X Apple uses newline, too
+#endif
 
 /*  OS-buffered file I/O:
     - sequential read/write accesses
@@ -22,8 +26,15 @@ namespace zen
 class FileBase
 {
 public:
+#if defined ZEN_WIN
+    using FileHandle = HANDLE;
+    inline static const FileHandle invalidFileHandle = INVALID_HANDLE_VALUE;
+    using StatBuffer = BY_HANDLE_FILE_INFORMATION; //GetFileInformationByHandle()
+#else
     using FileHandle = int;
     static const int invalidFileHandle = -1;
+    using StatBuffer = struct stat;
+#endif
 
     FileHandle getHandle() { return hFile_; }
 
@@ -35,13 +46,13 @@ public:
 
     void close(); //throw FileError -> good place to catch errors when closing stream, otherwise called in ~FileBase()!
 
-    const struct stat& getStatBuffered(); //throw FileError
+    const StatBuffer& getStatBuffered(); //throw FileError
 
 protected:
     FileBase(FileHandle handle, const Zstring& filePath) : hFile_(handle), filePath_(filePath) {}
     ~FileBase();
 
-    void setStatBuffered(const struct stat& fileInfo) { statBuf_ = fileInfo; }
+    void setStatBuffered(const StatBuffer& fileInfo) { statBuf_ = fileInfo; }
 
 private:
     FileBase           (const FileBase&) = delete;
@@ -50,7 +61,7 @@ private:
     FileHandle hFile_ = invalidFileHandle;
     const Zstring filePath_;
     size_t blockSizeBuf_ = 0;
-    std::optional<struct stat> statBuf_;
+    std::optional<StatBuffer> statBuf_;
 };
 
 //-----------------------------------------------------------------------------------------------
@@ -65,7 +76,7 @@ public:
     size_t tryRead(void* buffer, size_t bytesToRead); //throw FileError, ErrorFileLocked
 
 private:
-    FileInputPlain(const std::pair<FileBase::FileHandle, struct stat>& fileDetails, const Zstring& filePath);
+    FileInputPlain(const std::pair<FileBase::FileHandle, FileBase::StatBuffer>& fileDetails, const Zstring& filePath);
 };
 
 

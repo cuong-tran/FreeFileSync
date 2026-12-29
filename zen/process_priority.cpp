@@ -7,11 +7,15 @@
 #include "process_priority.h"
 
 #include "build_info.h"
+#if defined ZEN_WIN
+    #include "win.h" //SetPriorityClass
+#else
     #include <sys/resource.h> //setpriority
 #if defined ZEN_LINUX
     #include <sys/syscall.h>
 #endif
     #include <unistd.h> //getpid
+#endif
 
 using namespace zen;
 
@@ -95,6 +99,20 @@ void setIoPriority(int ioPrio) //throw SysError
     if (::syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, ::getpid(), ioPrio) != 0)
         THROW_LAST_SYS_ERROR("ioprio_set(0x" + printNumber<std::string>("%x", static_cast<unsigned int>(ioPrio)) + ')');
 }
+#elif defined ZEN_WIN
+//Windows has no I/O priority of its own to set for a process: the background processing mode lowers both CPU and I/O priority
+//(very low I/O priority, low memory priority) until PROCESS_MODE_BACKGROUND_END; it applies to the calling process only.
+//Returns false if the process is in background mode already (ERROR_PROCESS_MODE_ALREADY_BACKGROUND), e.g. from an outer scope
+bool setBackgroundMode(bool enable) //throw SysError
+{
+    if (!::SetPriorityClass(::GetCurrentProcess(), enable ? PROCESS_MODE_BACKGROUND_BEGIN : PROCESS_MODE_BACKGROUND_END))
+    {
+        if (enable && ::GetLastError() == ERROR_PROCESS_MODE_ALREADY_BACKGROUND)
+            return false;
+        THROW_LAST_SYS_ERROR(enable ? "SetPriorityClass(PROCESS_MODE_BACKGROUND_BEGIN)" : "SetPriorityClass(PROCESS_MODE_BACKGROUND_END)");
+    }
+    return true;
+}
 #elif defined ZEN_MAC
 //disk I/O policy of the process (all its threads, unless a thread has its own): https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/setiopolicy_np.3.html
 int getIoPriority() //throw SysError
@@ -117,6 +135,35 @@ void setIoPriority(int ioPolicy) //throw SysError
 }
 
 
+#if defined ZEN_WIN
+struct SetProcessPriority::Impl
+{
+    bool backgroundMode = false; //this scope began background mode: it ends it, too (a nested scope leaves it to the outer one)
+};
+
+
+SetProcessPriority::SetProcessPriority(ProcessPriority prio) : //throw FileError
+    pimpl_(new Impl)
+{
+    if (prio == ProcessPriority::background)
+        try
+        {
+            pimpl_->backgroundMode = setBackgroundMode(true); //throw SysError
+        }
+        catch (const SysError& e) { throw FileError(_("Cannot change process I/O priorities."), e.toString()); }
+}
+
+
+SetProcessPriority::~SetProcessPriority()
+{
+    if (pimpl_->backgroundMode)
+        try
+        {
+            setBackgroundMode(false); //throw SysError
+        }
+        catch (const SysError& e) { logExtraError(_("Cannot change process I/O priorities.") + L"\n\n" + e.toString()); }
+}
+#else
 struct SetProcessPriority::Impl
 {
     std::optional<int> oldIoPrio;
@@ -154,3 +201,4 @@ SetProcessPriority::~SetProcessPriority()
         }
         catch (const SysError& e) { logExtraError(_("Cannot change process I/O priorities.") + L"\n\n" + e.toString()); }
 }
+#endif

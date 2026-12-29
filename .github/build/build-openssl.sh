@@ -21,6 +21,18 @@ cd "$(fresh_build_dir openssl)"
 if [ "$FFS_TARGET" = linux ]; then
     "$SOURCE_DIR/$NAME/Configure" --prefix="$INSTALL_DIR" --openssldir="$INSTALL_DIR/ssl" --libdir=lib shared no-tests no-docs
     make -j "$JOBS"
+elif [ "$FFS_TARGET" = win-x86_64 ]; then
+    # Windows: static libraries with the mingw64 target and llvm-mingw's clang (CC, AR, RC from common.sh). As on macOS, no path
+    # of the build machine may end up in libcrypto: no path map or -I in the flags it keeps as text. Its built-in directories
+    # matter more on Windows: libssl loads OPENSSLDIR/openssl.cnf by itself, and a Linux path such as /home/runner/... would
+    # mean \home\runner\... on the current drive, which any user can create. So they are the locations of OpenSSL's own
+    # MinGW defaults, which only administrators can write to. They go to make, not Configure: Configure would read
+    # "C:/..." as a relative path on this Linux host and put the prefix in front of it. no-module: the legacy provider is
+    # built into libcrypto instead of a legacy.dll that would have to ship and be loaded from MODULESDIR at run time.
+    CFLAGS="${CFLAGS/" $PATH_MAP_FLAG"/}" CPPFLAGS="" \
+        "$SOURCE_DIR/$NAME/Configure" "$OPENSSL_CONFIG" --prefix="$INSTALL_DIR" --openssldir=/usr/local/ssl --libdir=lib no-shared no-module no-tests no-docs
+    make -j "$JOBS" OPENSSLDIR="C:/Program Files/Common Files/SSL" \
+        ENGINESDIR="C:/Program Files/OpenSSL/lib/engines-3" MODULESDIR="C:/Program Files/OpenSSL/lib/ossl-modules"
 else
     # macOS: static libraries for one architecture (the target name sets it, CFLAGS from common.sh repeat it). No path of the
     # build machine may end up in libcrypto, and so in the apps: OpenSSL keeps its compiler flags as text in the library

@@ -10,6 +10,7 @@
 #include "file_io.h"
 
 #include "build_info.h"
+#if !defined ZEN_WIN //Windows: zen/process_exec_win.cpp
     #include <unistd.h> //fork, pipe
     #include <sys/wait.h> //waitpid
     #include <fcntl.h>
@@ -313,3 +314,5 @@ void zen::openWithDefaultApp(const Zstring& itemPath) //throw FileError
 }
 
 
+void zen::openUrl(const Zstring& url) { openWithDefaultApp(url); } //throw FileError
+#endif

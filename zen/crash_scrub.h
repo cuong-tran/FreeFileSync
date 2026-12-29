@@ -16,6 +16,7 @@ namespace zen
     Works on UTF-8 text, platform-independently (a report from any OS can contain any kind of path):
 
     - absolute paths: /home/john/a.txt, ~/a.txt, C:\Users\john\a.txt, C:/a.txt, \\server\share\a.txt, \\?\C:\a.txt
+    - Windows paths without a drive, and those of its kernel: \Users\john\a.txt, \??\C:\a.txt, \Device\HarddiskVolume3\a.txt
     - FreeFileSync path phrases and URLs: sftp://, ftp://, https://user:pw@host/..., gdrive:, mtp:, zip:, file://
     - quoted text starting like a path, spaces included: "C:\My Files\a.txt"
     - an unquoted Windows path continues over spaces while the next word still contains a backslash: C:\Program Files\x

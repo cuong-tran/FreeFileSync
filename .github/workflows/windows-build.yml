@@ -1,0 +1,551 @@
+# Windows CI (M4 of docs/PORTING_PLAN.md): Windows x64 (UCRT) is cross-compiled on Linux with llvm-mingw (clang, lld, libc++),
+# tested under Wine on Linux and natively on GitHub's Windows runner. This workflow builds the libraries, zen/, the engine
+# library and both apps; the engine's tests are in sync-tests.yml and zip-sync.yml.
+# Artifact: the package FreeFileSync-<version>-windows-x86_64.zip (.github/build/package-windows.sh).
+#
+# - "Libraries": fetches the pinned llvm-mingw (.github/build/fetch-llvm-mingw.sh, checksummed) and builds zlib, OpenSSL,
+#   libssh2, libidn2, libcurl and wxWidgets (wxMSW) as static libraries with the .github/build scripts (FFS_TARGET=win-x86_64),
+#   cached like the Linux and macOS libraries; checks that every library holds x86-64 COFF objects only and no path of the
+#   build machine, and uploads the build log with a manifest. Then the informational toolchain report, a compile of every
+#   zen/ source for Windows, the engine library, both apps, the toolchain check program (.github/build/windows-check.cpp, all libraries
+#   linked statically) and the network check program (.github/build/windows-net-check.cpp: zen's sockets, HTTP and OpenSSL code).
+# - "Sentry build": sentry-native with Crashpad (.github/build/build-sentry-native.sh) and both apps with crash reporting (FFS_SENTRY=1) against a
+#   fake DSN; their package is checked by the "Apps" jobs like the default one, tested with Tests/sentry/run-windows.sh, and is not for release.
+# - "Wine": runs the check programs under Ubuntu's Wine (.github/build/run-windows-check.sh), including an HTTPS request whose
+#   certificate must verify against the Windows certificate store (Wine's comes from the host's CA certificates) and one to a
+#   local TLS server with a self-signed certificate, which must be refused.
+# - "Windows": the same on windows-2025, natively.
+# - "Apps (Wine)", "Apps (Windows)": the package is unpacked, both apps start from it and show their main window, FreeFileSync runs batch jobs,
+#   also through the launcher and started by RealTimeSync (check-windows-apps.sh);
+#   the screenshots are artifacts.
+name: Windows build
+
+on:
+  push:
+    branches: [main, dev] # feature branches are built by their pull requests
+    paths: &build-paths
+      - ".github/build/**"
+      - ".github/workflows/windows-build.yml"
+      - "Bugs.txt"
+      - "FreeFileSync/Source/**"
+      - "zen/**"
+      - "Tests/zen/**"
+      - "Tests/sync/**"
+      - "Tests/sentry/**"
+      - "wx+/**"
+      - "zenXml/**"
+      - "libcurl/**"
+      - "libssh2/**"
+      - "xBRZ/**"
+  pull_request:
+    paths: *build-paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  libraries:
+    name: Libraries (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      deps-key: ${{ steps.keys.outputs.deps }}
+    defaults:
+      run:
+        shell: bash # pipefail, so that tee doesn't hide a failed build
+    env:
+      FFS_TARGET: win-x86_64
+      FFS_CXX_LAUNCHER: ccache # used by the makefiles for TARGET_OS=win
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 500M
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make cmake pkg-config perl patch curl xz-utils bzip2 ccache
+
+      # the pinned llvm-mingw release, checked against its checksum in common.sh; needed on a cache hit too (checks, probe)
+      - name: Fetch llvm-mingw
+        run: .github/build/fetch-llvm-mingw.sh
+
+      # the cache key: the toolchain release and every script and patch that decides how the libraries are built
+      - name: Cache key
+        id: keys
+        env:
+          DEPS_KEY: deps-win-x86_64-${{ hashFiles('.github/build/common.sh', '.github/build/build.sh', '.github/build/fetch-llvm-mingw.sh', '.github/build/build-zlib.sh', '.github/build/build-openssl.sh', '.github/build/build-libssh2.sh', '.github/build/build-libidn2.sh', '.github/build/build-curl.sh', '.github/build/build-wxwidgets.sh', '.github/build/patches/**') }}
+        run: |
+          version="$(sed -nE 's/^FFS_LLVM_MINGW_VERSION=([0-9]+).*/\1/p' .github/build/common.sh)"
+          echo "deps=${DEPS_KEY/deps-win-x86_64-/deps-win-x86_64-llvm-mingw-$version-}" >> "$GITHUB_OUTPUT"
+
+      # restore and save are separate steps so the libraries are kept even when a later step fails
+      - name: Restore libraries
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/deps/win-x86_64
+          key: ${{ steps.keys.outputs.deps }}
+
+      - name: Build libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: .github/build/build.sh 2>&1 | tee build.log
+
+      - name: Save libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build/deps/win-x86_64
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      # fails the job if a library is missing, isn't static, holds anything but x86-64 COFF objects or contains a path of the
+      # build machine (also on a cache hit)
+      - name: Check libraries and write the manifest
+        id: libcheck
+        run: |
+          prefix=".build/deps/win-x86_64"
+          objdump=".build/toolchains/llvm-mingw-$(sed -nE 's/^FFS_LLVM_MINGW_VERSION=([0-9]+).*/\1/p' .github/build/common.sh)-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-objdump"
+          {
+            echo "target: win-x86_64 (x86_64-w64-mingw32, UCRT)"
+            echo "compiler: $("${objdump%objdump}clang++" --version | sed -n 1p)"
+            echo "cache: ${{ steps.cache.outputs.cache-hit == 'true' && 'restored' || 'built in this run' }}"
+            echo "installed (stamps):"
+            ls "$prefix/.stamps" | sed 's/^/    /'
+            echo "libraries:"
+          } > manifest.txt
+          for lib in libz libssl libcrypto libssh2 libidn2 libcurl; do
+            test -f "$prefix/lib/$lib.a" || { echo "::error::$lib.a is missing"; exit 1; }
+          done
+          for file in "$prefix"/lib/*.a; do
+            formats="$("$objdump" -f "$file" | sed -n 's/.*file format //p' | sort -u | tr '\n' ' ')"
+            echo "    $(basename "$file"): $formats" >> manifest.txt
+            [[ -n "$formats" && "$formats" =~ ^((pe|coff)-x86-64\ )+$ ]] || { echo "::error::$file holds objects of format $formats"; exit 1; }
+            if grep -qaF -e "$GITHUB_WORKSPACE" -e "/home/runner" "$file"; then
+              echo "::error::$file contains a path of the build machine:"; grep -aoF -e "$GITHUB_WORKSPACE" -e "/home/runner" "$file" | sort | uniq -c; exit 1
+            fi
+          done
+          if find "$prefix" -iname '*.dll' -o -iname '*.dll.a' | grep .; then echo "::error::DLLs or import libraries in the prefix"; exit 1; fi
+          echo "wx-config: $("$prefix/bin/wx-config" --version) $("$prefix/bin/wx-config" --selected-config)" >> manifest.txt
+          export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig"
+          echo "libcurl $(pkg-config --modversion libcurl 2>&1), cflags: $(pkg-config --cflags libcurl 2>&1), static link flags: $(pkg-config --static --libs libcurl 2>&1)" >> manifest.txt
+          cat manifest.txt
+
+      - name: Upload library build log and manifest
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-libraries-x86_64
+          path: |
+            build.log
+            manifest.txt
+          if-no-files-found: ignore
+
+      # informational: compiler, C++ library, mingw-w64 and C runtime versions, C++26 support, library features
+      - name: Toolchain report
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          .github/build/windows-report.sh toolchain 2>&1 | tee toolchain-report-windows.txt
+          { echo '```'; cat toolchain-report-windows.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload toolchain report
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          path: toolchain-report-windows.txt
+          archive: false
+          if-no-files-found: ignore
+
+      # every zen/ source compiled for Windows against the libraries; a failure's log ends with a work list (first error per
+      # file, missing headers, distinct errors)
+      - name: Compile zen
+        if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
+        run: |
+          .github/build/windows-report.sh zen-compile "$PWD/.build/deps/win-x86_64" 2>&1 | tee zen-compile-win-x86_64.txt
+          { echo '### zen/ for Windows'; echo '```'; sed -n '/^== [0-9]* compile, /,$p' zen-compile-win-x86_64.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload zen probe log
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          path: zen-compile-win-x86_64.txt
+          archive: false
+          if-no-files-found: ignore
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-apps-win-x86_64-${{ github.sha }}
+          restore-keys: ccache-apps-win-x86_64-
+
+      # both apps, from the same objects as the engine library (make engine), which Tests/sync links
+      - name: Build the engine and the apps
+        if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
+        run: |
+          result=0
+          for args in "FreeFileSync/Source engine" "FreeFileSync/Source all" "FreeFileSync/Source/RealTimeSync all"; do
+            read -r dir target <<< "$args"
+            echo "== $dir: $target"
+            make -C "$dir" -k -j "$(nproc)" TARGET_OS=win "$target" > make.log 2>&1 || { result=1; grep -E 'error:|undefined symbol|Error [0-9]' make.log || cat make.log; }
+            grep 'warning:' make.log | sort | uniq -c || true
+          done
+          ls -l FreeFileSync/Build/*.exe FreeFileSync/Build/Bin FreeFileSync/Build/Obj/FreeFileSync_x64/libffs_engine.a
+          exit $result
+
+      - name: Save ccache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-apps-win-x86_64-${{ github.sha }}
+
+      # a console program linking all libraries statically, run by the next two jobs
+      - name: Build the toolchain check program
+        if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
+        run: .github/build/windows-report.sh check-exe "$PWD/.build/deps/win-x86_64" windows-check.exe
+
+      # zen's sockets, HTTP and OpenSSL code on top of the libraries
+      - name: Build the network check program
+        if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
+        run: .github/build/windows-report.sh net-check-exe "$PWD/.build/deps/win-x86_64" windows-net-check.exe
+
+      # the zip that users get
+      - name: Package
+        id: package
+        if: ${{ !cancelled() && steps.libcheck.outcome == 'success' }}
+        run: |
+          .github/build/package-windows.sh "$PWD/dist" | tee package.log
+          { echo '### Package'; echo '```'; cat package.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          echo "zip=$(tail -n 1 package.log)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the package
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.zip }}
+          archive: false
+          if-no-files-found: error
+
+      # what the next jobs run: the package, the program that starts and checks the apps, and Tests/sync's program, which writes their settings
+      - name: Collect the apps
+        id: apps
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: |
+          .github/build/windows-report.sh start-check-exe "$PWD/.build/deps/win-x86_64" windows-start-check.exe
+          SYNC_TEST_RUNNER='' SYNC_TEST_OBJ="$PWD/FreeFileSync/Build/Obj/FreeFileSync_x64" SYNC_TEST_BIN="$PWD/sync-test-bin" bash Tests/sync/run.sh
+          mkdir -p apps
+          cp "${{ steps.package.outputs.zip }}" windows-start-check.exe sync-test-bin/sync_test.exe apps/
+
+      - name: Upload the apps
+        if: ${{ !cancelled() && steps.apps.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-apps-x86_64
+          path: apps
+          if-no-files-found: error
+
+      - name: Upload the check programs
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-check-x86_64
+          path: |
+            windows-check.exe
+            windows-net-check.exe
+          if-no-files-found: error
+
+  # crash reporting (FFS_SENTRY=1): sentry-native with Crashpad, cross-compiled against the libraries above, cached on its own, and
+  # both apps with it, against a fake DSN. The package is only for the next two jobs: never publish it
+  sentry:
+    name: Sentry build
+    needs: libraries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      FFS_TARGET: win-x86_64
+      FFS_CXX_LAUNCHER: ccache
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      # a fake DSN, never a real one here
+      SENTRY_TEST_DSN: http://testkey@127.0.0.1:38917/1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make cmake pkg-config patch curl xz-utils unzip zip ccache
+
+      - name: Fetch llvm-mingw
+        run: .github/build/fetch-llvm-mingw.sh
+
+      # built or restored by the "Libraries" job of this run, under the same key
+      - name: Restore libraries
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/deps/win-x86_64
+          key: ${{ needs.libraries.outputs.deps-key }}
+          fail-on-cache-miss: true
+
+      - name: Restore sentry-native
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/sentry/win-x86_64
+          key: sentry-${{ needs.libraries.outputs.deps-key }}-${{ hashFiles('.github/build/build-sentry-native.sh') }}
+
+      - name: Build sentry-native
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: .github/build/build-sentry-native.sh 2>&1 | tee sentry-native.log
+
+      - name: Save sentry-native
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build/sentry/win-x86_64
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      # also on a cache hit: static libraries of x86-64 COFF objects, programs that need Windows' own DLLs only, no path of the build machine
+      - name: Check sentry-native
+        run: |
+          prefix=".build/sentry/win-x86_64"
+          objdump=".build/toolchains/llvm-mingw-$(sed -nE 's/^FFS_LLVM_MINGW_VERSION=([0-9]+).*/\1/p' .github/build/common.sh)-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-objdump"
+          ls -l "$prefix/lib" "$prefix/bin"
+          cat "$prefix/lib/pkgconfig/sentry-native.pc"
+          for file in "$prefix"/lib/lib{sentry,crashpad_client,crashpad_util,mini_chromium}.a "$prefix"/bin/crashpad_handler.exe "$prefix"/bin/crashpad_wer.dll; do
+            test -f "$file" || { echo "::error::$file is missing"; exit 1; }
+            formats="$("$objdump" -f "$file" | sed -n 's/.*file format //p' | sort -u | tr '\n' ' ')"
+            echo "$(basename "$file"): $formats"
+            [[ -n "$formats" && "$formats" =~ ^((pe|coff)-x86-64\ )+$ ]] || { echo "::error::$file holds objects of format $formats"; exit 1; }
+            # /home/runner/work/llvm-mingw: libc++abi's asserts, from the machine that built the llvm-mingw release
+            paths="$(grep -aoE "($GITHUB_WORKSPACE|/home/runner)[[:print:]]{0,80}" "$file" | grep -v '^/home/runner/work/llvm-mingw/' | sort -u || true)"
+            if [ -n "$paths" ]; then echo "::error::$file contains a path of the build machine:"; sed -n 1,20p <<< "$paths"; exit 1; fi
+          done
+          .github/build/windows-report.sh check-imports "$prefix/bin/crashpad_handler.exe"
+          .github/build/windows-report.sh check-imports "$prefix/bin/crashpad_wer.dll"
+
+      # a cache of its own: with debug info the commands differ from those of the "Libraries" job
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-sentry-win-x86_64-${{ github.sha }}
+          restore-keys: ccache-sentry-win-x86_64-
+
+      - name: Build the apps with crash reporting
+        env:
+          FFS_SENTRY: 1
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          export SENTRY_DSN="$SENTRY_TEST_DSN" SENTRY_ENVIRONMENT=ci FFS_GIT_SHA="${SOURCE_SHA:0:12}"
+          result=0
+          for dir in FreeFileSync/Source FreeFileSync/Source/RealTimeSync; do
+            echo "== $dir"
+            make -C "$dir" -k -j "$(nproc)" TARGET_OS=win all > make.log 2>&1 || { result=1; grep -E 'error:|undefined symbol|Error [0-9]' make.log || cat make.log; }
+            grep 'warning:' make.log | sort | uniq -c || true
+            # the DSN goes through a generated header: make's command echo must not show it
+            if grep -qF "$SENTRY_DSN" make.log; then echo "::error::the DSN appears in the build log"; result=1; fi
+          done
+          ls -l FreeFileSync/Build/Bin
+          exit $result
+
+      - name: Save ccache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-sentry-win-x86_64-${{ github.sha }}
+
+      - name: Package with crash reporting
+        id: package
+        env:
+          FFS_SENTRY: 1
+        run: |
+          # it must refuse a DLL
+          touch FreeFileSync/Build/Resources/crashpad_wer.dll
+          if .github/build/package-windows.sh "$PWD/dist" > refused.log 2>&1 || ! grep -q 'DLLs in the package' refused.log; then
+            echo "::error::package-windows.sh did not refuse crashpad_wer.dll"; tail -5 refused.log; exit 1
+          fi
+          rm FreeFileSync/Build/Resources/crashpad_wer.dll
+          .github/build/package-windows.sh "$PWD/dist" | tee package.log
+          { echo '### Package with crash reporting (not for release)'; echo '```'; cat package.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # the debug files as the upload to Sentry would take them (there is none here)
+          cli="$(.github/build/fetch-sentry-cli.sh)"
+          "$cli" --version
+          for f in .build/debug-files/*; do "$cli" debug-files check "$f"; done
+          ls -l .build/debug-files
+          mkdir -p sentry-apps
+          cp "$(tail -n 1 package.log)" sentry-apps/
+
+      - name: Upload the package with crash reporting
+        uses: actions/upload-artifact@v7
+        with:
+          name: sentry-test-windows-x86_64-NOT-FOR-RELEASE
+          path: sentry-apps
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Upload the build log
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          path: sentry-native.log
+          archive: false
+          if-no-files-found: ignore
+
+  wine:
+    name: Wine
+    needs: libraries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      WINEPREFIX: ${{ github.workspace }}/.wine
+      WINEARCH: win64
+      WINEDEBUG: -all
+      WINEDLLOVERRIDES: mscoree,mshtml= # no Mono or Gecko installer prompts
+    steps:
+      - name: Install Wine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine wine64
+          wine --version
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-check-x86_64
+
+      - name: Prepare the Wine prefix
+        run: wineboot --init && wineserver --wait
+
+      - name: Run the check programs
+        run: .github/build/run-windows-check.sh ./windows-check.exe ./windows-net-check.exe wine
+
+  # both apps start, and FreeFileSync runs a batch job (.github/build/check-windows-apps.sh); screenshots as artifacts
+  apps-wine:
+    name: Apps (Wine${{ matrix.sentry && ', crash reporting' || '' }})
+    needs: [libraries, sentry]
+    if: ${{ !cancelled() && needs.libraries.result == 'success' }} # the default package is checked even if the Sentry build failed
+    strategy:
+      fail-fast: false
+      matrix:
+        sentry: [false, true]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      WINEPREFIX: ${{ github.workspace }}/.wine
+      WINEARCH: win64
+      WINEDEBUG: -all
+      WINEDLLOVERRIDES: mscoree,mshtml= # no Mono or Gecko installer prompts
+    steps:
+      - name: Install Wine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine wine64 xvfb xauth openbox
+          wine --version
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-apps-x86_64
+          path: apps
+      # the same checks with the package of the "Sentry build" job
+      - name: Remove the package without crash reporting
+        if: matrix.sentry
+        run: rm apps/FreeFileSync-*.zip
+      - uses: actions/download-artifact@v8
+        if: matrix.sentry
+        with:
+          name: sentry-test-windows-x86_64-NOT-FOR-RELEASE
+          path: apps
+      - name: Prepare the Wine prefix
+        run: wineboot --init && wineserver --wait
+      - name: Check the apps
+        run: xvfb-run -a -s "-screen 0 2560x1600x24" bash -c 'openbox & sleep 1; exec .github/build/check-windows-apps.sh apps screenshots wine'
+      - name: Crash reporting tests
+        if: ${{ !cancelled() && matrix.sentry }}
+        run: xvfb-run -a -s "-screen 0 2560x1600x24" bash -c 'openbox & sleep 1; exec Tests/sentry/run-windows.sh apps wine'
+      - name: Upload the screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-apps-screenshots-wine${{ matrix.sentry && '-sentry' || '' }}
+          path: screenshots
+          if-no-files-found: warn
+
+  apps-windows:
+    name: Apps (Windows${{ matrix.sentry && ', crash reporting' || '' }})
+    needs: [libraries, sentry]
+    if: ${{ !cancelled() && needs.libraries.result == 'success' }} # the default package is checked even if the Sentry build failed
+    strategy:
+      fail-fast: false
+      matrix:
+        sentry: [false, true]
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-apps-x86_64
+          path: apps
+      # the same checks with the package of the "Sentry build" job
+      - name: Remove the package without crash reporting
+        if: matrix.sentry
+        run: rm apps/FreeFileSync-*.zip
+      - uses: actions/download-artifact@v8
+        if: matrix.sentry
+        with:
+          name: sentry-test-windows-x86_64-NOT-FOR-RELEASE
+          path: apps
+      - name: Check the apps
+        run: .github/build/check-windows-apps.sh apps screenshots
+      - name: Crash reporting tests
+        if: ${{ !cancelled() && matrix.sentry }}
+        run: Tests/sentry/run-windows.sh apps
+      - name: Upload the screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-apps-screenshots-windows${{ matrix.sentry && '-sentry' || '' }}
+          path: screenshots
+          if-no-files-found: warn
+
+  windows:
+    name: Windows
+    needs: libraries
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-check-x86_64
+
+      # the local TLS server is the openssl of Git for Windows, which comes with the runner image
+      - name: Run the check programs
+        run: .github/build/run-windows-check.sh ./windows-check.exe ./windows-net-check.exe

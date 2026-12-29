@@ -5,6 +5,8 @@
 // *****************************************************************************
 
 #include "algorithm.h"
+#include <zen/build_info.h>
+#include <zen/process_exec.h>
 #include <zen/crc.h>
 #include <zen/guid.h>
 #include <zen/file_access.h> //needed for TempFileBuffer only
@@ -1868,6 +1870,9 @@ void TempFileBuffer::createTempFiles(const std::set<FileDescriptor>& workLoad, P
                 callback.requestUiUpdate(); //throw X  => not reliably covered by PercentStatReporter::updateDeltaAndStatus()! e.g. during first few seconds: STATUS_PERCENT_DELAY!
             });
             //result.errorModTime? => irrelevant for temp files!
+#if defined ZEN_WIN //downloaded, and maybe opened next: let Windows ask before it runs a program
+            setMarkOfTheWeb(tempFilePath); //throw FileError
+#endif
             statReporter.reportDelta(1, 0);
 
             tempFilePaths_[descr] = tempFilePath;

@@ -8,6 +8,11 @@
 #include <array>
 #include <bit> //std::endian
 #include <sys/types.h> //ino_t, dev_t (no longer included transitively by the macOS 27 SDK)
+#include <zen/build_info.h>
+#if defined ZEN_WIN
+    #include <zen/win.h>
+    #include "../afs/native.h"
+#endif
 #include <zen/guid.h>
 #include <zen/crc.h>
 #include <zen/perf.h>
@@ -99,6 +104,11 @@ void saveStreams(const DbStreams& streamList, const AbstractPath& dbPath, const 
 
     byteStreamOut->finalize(notifyUnbufferedIO); //throw FileError, X
 
+#if defined ZEN_WIN //names beginning with a dot are not hidden there: (try to) hide the file, like FreeFileSync on Windows does
+    if (const Zstring nativeFilePath = getNativeItemPath(dbPath);
+        !nativeFilePath.empty())
+        ::SetFileAttributesW(toWinApiPath(nativeFilePath).c_str(), FILE_ATTRIBUTE_HIDDEN);
+#endif
 }
 
 
@@ -573,8 +583,14 @@ private:
             if (streamVersion_ == 3) //TODO: remove migration code at some time! 2021-02-14
             {
                 const auto& devFileId = readContainer<std::string>(streamInBigNum_); //throw SysErrorUnexpectedEos
+#if defined ZEN_WIN //types FreeFileSync used on Windows: volume serial number, file index (the C runtime's ino_t has only 16 bit)
+                using DeviceId = DWORD;
+                uint64_t fileIndex = 0;
+#else
+                using DeviceId = dev_t;
                 ino_t fileIndex = 0;
-                if (devFileId.size() == sizeof(dev_t) + sizeof(fileIndex))
+#endif
+                if (devFileId.size() == sizeof(DeviceId) + sizeof(fileIndex))
                 {
                     std::memcpy(&fileIndex, &devFileId[devFileId.size() - sizeof(fileIndex)], sizeof(fileIndex));
                     filePrint = fileIndex;

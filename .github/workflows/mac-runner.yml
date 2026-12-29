@@ -1,0 +1,284 @@
+# Quick macOS checks for work in progress, on the owner's self-hosted Mac: push a branch try/<task> and this workflow builds and tests
+# that commit for macOS arm64, without a pull request. See "Self-hosted macOS runner" in CONTRIBUTING.md.
+#
+# Triggers: pushes to try/** and manual runs, nothing else. NEVER add pull_request, pull_request_target, workflow_run or issue_comment
+# here: this repository is public, runs-on below is always the self-hosted Mac (a person's own computer), and that Mac must never run
+# code from a fork. A push to try/** and a manual run both need write access to this repository.
+#
+# try/<task>        any failing step fails the run.
+# try/<task>-red    the tests are expected to fail (a test written before the fix): every test step still runs and names its failing
+#                   tests, and the run is green only if at least one zen, sync or ZIP test failed. Anything else that fails is not the
+#                   expected red and fails the run: tools, libraries, any compile step (the test programs are therefore compiled in
+#                   steps of their own), the static checks of the apps, no window server session, and a test step that fails without a
+#                   failing test (fixtures, full disk). Failing app starts or batch runs are reported, but are not enough for a red.
+# Delete a try/ branch after use.
+#
+# The same scripts and the same local library cache as macos-build.yml, zen-tests.yml, sync-tests.yml and zip-sync.yml; those stay the
+# reference (both architectures, GitHub's runners, artifacts, DMG, Linux and Windows). Keep the steps here in line with theirs.
+# Left out: Tests/sentry/run.sh. It needs both apps built a second time with FFS_SENTRY=1, and crashes and restarts them about 15 times on
+# the owner's screen; the pull request's "macOS build" runs it. It is also the only test that needs a fixed port (its fake endpoint,
+# 127.0.0.1:38917): no step here listens on any.
+#
+# The rules for this Mac (CLAUDE.md): private names masked before the checkout, mac-runner.sh setup first and cleanup last, nothing
+# installed, no sudo, no screenshots, no listings of the home folder or /Applications, no environment dumps, logs scrubbed before upload.
+name: Mac runner (try branches)
+
+on:
+  push:
+    branches: ["try/**"]
+  workflow_dispatch:
+
+concurrency: # a newer push to the same branch cancels the run it supersedes
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  try:
+    name: macOS arm64
+    # the owner's switch to keep all CI off that Mac (CONTRIBUTING.md): this workflow has no other runner, so it is skipped then
+    if: vars.MACOS_RUNNER != 'hosted'
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 120 # a cold library build; about 5 minutes with the libraries in the local cache
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARCH: arm64
+      FFS_TARGET: macos-arm64
+      CC: clang
+      CXX: clang++
+      EXPECT_RED: ${{ startsWith(github.ref, 'refs/heads/try/') && endsWith(github.ref, '-red') }}
+    steps:
+      # the user, host and computer names are masked in the log before anything prints a path (actions/checkout prints the work folder,
+      # which is in the home folder); a copy of mac-runner.sh's list, which can't run before the checkout
+      - name: Mask private names
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+        run: |
+          for v in "$(id -un)" "$(id -F 2>/dev/null || true)" "$(hostname -s 2>/dev/null || true)" "$(hostname 2>/dev/null || true)" \
+                   "$(scutil --get ComputerName 2>/dev/null || true)" "$(scutil --get LocalHostName 2>/dev/null || true)"; do
+            if [ "${#v}" -ge 3 ]; then echo "::add-mask::$v"; fi
+          done
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # nothing here talks to GitHub again
+
+      # checks tools and disk space (an ::error:: line names what is missing; installs nothing), TMPDIR into $RUNNER_TEMP
+      - name: Prepare the runner
+        run: .github/build/mac-runner.sh setup bash build timeout python3 disk-images
+
+      - name: Select Xcode
+        if: ${{ !cancelled() }} # also after a failed setup: one run lists everything missing
+        run: .github/build/select-xcode.sh --github-env
+
+      # what this run is built and tested with. No serial number, account detail or environment variable
+      - name: Runner and tools
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(sysctl -n hw.model), $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores, $(( $(sysctl -n hw.memsize) / 1073741824 )) GB memory"
+            df -h "$GITHUB_WORKSPACE" | awk 'NR == 2 { print "disk: " $4 " free of " $2 }'
+          } | tee "$RUNNER_TEMP/probe.txt"
+          missing=""
+          version() # <name> <command...>: the first line a tool prints about its version
+          {
+            local name="$1" v; shift
+            if command -v "$1" >/dev/null 2>&1 && v="$("$@" 2>&1)"; then echo "$name: $(sed -n 1p <<< "$v")" | tee -a "$RUNNER_TEMP/probe.txt"
+            else echo "$name: MISSING"; missing="$missing $name"; fi
+          }
+          version Xcode xcodebuild -version
+          version clang clang++ --version
+          version "GNU make (gmake)" gmake --version
+          version cmake cmake --version
+          version bash bash --version
+          version pkgconf pkg-config --version
+          version coreutils gtimeout --version
+          version python3 python3 --version
+          { echo "### Runner"; sed 's/^/- /' "$RUNNER_TEMP/probe.txt"; echo; echo "### Tests"; } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$missing" ]; then
+            echo "::error::tools missing on the self-hosted Mac:$missing. CI installs nothing there: the owner has to"; exit 1
+          fi
+
+      #------------------------------------------------------------------------------------------------ build steps: must pass, red or not
+      # the same key as macos-build.yml's Libraries job, so its local cache entry is shared
+      - name: Compiler and cache key
+        id: keys
+        env:
+          SCRIPTS: ${{ hashFiles('.github/build/common.sh', '.github/build/build.sh', '.github/build/build-openssl.sh', '.github/build/build-libssh2.sh', '.github/build/build-libidn2.sh', '.github/build/build-curl.sh', '.github/build/build-wxwidgets.sh', '.github/build/patches/**') }}
+        run: |
+          compiler="$(clang++ --version | sed -n 1p | tr -c 'A-Za-z0-9.\n' '-')-sdk$(xcrun --show-sdk-version)"
+          echo "deps=deps-macos-arm64-$compiler-$SCRIPTS-fpm" >> "$GITHUB_OUTPUT"
+
+      - name: Restore libraries (local cache)
+        id: lcache
+        run: .github/build/mac-runner.sh cache restore "${{ steps.keys.outputs.deps }}" .build/deps/macos-arm64
+
+      - name: Build libraries
+        if: steps.lcache.outputs.hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          .github/build/build.sh 2>&1 | tee "$RUNNER_TEMP/logs/libraries.txt"
+          rm -rf .build/src .build/tmp # sources and build trees: GBs on the owner's disk
+
+      - name: Save libraries (local cache)
+        if: steps.lcache.outputs.hit != 'true'
+        run: .github/build/mac-runner.sh cache save deps-macos-arm64 "${{ steps.keys.outputs.deps }}" .build/deps/macos-arm64
+
+      - name: Libraries
+        id: libs
+        run: ls .build/deps/macos-arm64/.stamps
+
+      - name: Compile zen
+        if: ${{ !cancelled() && steps.libs.outcome == 'success' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          .github/build/macos-report.sh zen-compile arm64 .build/deps/macos-arm64 2>&1 | tee "$RUNNER_TEMP/logs/zen-compile.txt"
+
+      - name: Build the zen tests
+        id: zenbuild
+        if: ${{ !cancelled() && steps.libs.outcome == 'success' }}
+        env:
+          ZEN_TEST_ALL_ERRORS: 1
+        run: ZEN_TEST_BIN="$RUNNER_TEMP/zen-test-bin" ZEN_TEST_COMPILE_ONLY=1 bash Tests/zen/run.sh
+
+      - name: Build the ZIP tests
+        id: zipbuild
+        if: ${{ !cancelled() && steps.libs.outcome == 'success' }}
+        run: ZIP_TEST_COMPILE_ONLY=1 bash Tests/zip_afs/run.sh
+
+      # libffs_engine.a, then both apps from the same objects, as in macos-build.yml; -k: every file that fails, not just the first
+      - name: Engine library
+        id: engine
+        if: ${{ !cancelled() && steps.libs.outcome == 'success' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          gmake -C FreeFileSync/Source -k -j"$(sysctl -n hw.ncpu)" engine ARCH=arm64 objPath="$RUNNER_TEMP/engine-obj" 2>&1 | tee "$RUNNER_TEMP/logs/engine.txt"
+
+      - name: Build the sync tests
+        id: syncbuild
+        if: ${{ !cancelled() && steps.engine.outcome == 'success' }}
+        run: SYNC_TEST_OBJ="$RUNNER_TEMP/engine-obj" SYNC_TEST_BIN="$RUNNER_TEMP/sync-bin" SYNC_TEST_COMPILE_ONLY=1 bash Tests/sync/run.sh
+
+      - name: Build the apps
+        id: apps
+        if: ${{ !cancelled() && steps.engine.outcome == 'success' }}
+        run: |
+          jobs="$(sysctl -n hw.ncpu)"
+          {
+            gmake -C FreeFileSync/Source -k -j"$jobs" ARCH=arm64 objPath="$RUNNER_TEMP/engine-obj"
+            gmake -C FreeFileSync/Source/RealTimeSync -k -j"$jobs" ARCH=arm64 objPath="$RUNNER_TEMP/rts-obj"
+          } 2>&1 | tee "$RUNNER_TEMP/logs/apps.txt"
+
+      # signature, architecture, deployment target, only system libraries, no crash reporting code, no path of this Mac's home folder
+      - name: Check the apps
+        if: ${{ !cancelled() && steps.apps.outcome == 'success' }}
+        run: |
+          .github/build/check-mac-apps.sh bundles arm64
+          .github/build/check-mac-apps.sh no-crash-reporting arm64
+          bin=FreeFileSync/Build/Bin/macos-arm64
+          .github/build/mac-runner.sh check-binaries "$bin"/FreeFileSync.app/Contents/MacOS/* "$bin"/RealTimeSync.app/Contents/MacOS/*
+
+      # the apps can't start without one (the owner logged out, the runner installed without access to the session). A step of its own, so
+      # that it doesn't look like a failing (or expected red) test; the zen, sync and ZIP tests need no screen and run without it
+      - name: Window server session
+        id: gui
+        if: ${{ !cancelled() }}
+        run: .github/build/mac-runner.sh require-gui
+
+      #------------------------------------------------------------------------------------------------ test steps: may fail on try/*-red
+      - name: zen tests
+        id: zen
+        if: ${{ !cancelled() && steps.zenbuild.outcome == 'success' }}
+        continue-on-error: ${{ env.EXPECT_RED == 'true' }}
+        run: ZEN_TEST_BIN="$RUNNER_TEMP/zen-test-bin" ZEN_TEST_PREBUILT=1 .github/build/run-test-step.sh "zen tests" "$RUNNER_TEMP/logs/zen-tests.txt" bash Tests/zen/run.sh
+
+      - name: sync tests
+        id: sync
+        if: ${{ !cancelled() && steps.syncbuild.outcome == 'success' }}
+        continue-on-error: ${{ env.EXPECT_RED == 'true' }}
+        run: SYNC_TEST_BIN="$RUNNER_TEMP/sync-bin" SYNC_TEST_PREBUILT=1 .github/build/run-test-step.sh "sync tests" "$RUNNER_TEMP/logs/sync-tests.txt" bash Tests/sync/run.sh
+
+      - name: ZIP tests
+        id: zip
+        if: ${{ !cancelled() && steps.zipbuild.outcome == 'success' }}
+        continue-on-error: ${{ env.EXPECT_RED == 'true' }}
+        run: .github/build/run-test-step.sh "ZIP tests" "$RUNNER_TEMP/logs/zip-tests.txt" bash Tests/zip_afs/run.sh
+
+      # the same checks as in macos-build.yml (no screenshots on this Mac)
+      - name: Start the apps
+        id: starts
+        if: ${{ !cancelled() && steps.gui.outcome == 'success' && steps.apps.outcome == 'success' && steps.syncbuild.outcome == 'success' }}
+        continue-on-error: ${{ env.EXPECT_RED == 'true' }}
+        run: .github/build/check-mac-apps.sh starts arm64
+
+      - name: Batch run
+        id: batch
+        if: ${{ !cancelled() && steps.gui.outcome == 'success' && steps.apps.outcome == 'success' && steps.syncbuild.outcome == 'success' }}
+        continue-on-error: ${{ env.EXPECT_RED == 'true' }}
+        run: .github/build/check-mac-apps.sh batch arm64
+
+      #------------------------------------------------------------------------------------------------ verdict, logs, cleanup
+      # job.status is "failure" only through steps without continue-on-error: on a -red branch, through a build step. "true" after the
+      # outcome of a zen, sync or ZIP step: tests really failed (run-test-step.sh), not just the command
+      - name: Result
+        if: ${{ !cancelled() }}
+        env:
+          JOB_STATUS: ${{ job.status }}
+          OUTCOMES: |
+            zen tests=${{ steps.zen.outcome }} ${{ steps.zen.outputs.tests-failed }}
+            sync tests=${{ steps.sync.outcome }} ${{ steps.sync.outputs.tests-failed }}
+            ZIP tests=${{ steps.zip.outcome }} ${{ steps.zip.outputs.tests-failed }}
+            app starts=${{ steps.starts.outcome }} app
+            batch run=${{ steps.batch.outcome }} app
+        run: |
+          red="" broken="" apps="" notRun=""
+          echo "| Test step | Result |" >> "$GITHUB_STEP_SUMMARY"; echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          while IFS='=' read -r name result; do
+            [ -n "$name" ] || continue
+            read -r outcome kind <<< "$result"
+            echo "$name: $outcome"
+            echo "| $name | $outcome |" >> "$GITHUB_STEP_SUMMARY"
+            case "$outcome $kind" in
+              "success "*)    ;;
+              "failure true") red="$red${red:+, }$name" ;;
+              "failure app")  apps="$apps${apps:+, }$name" ;;
+              "failure "*)    broken="$broken${broken:+, }$name" ;;
+              *)              notRun="$notRun${notRun:+, }$name" ;;
+            esac
+          done <<< "$OUTCOMES"
+          say() { echo "$1"; { echo; echo "$1"; } >> "$GITHUB_STEP_SUMMARY"; }
+          notRed() { say "try/*-red: $1"; echo "::error::not the expected red: $1"; exit 1; }
+          if [ "$EXPECT_RED" != true ]; then
+            say "failing tests in: ${red:-none}; failed without a failing test: ${broken:-none}; failed app checks: ${apps:-none}; not run: ${notRun:-none}"
+          elif [ "$JOB_STATUS" != success ]; then notRed "a step before the tests failed (tests not run: ${notRun:-none})"
+          elif [ -n "$notRun" ]; then notRed "not run: $notRun"
+          elif [ -n "$broken" ]; then notRed "failed without a failing test: $broken"
+          elif [ -z "$red" ]; then notRed "no zen, sync or ZIP test failed (failed app checks: ${apps:-none})"
+          else
+            say "try/*-red: red as expected (failing tests in: $red; failed app checks: ${apps:-none})"
+          fi
+
+      # no home folder path or private name in the uploaded logs; the upload runs only after a successful scrub
+      - name: Scrub logs for upload
+        id: scrub
+        if: always()
+        run: |
+          shopt -s nullglob
+          .github/build/mac-runner.sh scrub "$RUNNER_TEMP"/logs/*.txt
+
+      - name: Upload logs
+        if: always() && steps.scrub.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: mac-runner-logs
+          path: ${{ runner.temp }}/logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # ends only processes started from this checkout or $RUNNER_TEMP, removes the build output (see mac-runner.sh)
+      - name: Clean up the self-hosted Mac
+        if: always()
+        run: .github/build/mac-runner.sh cleanup

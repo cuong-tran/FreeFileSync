@@ -15,7 +15,7 @@ KNOWN_SHA256[sentry-cli-3.8.2-Darwin-universal]=2d1b118fa46960ba5e8e0cca9a6e1973
 if [ "$(uname -s)" = Darwin ]; then
     CLI_OS=Darwin CLI_ARCH=universal # one binary for arm64 and x86_64 Macs
 else
-    [ "$FFS_TARGET" = linux ] || die "fetch-sentry-cli.sh: Linux or macOS"
+    [[ "$FFS_TARGET" == linux || "$FFS_TARGET" == win-* ]] || die "fetch-sentry-cli.sh: Linux or macOS" # Windows apps are cross-built on Linux
     CLI_OS=Linux
     case "$(uname -m)" in
         x86_64)        CLI_ARCH=x86_64 ;;

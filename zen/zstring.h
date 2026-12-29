@@ -8,6 +8,7 @@
 #include <stdexcept> //not used by this header, but the "rest of the world" needs it!
 #include "utf.h"     //
 #include "string_base.h"
+#include "build_info.h"
 
     using Zchar = char;
     #define Zstr(x) x
@@ -66,6 +67,12 @@ template<> struct std::hash<ZstringNoCase> { size_t operator()(const ZstringNoCa
 std::weak_ordering compareNoCase(const Zstring& lhs, const Zstring& rhs);
 
 bool equalNoCase(const Zstring& lhs, const Zstring& rhs);
+
+#if defined ZEN_WIN
+//case-insensitive like Windows file systems: each code point of the BMP upper-cased by Windows' invariant table, no Unicode
+//normalization (NFC and NFD stay different), like CompareStringOrdinal(bIgnoreCase); used by compareNativePath()
+std::weak_ordering compareNoCaseOrdinal(const Zstring& lhs, const Zstring& rhs);
+#endif
 
 //------------------------------------------------------------------------------------------
 std::weak_ordering compareNatural(const Zstring& lhs, const Zstring& rhs);

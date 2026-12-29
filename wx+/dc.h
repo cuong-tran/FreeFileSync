@@ -99,7 +99,7 @@ double getScreenDpiScale()
     assert(wxTheApp); //only call after wxWidgets was initalized!
     static const double scale = []
     {
-#if defined ZEN_LINUX
+#if defined ZEN_LINUX || defined ZEN_WIN
         /* Standard DPI:
              Windows/Ubuntu: 96 x 96
              macOS: wxWidgets uses DIP (note: wxScreenDC().GetPPI() returns 72 x 72 which is a lie; looks like 96 x 96)       */
@@ -125,10 +125,17 @@ inline
 double getWxsizeDpiScale()
 {
     //https://github.com/wxWidgets/wxWidgets/blob/d9d05c2bb201078f5e762c42458ca2f74af5b322/include/wx/window.h#L2060
+#if defined ZEN_WIN
+#ifdef wxHAS_DPI_INDEPENDENT_PIXELS
+#error why is wxHAS_DPI_INDEPENDENT_PIXELS defined?
+#endif
+    return getScreenDpiScale(); //"wxsize = screen unit", see above
+#else
 #ifndef wxHAS_DPI_INDEPENDENT_PIXELS
 #error why is wxHAS_DPI_INDEPENDENT_PIXELS not defined?
 #endif
     return 1.0; //e.g. macOS, GTK3
+#endif
 }
 
 

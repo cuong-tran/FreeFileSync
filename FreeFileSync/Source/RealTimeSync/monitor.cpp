@@ -32,6 +32,18 @@ std::set<Zstring, LessNativePath> waitForMissingDirs(const std::vector<Zstring>&
             if (startsWithAsciiNoCase(trimCpy(phrase), std::string(protoName) + ':'))
                 throw FileError(replaceCpy(_("The %x protocol does not support directory monitoring:"), L"%x", utfTo<std::wstring>(protoName)) + L"\n\n" + fmtPath(phrase));
 
+    auto resolvePath = [&](const Zstring& phrase)
+    {
+#if defined ZEN_WIN //may block for some seconds, if a drive doesn't tell its volume name: the UI must not
+        std::future<Zstring> folderPath = runAsync([phrase] { return getResolvedFilePath(phrase); });
+        while (folderPath.wait_for(cbInterval) == std::future_status::timeout)
+            requestUiUpdate(phrase); //throw X
+        return folderPath.get();
+#else
+        return getResolvedFilePath(phrase);
+#endif
+    };
+
     for (;;)
     {
         struct FolderInfo
@@ -43,7 +55,7 @@ std::set<Zstring, LessNativePath> waitForMissingDirs(const std::vector<Zstring>&
 
         for (const Zstring& phrase : folderPathPhrases)
         {
-            const Zstring& folderPath = getResolvedFilePath(phrase);
+            const Zstring& folderPath = resolvePath(phrase);
 
             //start all folder checks asynchronously (non-existent network path may block)
             if (!folderInfos.contains(folderPath))
@@ -83,7 +95,7 @@ std::set<Zstring, LessNativePath> waitForMissingDirs(const std::vector<Zstring>&
             for (;;)
             {
                 //support specifying volume by name => call getResolvedFilePath() repeatedly
-                const Zstring folderPath = getResolvedFilePath(folderPathPhrase);
+                const Zstring folderPath = resolvePath(folderPathPhrase);
 
                 //wait some time...
                 for (auto now = std::chrono::steady_clock::now(); now < delayUntil; now = std::chrono::steady_clock::now())
@@ -145,6 +157,9 @@ DirWatcher::Change waitForChanges(const std::set<Zstring, LessNativePath>& folde
     {
         const bool checkDirNow = [&] //checking once per sec should suffice
         {
+#if defined ZEN_WIN //fetchChanges() does this check itself, except while the drive is being "safely removed": an access at the wrong moment would stop that
+            return false;
+#endif
             const auto now = std::chrono::steady_clock::now();
             if (now > lastCheckTime + FOLDER_EXISTENCE_CHECK_INTERVAL)
             {

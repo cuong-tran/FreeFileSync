@@ -10,7 +10,12 @@
 #include "file_access.h"
 
     #include <zen/sys_info.h>
+#if defined ZEN_WIN
+    #include "win.h" //GetFullPathNameW
+    #include "resolve_path_win.h"
+#else
     #include <unistd.h> //getcwd()
+#endif
 
 using namespace zen;
 
@@ -22,6 +27,24 @@ Zstring resolveRelativePath(const Zstring& relativePath)
     if (relativePath.empty())
         return relativePath;
 
+#if defined ZEN_WIN
+    /*  GetFullPathNameW(): relative to the current folder ("folder", "\folder", "C:folder"), "." and ".." removed, "/" turned into
+        "\"; unlike on Linux ".." can be resolved by text: Windows does the same when it opens a path. Paths that can't be
+        resolved stay as they are (a later file access reports the error).   */
+    const std::wstring pathW = utfTo<std::wstring>(relativePath);
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;)
+    {
+        const DWORD charsWritten = ::GetFullPathNameW(pathW.c_str(), static_cast<DWORD>(buf.size()), buf.data(), nullptr);
+        if (charsWritten == 0)
+            return relativePath;
+        if (charsWritten < buf.size())
+            return utfTo<Zstring>(std::wstring_view(buf.data(), charsWritten));
+        buf.resize(charsWritten); //too small: the size needed, including the terminating null
+    }
+#endif
+
+#if !defined ZEN_WIN
     Zstring pathTmp = relativePath;
     //https://linux.die.net/man/2/path_resolution
     if (!startsWith(pathTmp, FILE_NAME_SEPARATOR)) //absolute names are exactly those starting with a '/'
@@ -66,6 +89,7 @@ Zstring resolveRelativePath(const Zstring& relativePath)
     //what about "/../"? might be relative to symlinks => preserve!
 
     return pathTmp;
+#endif
 }
 
 
@@ -118,6 +142,10 @@ std::optional<Zstring> tryResolveMacro(const ZstringView macro) //macro without 
     if (std::optional<Zstring> value = getEnvironmentVar(macro))
         return *value;
 
+#if defined ZEN_WIN
+    if (startsWithAsciiNoCase(macro, "csidl_")) //special folders
+        return getSpecialFolder(macro);
+#endif
     return {};
 }
 
@@ -159,8 +187,30 @@ Zstring tryExpandVolumeName(Zstring pathPhrase)  // [volname]:\folder    [volnam
 
     if (startsWith(pathPhrase, Zstr('[')))
     {
+#if defined ZEN_WIN
+        if (const size_t posEnd = std::find(pathPhrase.begin(), pathPhrase.end(), Zstr(']')) - pathPhrase.begin();
+            posEnd != pathPhrase.size())
+        {
+            const Zstring volumeName(pathPhrase.c_str() + 1, posEnd - 1);
+            Zstring rest(pathPhrase.c_str() + posEnd + 1, pathPhrase.size() - posEnd - 1);
+            if (startsWith(rest, Zstr(':')))
+                rest = afterFirst(rest, Zstr(':'), IfNotFoundReturn::none);
+            trim(rest, TrimSide::left, [](Zchar c) { return c == Zstr('\\') || c == Zstr('/'); });
+
+            //two volumes with this name, or a drive that may be a second one: never guess which one to synchronize
+            if (const std::optional<Zstring> rootPath = getVolumeByName(volumeName)) //may block for slow USB sticks!
+                return *rootPath + rest;
+        }
+        //not found: every access fails (afs/native.cpp), instead of a folder "[volname]" below the current one
+        return "?:\\" + pathPhrase;
+#else
         return "/.../" + pathPhrase;
+#endif
     }
+#if defined ZEN_WIN
+    if (startsWithAsciiNoCase(pathPhrase, "%csidl_")) //unknown to tryResolveMacro(): the same
+        return "?:\\" + pathPhrase;
+#endif
     return pathPhrase;
 }
 }
@@ -169,6 +219,13 @@ Zstring tryExpandVolumeName(Zstring pathPhrase)  // [volname]:\folder    [volnam
 std::vector<Zstring> zen::getPathPhraseAliases(const Zstring& itemPath)
 {
     assert(!itemPath.empty());
+#if defined ZEN_WIN
+    if (startsWith(itemPath, "?:\\")) //unresolved: not as "?:\[name]\folder", which would stay unresolved when the volume is back
+    {
+        const Zstring pathPhrase = afterFirst(itemPath, Zstr('\\'), IfNotFoundReturn::none);
+        return startsWith(pathPhrase, Zstr('[')) || startsWith(pathPhrase, Zstr('%')) ? std::vector<Zstring>{makePathPhrase(pathPhrase)} : std::vector<Zstring>();
+    }
+#endif
     std::vector<Zstring> pathAliases{makePathPhrase(itemPath)};
 
     {
@@ -183,11 +240,26 @@ std::vector<Zstring> zen::getPathPhraseAliases(const Zstring& itemPath)
 
         for (const ZstringView envName :
              {
+#if defined ZEN_WIN //the folders the environment names on every Windows: C:\Users\<user> -> %USERPROFILE%
+                 "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PUBLIC", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "SystemRoot",
+#else
                  "HOME", //Linux: /home/<user>  Mac: /Users/<user>
                  //"USER",  -> any benefit?
+#endif
              })
             if (const std::optional<Zstring> envPath = getEnvironmentVar(envName))
                 substByMacro(envName, *envPath);
+
+#if defined ZEN_WIN
+        for (const auto& [macroName, folderPath] : getSpecialFolders()) //C:\Users\<user>\Desktop -> %csidl_Desktop%
+            substByMacro(macroName, folderPath);
+
+        if (const std::optional<PathComponents> pc = parsePathComponents(itemPath); //C:\folder -> [SYSTEM]\folder
+            pc && pc->rootPath.size() == 3 && isAsciiAlpha(pc->rootPath[0]))
+            if (const Zstring volumeName = getVolumeName(pc->rootPath); //may block for slow USB sticks!
+                !volumeName.empty())
+                pathAliases.push_back(makePathPhrase(Zstr('[') + volumeName + Zstr("]\\") + pc->relPath));
+#endif
 
     }
     //removeDuplicates()? should not be needed...
@@ -224,6 +296,11 @@ Zstring zen::getResolvedFilePath(const Zstring& pathPhrase) //noexcept
               - file icon buffer (at least for extensions that are actually read from disk, like "exe")
              WINDOWS/LINUX:
               - detection of dependent directories, e.g. "\" and "C:\test"                       */
+#if defined ZEN_WIN
+        if (startsWith(path, "?:\\")) //GetFullPathNameW() would take it for a relative path
+            replace(path, Zstr('/'), FILE_NAME_SEPARATOR);
+        else
+#endif
         path = resolveRelativePath(path);
     }
 

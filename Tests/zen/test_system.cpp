@@ -124,7 +124,11 @@ TEST_CASE(processExec)
         CHECK_EQUAL(exitCode, 0);
         CHECK_EQUAL(output, arg);
 #else
-        CHECK(!escapeCommandArg(arg).empty()); //cmd.exe quoting differs; checked once the Windows implementation exists
+        //Windows: refuses quotation marks; the round trip through cmd.exe is in test_windows.cpp (windowsEscapeCommandArg)
+        if (contains(arg, '"'))
+            CHECK_THROWS(SysError, (void)escapeCommandArg(arg));
+        else
+            CHECK(!escapeCommandArg(arg).empty());
 #endif
     }
 }
@@ -132,6 +136,9 @@ TEST_CASE(processExec)
 
 TEST_CASE(processPriority)
 {
+    if (wineLacks("background processing mode (Wine: SetPriorityClass(PROCESS_MODE_BACKGROUND_BEGIN) fails with ERROR_INVALID_PARAMETER)"))
+        return;
+
     //background: lower I/O priority (Linux: ioprio class "best effort" 6, macOS: IOPOL_UTILITY), restored by the destructor
     CHECK_NO_THROW(SetProcessPriority{ProcessPriority::background});
     CHECK_NO_THROW(SetProcessPriority{ProcessPriority::normal});

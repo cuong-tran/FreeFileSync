@@ -16,10 +16,17 @@
 #include <zen/file_io.h>
 #include <zen/sys_info.h>
 
+#include <zen/build_info.h>
+
     #include <iostream> //std::cerr
+#if defined ZEN_WIN
+    #include <zen/win.h>
+    #include <tlhelp32.h> //CreateToolhelp32Snapshot
+#else
     #include <fcntl.h>  //open()
     #include <unistd.h> //close()
     #include <signal.h> //kill()
+#endif
 
 using namespace zen;
 using namespace fff;
@@ -89,6 +96,36 @@ private:
     {
         try
         {
+#if defined ZEN_WIN
+            HANDLE hLockFile = INVALID_HANDLE_VALUE;
+            for (int retryCount = 0;; ++retryCount)
+            {
+                hLockFile = ::CreateFileW(toWinApiPath(lockFilePath_).c_str(), //LPCWSTR lpFileName
+                                          GENERIC_READ | GENERIC_WRITE,        //DWORD dwDesiredAccess; both: some network shares need it
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, //DWORD dwShareMode
+                                          nullptr,                             //LPSECURITY_ATTRIBUTES lpSecurityAttributes
+                                          OPEN_EXISTING,                       //DWORD dwCreationDisposition
+                                          FILE_ATTRIBUTE_NORMAL,               //DWORD dwFlagsAndAttributes
+                                          nullptr);                            //HANDLE hTemplateFile
+                if (hLockFile != INVALID_HANDLE_VALUE)
+                    break;
+                const DWORD ec = ::GetLastError();
+                if (ec != ERROR_SHARING_VIOLATION || retryCount >= 20)
+                    throw SysError(formatSystemError("CreateFile", ec));
+                //another FreeFileSync instance is reading the file for a moment (FileInputPlain doesn't share write access)
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            ZEN_ON_SCOPE_EXIT(::CloseHandle(hLockFile));
+
+            //set the file pointer instead of using FILE_APPEND_DATA: the latter creates a 4 GB file on certain network shares (FreeFileSync 7.6)
+            if (!::SetFilePointerEx(hLockFile, {}, nullptr, FILE_END))
+                THROW_LAST_SYS_ERROR("SetFilePointerEx");
+
+            DWORD bytesWritten = 0;
+            if (!::WriteFile(hLockFile, " ", 1, &bytesWritten, nullptr))
+                THROW_LAST_SYS_ERROR("WriteFile");
+            ASSERT_SYSERROR(bytesWritten == 1); //better safe than sorry
+#else
 #if 1
             const int fdLockFile = ::open(lockFilePath_.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
             if (fdLockFile == -1)
@@ -113,6 +150,7 @@ private:
                 THROW_LAST_SYS_ERROR("write");
             }
             ASSERT_SYSERROR(bytesWritten == 1); //better safe than sorry
+#endif
         }
         catch (const SysError& e)
         {
@@ -124,12 +162,39 @@ private:
 };
 
 
+#if defined ZEN_WIN
+    using ProcessId = DWORD;
+    using SessionId = DWORD;
+#else
     using ProcessId = pid_t;
     using SessionId = pid_t;
+#endif
 
 //return ppid on Windows, sid on Linux/Mac, "no value" if process corresponding to "processId" is not existing
 std::optional<SessionId> getSessionId(ProcessId processId) //throw FileError
 {
+#if defined ZEN_WIN
+    //OpenProcess() is no alternative: succeeds also for processes that have ended, as long as somebody holds a handle
+    const HANDLE hSnapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0 /*th32ProcessID: ignored*/);
+    if (hSnapshot == INVALID_HANDLE_VALUE)
+        THROW_LAST_FILE_ERROR(_("Cannot get process information."), "CreateToolhelp32Snapshot");
+    ZEN_ON_SCOPE_EXIT(::CloseHandle(hSnapshot));
+
+    PROCESSENTRY32W processEntry = {.dwSize = sizeof(processEntry)};
+    if (!::Process32FirstW(hSnapshot, &processEntry))
+        THROW_LAST_FILE_ERROR(_("Cannot get process information."), "Process32First"); //ERROR_NO_MORE_FILES not possible
+    do
+    {
+        if (processEntry.th32ProcessID == processId)
+            return processEntry.th32ParentProcessID; //stable, even if the parent process has ended already
+    }
+    while (::Process32NextW(hSnapshot, &processEntry));
+
+    if (const DWORD ec = ::GetLastError();
+        ec != ERROR_NO_MORE_FILES)
+        throw FileError(_("Cannot get process information."), formatSystemError("Process32Next", ec));
+    return {};
+#else
     if (::kill(processId, 0) != 0) //sig == 0: no signal sent, just existence check
         return {};
 
@@ -138,6 +203,7 @@ std::optional<SessionId> getSessionId(ProcessId processId) //throw FileError
         THROW_LAST_FILE_ERROR(_("Cannot get process information."), "getsid");
 
     return procSid;
+#endif
 }
 
 
@@ -163,6 +229,18 @@ LockInformation getLockInfoFromCurrentProcess() //throw FileError
         .userId = utfTo<std::string>(getLoginUser()), //throw FileError
     };
 
+#if defined ZEN_WIN
+    DWORD bufSize = 0;
+    ::GetComputerNameExW(ComputerNameDnsFullyQualified, nullptr, &bufSize); //ERROR_MORE_DATA; includes the terminating null
+    std::wstring buf(std::max<DWORD>(bufSize, 1), L'\0');
+    bufSize = static_cast<DWORD>(buf.size());
+    if (!::GetComputerNameExW(ComputerNameDnsFullyQualified, buf.data(), &bufSize))
+        THROW_LAST_FILE_ERROR(_("Cannot get process information."), "GetComputerNameEx(ComputerNameDnsFullyQualified)");
+    buf.resize(bufSize); //without the terminating null on success
+    lockInfo.computerName = "Windows " + utfTo<std::string>(buf);
+
+    lockInfo.processId = ::GetCurrentProcessId(); //never fails
+#else
     const std::string osName = "Linux";
 
     //wxGetFullHostName()? kills performance and can hang for some users, so don't touch!
@@ -176,6 +254,7 @@ LockInformation getLockInfoFromCurrentProcess() //throw FileError
     lockInfo.computerName += buf.data(); //can be "(none)"!
 
     lockInfo.processId = ::getpid(); //never fails
+#endif
 
     std::optional<SessionId> sessionIdTmp = getSessionId(lockInfo.processId); //throw FileError
     if (!sessionIdTmp)
@@ -296,6 +375,26 @@ ProcessStatus getProcessStatus(const LockInformation& lockInfo) //throw FileErro
 DEFINE_NEW_FILE_ERROR(ErrorFileNotExisting)
 uint64_t getLockFileSize(const Zstring& filePath) //throw FileError, ErrorFileNotExisting
 {
+#if defined ZEN_WIN
+    //open the file: GetFileAttributesEx() may return the size that Windows has cached for a network share (for 10 sec by default),
+    //and the life signs of another computer would be missed
+    const HANDLE hFile = ::CreateFileW(toWinApiPath(filePath).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE)
+    {
+        const DWORD ec = ::GetLastError();
+        const std::wstring errorMsg = replaceCpy(_("Cannot read file attributes of %x."), L"%x", fmtPath(filePath));
+        if (ec == ERROR_FILE_NOT_FOUND || ec == ERROR_PATH_NOT_FOUND)
+            throw ErrorFileNotExisting(errorMsg, formatSystemError("CreateFile", ec));
+        throw FileError(errorMsg, formatSystemError("CreateFile", ec));
+    }
+    ZEN_ON_SCOPE_EXIT(::CloseHandle(hFile));
+
+    LARGE_INTEGER fileSize = {};
+    if (!::GetFileSizeEx(hFile, &fileSize))
+        THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot read file attributes of %x."), L"%x", fmtPath(filePath)), "GetFileSizeEx");
+    return makeUnsigned(fileSize.QuadPart);
+#else
     struct stat fileInfo = {};
     if (::stat(filePath.c_str(), &fileInfo) == 0)
         return fileInfo.st_size;
@@ -303,6 +402,7 @@ uint64_t getLockFileSize(const Zstring& filePath) //throw FileError, ErrorFileNo
     if (errno == ENOENT)
         throw ErrorFileNotExisting(replaceCpy(_("Cannot read file attributes of %x."), L"%x", fmtPath(filePath)), formatSystemError("stat", errno));
     THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot read file attributes of %x."), L"%x", fmtPath(filePath)), "stat");
+#endif
 }
 
 
@@ -417,6 +517,23 @@ void releaseLock(const Zstring& lockFilePath) { removeFilePlain(lockFilePath); }
 
 bool tryLock(const Zstring& lockFilePath) //throw FileError
 {
+#if defined ZEN_WIN
+    const HANDLE hFile = ::CreateFileW(toWinApiPath(lockFilePath).c_str(),  //LPCWSTR lpFileName
+                                       GENERIC_READ | GENERIC_WRITE | DELETE /*~FileOutputPlain() deletes an unfinished file*/, //DWORD dwDesiredAccess
+                                       FILE_SHARE_READ | FILE_SHARE_DELETE, //DWORD dwShareMode
+                                       nullptr,                             //LPSECURITY_ATTRIBUTES lpSecurityAttributes
+                                       CREATE_NEW,                          //DWORD dwCreationDisposition
+                                       FILE_ATTRIBUTE_NORMAL,               //DWORD dwFlagsAndAttributes
+                                       nullptr);                            //HANDLE hTemplateFile
+    if (hFile == INVALID_HANDLE_VALUE)
+    {
+        const DWORD ec = ::GetLastError();
+        if (ec == ERROR_FILE_EXISTS || ec == ERROR_ALREADY_EXISTS)
+            return false;
+
+        throw FileError(replaceCpy(_("Cannot write file %x."), L"%x", fmtPath(lockFilePath)), formatSystemError("CreateFile", ec));
+    }
+#else
     //important: we want the lock file to have exactly the permissions specified
     //=> yes, disabling umask() is messy (per-process!), but fchmod() may not be supported: https://freefilesync.org/forum/viewtopic.php?t=8096
     const mode_t oldMask = ::umask(0); //always succeeds
@@ -435,6 +552,7 @@ bool tryLock(const Zstring& lockFilePath) //throw FileError
 
         THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot write file %x."), L"%x", fmtPath(lockFilePath)), "open");
     }
+#endif
     FileOutputPlain fileOut(hFile, lockFilePath); //pass handle ownership
 
     //write housekeeping info: user, process info, lock GUID

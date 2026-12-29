@@ -6,7 +6,7 @@ SHELL := /bin/bash
 #-c  execute the subsequent command string passed by Make
 CXX ?= g++
 
-#TARGET_OS ("linux", "mac") and ARCH: see platform.mk
+#TARGET_OS ("linux", "mac", "win") and ARCH: see platform.mk
 include platform.mk
 
 #compiler family, detected positively from the compiler's predefined macros: "gcc", "clang" or empty (unknown: no family-specific flags)
@@ -20,6 +20,8 @@ ifeq ($(TARGET_OS),linux)
 exeName := FreeFileSync_$(shell arch)$(toolchainSuffix)
 else ifeq ($(TARGET_OS),mac) #Apple clang + libc++ is the default toolchain there: no suffix for it
 exeName := FreeFileSync_$(ARCH)$(if $(STDLIB),-$(STDLIB))
+else ifeq ($(TARGET_OS),win) #llvm-mingw has libc++ only; the name of the official package's 64-bit executable
+exeName := FreeFileSync_x64
 endif
 
 CXXFLAGS += -std=c++26 -pipe -I../.. -I../../zenXml -include "zen/i18n.h" \
@@ -121,6 +123,26 @@ LDFLAGS  += $(shell $(macPkgConfig) --static --libs libcurl libssh2 libidn2 open
 #(base/icon_loader_mac.mm); Security, SystemConfiguration: libcurl (macOS trust store, proxy settings)
 LDFLAGS  += -framework CoreFoundation -framework CoreServices -framework Foundation -framework AppKit -framework ImageIO \
             -framework UniformTypeIdentifiers -framework Security -framework SystemConfiguration
+
+else ifeq ($(TARGET_OS),win)
+#static libraries from FFS_DEPS_PREFIX (platform.mk), and a static C++ library: no DLLs next to the executable
+CXXFLAGS += $(winTargetFlags) $(winPathFlags)
+LDFLAGS  += -static
+
+ifneq ($(platformOnlyClean),yes)
+CXXFLAGS += $(shell $(winWxConfig) --cxxflags)
+LDFLAGS  += $(shell $(winWxConfig) --libs std aui richtext)
+
+#pkg-config prints nothing when a package or one it requires is missing: stop instead of building without the flags
+ifneq ($(shell $(winPkgConfig) --exists openssl libcurl libidn2 libssh2 zlib && echo YES),YES)
+    $(error TARGET_OS=win: pkg-config does not find openssl, libcurl, libidn2, libssh2 and zlib in $(FFS_DEPS_PREFIX): $(shell $(winPkgConfig) --print-errors --exists openssl libcurl libidn2 libssh2 zlib 2>&1))
+endif
+CXXFLAGS += $(shell $(winPkgConfig) --cflags openssl libcurl libidn2 libssh2 zlib)
+LDFLAGS  += $(shell $(winPkgConfig) --static --libs libcurl libssh2 libidn2 openssl zlib)
+endif
+
+#powrprof: SetSuspendState (zen/shutdown.cpp); ole32, uuid, shell32: recycle bin, icons, known folders; ws2_32: sockets; bcrypt: random numbers
+LDFLAGS  += -lpowrprof -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -lbcrypt
 endif
 
 #wxWidgets without the wxColorHook patch from Bugs.txt (e.g. stock release or distro packages): let wx+/darkmode.cpp declare the hook itself
@@ -246,8 +268,23 @@ cppFiles += ../../wx+/darkmode_mac.mm
 cppFiles += ffs_paths_mac.cpp
 endif
 
+#Windows: the same with *_win.cpp
+ifeq ($(TARGET_OS),win)
+cppFiles := $(filter-out ../../zen/recycler.cpp base/icon_loader.cpp ../../wx+/taskbar.cpp,$(cppFiles))
+cppFiles += ../../zen/file_io_win.cpp
+cppFiles += ../../zen/resolve_path_win.cpp
+cppFiles += ../../zen/file_traverser_win.cpp
+cppFiles += ../../zen/process_exec_win.cpp
+cppFiles += ../../zen/recycler_win.cpp
+cppFiles += ../../zen/sys_info_win.cpp
+cppFiles += base/icon_loader_win.cpp
+cppFiles += command_template_win.cpp
+cppFiles += startup_error_win.cpp
+cppFiles += ../../wx+/taskbar_win.cpp
+endif
+
 objFiles := $(cppFiles:%=$(objPath)/ffs/src/%.o)
-target   := $(buildRoot)/Bin/$(exeName)
+target   := $(buildRoot)/Bin/$(exeName)$(exeSuffix)
 
 #the engine (comparison, synchronization, file systems, configuration, zen/) without the GUI: everything except application.cpp, ui/,
 #wx+/ and xBRZ/ (used by wx+/image_tools.cpp only), and without a crash reporting implementation (the program linking it picks one).
@@ -298,6 +335,26 @@ engine-flags:
 #(a stamp shared by both object folders, rewritten only when the build switches; written while parsing, so make -n shows no command)
 crashReportStamp := $(patsubst %-sentry,%,$(objPath)).crashreport
 $(shell mkdir -p $(dir $(crashReportStamp)) && { echo '$(FFS_SENTRY)' | cmp -s - $(crashReportStamp) || echo '$(FFS_SENTRY)' > $(crashReportStamp); })
+
+#Windows: icon, manifest and version (win/app.rc), a program without console window
+ifeq ($(TARGET_OS),win)
+winResObj := $(objPath)/app.res.o
+$(winResObj): $(winResFiles)
+	mkdir -p $(dir $@)
+	$(call winResCommand,FreeFileSync,$@)
+
+#in the top folder of the package, next to Bin
+winLauncher := $(buildRoot)/FreeFileSync.exe
+all: $(winLauncher)
+$(winLauncher): $(winResDir)/launcher.cpp $(winResFiles)
+	mkdir -p $(dir $@) $(objPath)
+	$(call winResCommand,FreeFileSync,$(objPath)/launcher.res.o,launcher)
+	$(call winLauncherCommand,FreeFileSync,$(objPath)/launcher.res.o,$@)
+
+#+=, not :=, because crash_report.mk below still adds libraries
+$(target): private LDFLAGS += $(winResObj) -mwindows
+$(target): $(winResObj)
+endif
 
 $(target): $(objFiles) $(crashReportStamp)
 	mkdir -p $(dir $@)
@@ -351,11 +408,17 @@ $(wxColorHookStamp): FORCE
 clean:
 	rm -rf $(objPath)
 	rm -f $(target) $(crashReportStamp)
+ifeq ($(TARGET_OS),win)
+	rm -f $(winLauncher)
+endif
 ifeq ($(TARGET_OS),mac)
 	rm -rf $(macBundle)
 endif
 ifeq ($(FFS_SENTRY),1)
-	if ! compgen -G '$(buildRoot)/Bin/FreeFileSync_*' > /dev/null && ! compgen -G '$(buildRoot)/Bin/RealTimeSync_*' > /dev/null; then rm -f $(buildRoot)/Bin/crashpad_handler; fi #still needed by another binary?
+ifeq ($(TARGET_OS),win)
+	rm -f $(buildRoot)/Bin/$(exeName).pdb
+endif
+	if ! compgen -G '$(buildRoot)/Bin/FreeFileSync_*' > /dev/null && ! compgen -G '$(buildRoot)/Bin/RealTimeSync_*' > /dev/null; then rm -f $(buildRoot)/Bin/crashpad_handler$(exeSuffix); fi #still needed by another binary?
 endif
 ifeq ($(BUILD),debug)
 	rm -rf $(buildRoot)

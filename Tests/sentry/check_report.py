@@ -4,7 +4,8 @@
 #   check_report.py crash    <request dir> <release prefix> <environment> <app> [forbidden text...]
 #       a crashpad upload: a minidump ("MDMP"), sentry-native's event (msgpack) with that release, environment and app tag,
 #       no "user" or "server_name", and none of the forbidden texts (user name, host name, home folder) in the event or the
-#       breadcrumbs
+#       breadcrumbs. The minidump is not searched for them: it has the memory of the threads' stacks, which can hold names of files
+#       and folders and with them the user name (README.md says so). Windows: check_minidump.py looks for what must not be there
 #   check_report.py internal <request dir> <release prefix> <environment> <app> [forbidden text...]
 #       an envelope with one event: same checks, the message must be scrubbed ("<path>" present, no forbidden text, no
 #       "C:\Users", no "secret"), and module paths in debug_meta must be plain file names

@@ -9,18 +9,23 @@
 #if defined ZEN_MAC
     #include <cstdlib> //malloc, free
     #include <CoreFoundation/CoreFoundation.h>
+#elif defined ZEN_WIN
+    #include <cstdlib> //malloc, free
+    #include "win.h" //NormalizeString, LCMapStringEx
 #endif
 
 using namespace zen;
 
 
-#if defined ZEN_MAC
+#if defined ZEN_MAC || defined ZEN_WIN
 namespace
 {
 /*  macOS: the three GLib functions this file uses, implemented with CoreFoundation, so the code below is the same as on Linux:
     - g_unichar_toupper(): simple (1:1) upper-case mapping per code point, like GLib (e.g. "ß" stays "ß"); a table for the BMP
       is built once from CFStringUppercase(), other planes ask CoreFoundation per character (rare)
-    - g_utf8_normalize(): CFStringNormalize(), skipped for text that is normalized already (quick check below)              */
+    - g_utf8_normalize(): CFStringNormalize(), skipped for text that is normalized already (quick check below)
+    Windows: the same with Win32: the BMP table from one LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE) call (simple,
+    locale-independent mapping, as Windows' file systems use), other planes per character; NormalizeString() for normalization. */
 using gchar    = char;
 using gunichar = impl::CodePoint;
 enum GNormalizeMode { G_NORMALIZE_NFD, G_NORMALIZE_NFC };
@@ -47,6 +52,7 @@ bool isNormalizedCodePoint(impl::CodePoint cp, GNormalizeMode mode)
 }
 
 
+#if defined ZEN_MAC
 gchar* g_utf8_normalize(const gchar* str, ssize_t len, GNormalizeMode mode) //returns nullptr on error; caller must g_free()
 {
     assert(len >= 0);
@@ -175,6 +181,115 @@ gunichar g_unichar_toupper(gunichar cp)
     }();
     return upperBmp[cp];
 }
+
+#elif defined ZEN_WIN
+gchar* g_utf8_normalize(const gchar* str, ssize_t len, GNormalizeMode mode) //returns nullptr on error; caller must g_free()
+{
+    assert(len >= 0);
+    const std::string_view strView(str, len);
+
+    bool normalized = true; //valid UTF-8 expected (getValidUtf())
+    {
+        UtfDecoder<char> decoder(strView.data(), strView.size());
+        while (const std::optional<impl::CodePoint> cp = decoder.getNext())
+            if (!isNormalizedCodePoint(*cp, mode))
+            {
+                normalized = false;
+                break;
+            }
+    }
+
+    std::string output(strView);
+    if (!normalized)
+    {
+        const std::wstring strW = utfTo<std::wstring>(strView);
+        const NORM_FORM normForm = mode == G_NORMALIZE_NFC ? NormalizationC : NormalizationD;
+
+        int bufSize = ::NormalizeString(normForm, strW.c_str(), static_cast<int>(strW.size()), nullptr, 0); //an estimate
+        for (int attempt = 0; attempt < 10; ++attempt)
+        {
+            if (bufSize <= 0)
+                return nullptr;
+            std::wstring buf(bufSize, L'\0');
+            const int charsWritten = ::NormalizeString(normForm, strW.c_str(), static_cast<int>(strW.size()), buf.data(), bufSize);
+            if (charsWritten > 0)
+            {
+                buf.resize(charsWritten);
+                output = utfTo<std::string>(buf);
+                break;
+            }
+            if (::GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+                return nullptr; //e.g. ERROR_NO_UNICODE_TRANSLATION
+            bufSize = -charsWritten; //"the absolute value of the return value is an estimate of the buffer size required"
+            if (attempt == 9)
+                return nullptr;
+        }
+    }
+
+    gchar* outStr = static_cast<gchar*>(::malloc(output.size() + 1));
+    if (!outStr)
+        return nullptr;
+    std::copy(output.begin(), output.end(), outStr);
+    outStr[output.size()] = 0;
+    return outStr;
+}
+
+
+gunichar toUpperWin(gunichar cp) //code points without a 1:1 upper-case mapping are returned unchanged
+{
+    wchar_t utf16[2] = {};
+    int utf16Len = 0;
+    codePointToUtf<wchar_t>(cp, [&](wchar_t c) { if (utf16Len < 2) utf16[utf16Len++] = c; });
+
+    wchar_t upper[2] = {};
+    if (::LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, utf16, utf16Len, upper, 2, nullptr, nullptr, 0) != utf16Len)
+        return cp;
+
+    UtfDecoder<wchar_t> decoder(upper, utf16Len);
+    if (std::optional<impl::CodePoint> cp1 = decoder.getNext())
+        if (!decoder.getNext()) //exactly one code point
+            return *cp1;
+    return cp;
+}
+
+
+gunichar g_unichar_toupper(gunichar cp)
+{
+    if (cp < 0x80)
+        return asciiToUpper(static_cast<char>(cp));
+
+    if (cp >= 0x10000)
+        return toUpperWin(cp);
+
+    static const std::vector<uint16_t> upperBmp = [] //thread-safe init
+    {
+        std::vector<uint16_t> table(0x10000);
+        for (size_t i = 0; i < table.size(); ++i)
+            table[i] = static_cast<uint16_t>(i);
+
+        //one LCMapStringEx() for all of the BMP except surrogates: LCMAP_UPPERCASE maps each UTF-16 code unit to one code unit
+        std::vector<wchar_t> chars;
+        chars.reserve(0x10000);
+        for (wchar_t c = 0x80; c != 0; ++c)
+            if (c < 0xD800 || c > 0xDFFF)
+                chars.push_back(c);
+
+        std::vector<wchar_t> upper(chars.size());
+        if (::LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, chars.data(), static_cast<int>(chars.size()),
+                            upper.data(), static_cast<int>(upper.size()), nullptr, nullptr, 0) != static_cast<int>(chars.size()))
+        {
+            for (wchar_t c : chars) //length changed (never seen): one call per character
+                table[c] = static_cast<uint16_t>(toUpperWin(c));
+            return table;
+        }
+        for (size_t i = 0; i < chars.size(); ++i)
+            if (upper[i] < 0xD800 || upper[i] > 0xDFFF)
+                table[chars[i]] = upper[i];
+        return table;
+    }();
+    return upperBmp[cp];
+}
+#endif
 
 
 /*  fast path of compareNoCase()/equalNoCase() (e.g. compareNativePath()): if both strings are NFC already (quick check) and contain
@@ -479,7 +594,7 @@ std::weak_ordering compareNoCase(const Zstring& lhs, const Zstring& rhs)
 
     //can't we instead skip isAsciiString() and compare chars as long as isAsciiChar()?
     // => NOPE! e.g. decomposed Unicode! A seemingly single isAsciiChar() might be followed by a combining character!!!
-#if defined ZEN_MAC
+#if defined ZEN_MAC || defined ZEN_WIN
     if (const std::optional<std::weak_ordering> cmp = compareNoCaseNormalized(lhs, rhs)) //no allocations for most text
         return *cmp;
 #endif
@@ -508,10 +623,32 @@ bool equalNoCase(const Zstring& lhs, const Zstring& rhs)
     }
 
     //caveat: ASCII-char and non-ASCII Unicode *can* compare case-insensitive equal!!! e.g. i and ı https://freefilesync.org/forum/viewtopic.php?t=9718
-#if defined ZEN_MAC
+#if defined ZEN_MAC || defined ZEN_WIN
     if (const std::optional<std::weak_ordering> cmp = compareNoCaseNormalized(lhs, rhs)) //no allocations for most text
         return *cmp == std::weak_ordering::equivalent;
 #endif
     return (isAsciiL ? getAsciiUpperCase(lhs) : getUpperCaseNonAscii(lhs)) ==
            (isAsciiR ? getAsciiUpperCase(rhs) : getUpperCaseNonAscii(rhs));
 }
+
+
+#if defined ZEN_WIN
+std::weak_ordering compareNoCaseOrdinal(const Zstring& lhs, const Zstring& rhs)
+{
+    UtfDecoder<char> decL(lhs.c_str(), lhs.size());
+    UtfDecoder<char> decR(rhs.c_str(), rhs.size());
+    for (;;)
+    {
+        const std::optional<impl::CodePoint> cpL = decL.getNext();
+        const std::optional<impl::CodePoint> cpR = decR.getNext();
+        if (!cpL || !cpR)
+            return !cpR <=> !cpL;
+
+        //file systems upper-case UTF-16 code units: code points outside the BMP (surrogate pairs) keep their case
+        const impl::CodePoint upL = *cpL < 0x10000 ? g_unichar_toupper(*cpL) : *cpL;
+        const impl::CodePoint upR = *cpR < 0x10000 ? g_unichar_toupper(*cpR) : *cpR;
+        if (upL != upR)
+            return upL <=> upR;
+    }
+}
+#endif

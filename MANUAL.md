@@ -148,11 +148,25 @@ Append `2` (e.g. `%local_path2%`) to refer to the item on the other side, or `s`
   - macOS: `opendiff %local_path% %local_path2%`
   - Linux: `kompare %local_path% %local_path2%`
 - **Reveal in Explorer:** `explorer.exe /select, %local_path% & exit 0`. The `exit 0` is there because Explorer doesn't return a success code.
-- **Open a console in the folder:** `start cmd.exe /k cd /D %parent_path%`
+- **Open a console in the folder:** `start "" /D %parent_path%`
 - **Copy the path:** `echo %item_path%| clip`
-- **Append to a list:** `echo %item_path% >> %csidl_Desktop%\file_list.txt`
+- **Append to a list:** `echo %item_path% >> "%UserProfile%\Desktop\file_list.txt"`
 - **Quick Look on macOS:** `qlmanage -p %local_path%`
 - **Pass all selected files to a script:** `C:\my-script.cmd %local_paths%`
+
+In the Windows build of this repository, names of files are quoted automatically, so put the macros into the command without quotation marks of your own. This also applies to post-sync commands and to RealTimeSync's `%change_path%`.
+
+**What you can rely on:** the program that your command starts gets the name as exactly one argument, and no part of the name runs as a command, even if a file is named `a&b.txt` or `%PATH%.txt`. The name arrives unchanged at every program that reads its arguments in the usual way, as nearly all do (Microsoft's C runtime rules); a program with rules of its own may see the quotation marks. A batch file gets it as `%1`; write `"%~1"` to pass it on to another program.
+
+**What you can't rely on:** some programs take an argument for code, for example `cmd /c`, `powershell -Command`, `bash -c` or `python -c`. A file named `$(b).txt` could then run `b`. FreeFileSync refuses a command with a macro if it finds a program of this kind anywhere in it as a word of its own (`cmd`, `call`, `for`, PowerShell, `wscript`, `cscript`, `mshta`, `forfiles`, `runas`, `wt`, `bash`, `wsl`, `ssh` and others), or a macro inside quotation marks with other text (`"--file=%item_path%"`). It also refuses variables that only `cmd.exe` replaces, too late to be checked, together with a macro: `%name:~0,3%`, `%name:a=b%`, `%CMDCMDLINE%` and `%__APPDIR__%`. It knows only the common ones: if you pass the name of a file to `python -c`, `perl -e` or a tool's own `--exec` option, you have to make sure yourself that this is safe.
+
+Safe alternatives:
+
+- **A batch script:** `C:\my-script.cmd %item_path%`, without `call` or `cmd /c`. In the script, always write the name as `"%~1"`, never as `%~1` without quotation marks.
+- **A PowerShell script:** `powershell -File C:\my-script.ps1 %item_path%`. Only `-File` works, not `-Command`; options such as `-NoProfile` and `-ExecutionPolicy Bypass` go before it.
+- **`start`:** only with a title and a program with its extension (`start "" notepad.exe %item_path%`), not with a script.
+
+A harmless command can be refused, too, if it contains one of these words: `echo backup for %change_path%` because of `for`. Use another word (`echo backup of %change_path%`) or put the command into a script. The same goes for a folder with such a name at the end of a path (`D:\backup\ssh`): write `D:\backup\ssh\.`, with a dot, which also works in quotation marks (`"D:\my backup\ssh\."`). If such a word is a part of a folder name with blanks (`"C:\Program Files\My SSH Client\client.exe"`, `"D:\Backup (ssh)"`), put the command into a script. Only the names of Linux distributions, `env` and `fish` are accepted as a folder at the end of a path (`robocopy %local_path% D:\iso\ubuntu`), unless the path could be the program itself.
 
 ## Macros
 
@@ -212,7 +226,15 @@ To set it up, start RealTimeSync and either pick the folders by hand or open or 
 
 ![Monitor a USB stick](docs/images/manual/realtimesync-monitor-usb.png)
 
-The command can read `%change_path%` and `%change_action%` (create/update/delete) for the last change, e.g. `echo %change_action% %change_path% >> %csidl_Desktop%\log.txt` on Windows, or `echo $change_action $change_path >> ~/Desktop/log.txt` on Linux/macOS. It has some limitations:
+The command can read `%change_path%` and `%change_action%` (create/update/delete) for the last change, e.g. `echo %change_action% %change_path% >> "%UserProfile%\Desktop\log.txt"` on Windows (put no quotation marks around `%change_path%`: the path is quoted automatically, and inside other quotation marks it is refused, because a file name could then run a command), or `echo $change_action $change_path >> ~/Desktop/log.txt` on Linux/macOS. A Windows script that RealTimeSync starts finds both in its environment; read them with delayed expansion, because `%change_path%` in a script inserts the name before the line is parsed, and a file named `a&b.txt` would then run `b.txt` as a command:
+
+```bat
+@echo off
+setlocal EnableDelayedExpansion
+echo !change_action! "!change_path!" >> "%UserProfile%\Desktop\log.txt"
+```
+
+It has some limitations:
 
 - only the first path is reported when several changes happen at once
 - monitoring pauses while the command runs, so FreeFileSync's own writes don't retrigger it

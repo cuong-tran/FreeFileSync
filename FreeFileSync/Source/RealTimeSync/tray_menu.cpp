@@ -18,6 +18,9 @@
 #include <wx+/popup_dlg.h>
 #include <wx+/image_resources.h>
 #include "monitor.h"
+#if defined ZEN_WIN
+    #include "../command_template_win.h"
+#endif
 
 using namespace zen;
 using namespace rts;
@@ -224,6 +227,23 @@ private:
 }
 
 
+#if defined ZEN_WIN
+void rts::checkMonitorConfig(const FfsRealConfig& config) //throw FileError
+{
+    if (std::all_of(config.directories.begin(), config.directories.end(), [](const Zstring& str) { return trimCpy(str).empty(); }))
+        throw FileError(_("A folder input field is empty."));
+
+    const Zstring cmdLine = trimCpy(config.commandline);
+    if (cmdLine.empty())
+        throw FileError(replaceCpy(_("Command %x failed."), L"%x", fmtPath(cmdLine)));
+
+    //a command that is refused: not only when the first change is detected
+    try { fff::expandCommandTemplate(cmdLine, {{Zstr("%change_path%"), {Zstr("C:\\folder")}}, {Zstr("%change_action%"), {Zstr("create")}}}); /*throw SysError*/ }
+    catch (const SysError& e) { throw FileError(replaceCpy(_("Command %x failed."), L"%x", fmtPath(cmdLine)), e.toString()); }
+}
+#endif
+
+
 rts::CancelReason rts::runFolderMonitor(const FfsRealConfig& config, const wxString& jobname)
 {
     std::vector<Zstring> dirNamesNonFmt = config.directories;
@@ -244,13 +264,41 @@ rts::CancelReason rts::runFolderMonitor(const FfsRealConfig& config, const wxStr
     }
 
 
+#if defined ZEN_WIN
+    try { checkMonitorConfig(config); /*throw FileError*/ }
+    catch (const FileError& e)
+    {
+        showNotificationDialog(nullptr, DialogInfoType::error, PopupDialogCfg().setDetailInstructions(e.toString()));
+        return CancelReason::requestGui;
+    }
+#endif
+
     TrayIconHolder trayIcon(jobname);
 
     auto executeExternalCommand = [&](const Zstring& changedItemPath, const std::wstring& actionName) //throw FileError
     {
+#if defined ZEN_WIN
+        /*  cmd.exe would replace %change_path% as it is, and a changed file named "a&calc&.txt" would run a command => pass the name as one
+            escaped argument. A script that is started finds the variables in its environment (MANUAL.md: to be read as !change_path!), and so
+            does FreeFileSync, which handles them the same way in its post-sync command (command_template_win.h)                        */
+        Zstring cmdLineExp;
+        try
+        {
+            cmdLineExp = fff::expandCommandTemplate(cmdLine, //throw SysError
+            {
+                {Zstr("%change_path%"),   {changedItemPath}},
+                {Zstr("%change_action%"), {utfTo<Zstring>(actionName)}},
+            });
+        }
+        catch (const SysError& e) { throw FileError(replaceCpy(_("Command %x failed."), L"%x", fmtPath(cmdLine)), e.toString()); }
+
+        ::wxSetEnv(L"change_path", utfTo<wxString>(changedItemPath));
+        ::wxSetEnv(L"change_action", actionName);
+#else
         ::wxSetEnv(L"change_path", utfTo<wxString>(changedItemPath)); //crude way to report changed file
         ::wxSetEnv(L"change_action", actionName);                     //
         auto cmdLineExp = expandMacros(cmdLine);
+#endif
 
         try
         {

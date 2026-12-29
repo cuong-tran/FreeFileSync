@@ -35,6 +35,7 @@ Zstring getProcessParentFolderPath()
             assert(getItemType(*getParentFolderPath(processPath)) != ItemType::symlink); //throw FileError
 
             /*  Linux: <install>/Bin/FreeFileSync_<arch>                 => <install>, resources in <install>/Resources
+                Windows: <install>\Bin\FreeFileSync_x64.exe               => <install>, as on Linux (the official package's layout)
                 macOS: <bundle>.app/Contents/MacOS/<app>                 => <bundle>.app/Contents, resources in Contents/Resources (the bundle layout)
                        unbundled (tests, development): Build/Bin/<app>   => Build, as on Linux                                       */
             return *getParentFolderPath(*getParentFolderPath(processPath)); //no parent folder!!? => let it crash!
@@ -148,6 +149,13 @@ Zstring fff::getFreeFileSyncLauncherPath() //throw FileError
                 return *siblingPath; //not found anywhere: the expected place, for the error message when it is started
         }
     return appendPath(installDirPath, Zstr("FreeFileSync")); //unbundled: as on Linux
+#elif defined ZEN_WIN
+    const Zstring launcherPath = appendPath(getInstallDirPath(), Zstr("FreeFileSync.exe"));
+    //a build without the package's launcher: the program itself, next to this one
+    if (const Zstring exePath = appendPath(appendPath(getInstallDirPath(), Zstr("Bin")), Zstr("FreeFileSync_x64.exe"));
+        !itemExists(launcherPath) && itemExists(exePath)) //throw FileError
+        return exePath;
+    return launcherPath;
 #else
     return appendPath(getInstallDirPath(), Zstr("FreeFileSync"));
 #endif

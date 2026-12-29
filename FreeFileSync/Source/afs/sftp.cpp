@@ -17,7 +17,9 @@
 #include "init_curl_libssh2.h"
 #include "ftp_common.h"
 #include "abstract_impl.h"
+#if !defined ZEN_WIN //winsock2.h: WSAPoll()
     #include <poll.h>
+#endif
 
 //stock libssh2 keeps these in src/sftp.h; Bugs.txt moves them to libssh2_sftp.h => fall back to libssh2's values for unpatched builds
 #ifndef MAX_SFTP_READ_SIZE
@@ -595,12 +597,19 @@ public:
 
             //is poll() on macOS broken? https://daniel.haxx.se/blog/2016/10/11/poll-on-mac-10-12-is-broken/
             //      it seems Daniel only takes issue with "empty" input handling!? => not an issue for us
+#if defined ZEN_WIN
+            const char* functionName = "WSAPoll";
+            const int rv = ::WSAPoll(fds.data(), static_cast<ULONG>(fds.size()), static_cast<INT>(waitTimeMs));
+            if (rv < 0)
+                throw SysError(formatSystemError(functionName, static_cast<ErrorCode>(::WSAGetLastError())));
+#else
             const char* functionName = "poll";
             const int rv = ::poll(fds.data(),  //struct pollfd* fds
                                   fds.size(),  //nfds_t nfds
                                   waitTimeMs); //int timeout [ms]
             if (rv < 0) //consider SSH sessions corrupted! => isHealthy() will see pending commands
                 throw SysError(formatSystemError(functionName, getLastError()));
+#endif
 
             if (rv == 0) //time-out! => let next tryNonBlocking() call fail with detailed error!
                 return;

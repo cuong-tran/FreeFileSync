@@ -111,7 +111,11 @@ SANDBOX_TEST_CASE(resolvePath)
 {
     //macros: environment variables
     CHECK_EQUAL(expandMacros("a %ZEN_TEST_VAR% b"), Zstring("a zen test value b"));
+#ifdef ZEN_WIN
+    CHECK_EQUAL(expandMacros("%zen_test_var%"), Zstring("zen test value")); //Windows: environment variable names are case-insensitive
+#else
     CHECK_EQUAL(expandMacros("%zen_test_var%"), Zstring("%zen_test_var%")); //environment variable names are case-sensitive
+#endif
     CHECK_EQUAL(expandMacros("[%ZEN_TEST_EMPTY%]"), Zstring("[]"));
     CHECK_EQUAL(expandMacros("%ZEN_TEST_NOT_SET_ANYWHERE%"), Zstring("%ZEN_TEST_NOT_SET_ANYWHERE%"));
     CHECK_EQUAL(expandMacros("100% sure"), Zstring("100% sure"));

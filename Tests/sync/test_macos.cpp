@@ -9,10 +9,10 @@
 #include <fstream>
 #include <thread>
 #include <zen/base64.h>
-#include <zen/scope_guard.h>
 #include <zen/recycler.h>
 #include <FreeFileSync/Source/base/icon_loader.h>
 #include "sync_test.h"
+#include "../zen/disk_image_mac.h"
 #if defined ZEN_MAC
     #include <fcntl.h>
     #include <unistd.h>
@@ -141,10 +141,8 @@ TEST_CASE(syncMacFatVolume) //FAT and exFAT
         const Zstring imagePath = appendPath(base, "volume.dmg");
         const Zstring mountPath = appendPath(base, "mnt");
         makeFolder(mountPath, "");
-        runShell("hdiutil create -quiet -size 32m -fs " + utfTo<Zstring>(fsType) + " -volname SYNCTEST " + escapeCommandArg(imagePath));
-        runShell("hdiutil attach -quiet -nobrowse -noverify -noautoopen -mountpoint " + escapeCommandArg(mountPath) + ' ' + escapeCommandArg(imagePath));
-        ZEN_ON_SCOPE_EXIT(try { runShell("hdiutil detach -quiet -force " + escapeCommandArg(mountPath)); }
-                          catch (const SysError& e) { reportFailure(__FILE__, __LINE__, "hdiutil detach: " + utfTo<std::string>(e.toString())); });
+        DiskImage image(imagePath, "32m", fsType, "SYNCTEST"); //throw SysError
+        image.attach(mountPath); //throw SysError; detached at the end of this round
 
         const Zstring right    = appendPath(mountPath, "target");
         const Zstring versions = appendPath(mountPath, "versions"); //on the same volume: deleted items are moved there
@@ -333,10 +331,8 @@ TEST_CASE(syncMacFatAppleDoubleNames) //FAT and exFAT
         const Zstring imagePath = appendPath(base, "volume.dmg");
         const Zstring mountPath = appendPath(base, "mnt");
         makeFolder(mountPath, "");
-        runShell("hdiutil create -quiet -size 128m -fs " + utfTo<Zstring>(fsType) + " -volname ADNAMES " + escapeCommandArg(imagePath)); //throw SysError
-        runShell("hdiutil attach -quiet -nobrowse -noverify -noautoopen -mountpoint " + escapeCommandArg(mountPath) + ' ' + escapeCommandArg(imagePath));
-        ZEN_ON_SCOPE_EXIT(try { runShell("hdiutil detach -quiet -force " + escapeCommandArg(mountPath)); }
-                          catch (const SysError& e) { reportFailure(__FILE__, __LINE__, "hdiutil detach: " + utfTo<std::string>(e.toString())); });
+        DiskImage image(imagePath, "128m", fsType, "ADNAMES"); //throw SysError
+        image.attach(mountPath); //throw SysError; detached at the end of this round
 
         //1. what the kernel does when this process writes "._X" next to an X it created (a companion of X exists exactly when
         //   the process is tracked: com.apple.provenance)

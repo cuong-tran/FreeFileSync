@@ -31,21 +31,27 @@ version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$src/
 volName="FreeFileSync $version"
 volIcon="$src/FreeFileSync.app/Contents/Resources/FreeFileSync.icns"
 
+# every hdiutil and diskutil call has a time limit: when macOS's disk image service hangs, each would wait for minutes
+here="$(cd "$(dirname "$0")" && pwd)"
+limit() { "$here/time-limit.pl" "$@"; } # <seconds> <command>...: exit code 124 and a message if it ran out of time
+
 # "diskutil image" (macOS 27+) in place of the hdiutil verbs that macOS 27 deprecates
-if diskutil image info --help >/dev/null 2>&1; then haveDiskutilImage=1; else haveDiskutilImage=0; fi
+if limit 60 diskutil image info --help >/dev/null 2>&1; then haveDiskutilImage=1; else haveDiskutilImage=0; fi
 quiet() # run a command, show its output (progress lines, ...) only if it fails
 {
     local log
     if ! log="$("$@" 2>&1)"; then echo "$log" >&2; return 1; fi
 }
 attachedDisk="" # whole disk of the image attached last (e.g. disk4), until it is detached
+attachedImage="" # its image file; set before attaching: an attach that failed or ran out of time may have attached it all the same
 attachImage() # <image> <mount point> readonly|readwrite: never under /Volumes, invisible in Finder; sets attachedDisk
 {
     local out rc=0
+    attachedImage="$1"
     if [ "$haveDiskutilImage" = 1 ]; then
-        out="$(diskutil image attach $([ "$3" = readonly ] && echo --readOnly) --nobrowse --mountPoint "$2" "$1" 2>&1)" || rc=$?
+        out="$(limit 60 diskutil image attach $([ "$3" = readonly ] && echo --readOnly) --nobrowse --mountPoint "$2" "$1" 2>&1)" || rc=$?
     else
-        out="$(hdiutil attach "-$3" -nobrowse -noautoopen -noverify -mountpoint "$2" "$1" 2>&1)" || rc=$? # not -quiet: lists the devices
+        out="$(limit 60 hdiutil attach "-$3" -nobrowse -noautoopen -noverify -mountpoint "$2" "$1" 2>&1)" || rc=$? # not -quiet: lists the devices
     fi
     # the first line names the image's whole disk, also when attaching worked and mounting failed
     attachedDisk="$(printf '%s\n' "$out" | sed -nE 's#^/dev/(disk[0-9]+)([[:space:]].*)?$#\1#p' | head -n 1)"
@@ -64,17 +70,17 @@ isMounted() # <folder>: something is mounted there (mount lists resolved paths: 
 }
 isDiskImage() # <whole disk>: never eject anything else, e.g. a drive whose volume happens to be named like the image
 {
-    [ "$(diskutil info -plist "$1" 2>/dev/null | plistValue BusProtocol)" = "Disk Image" ]
+    [ "$(limit 60 diskutil info -plist "$1" 2>/dev/null | plistValue BusProtocol)" = "Disk Image" ]
 }
 imageDiskOf() # <mount point>: the whole disk below the volume (e.g. disk4), for an APFS volume the disk of its container's physical store
 {
     local disk store
     isMounted "$1" || return 1 #else diskutil would name the disk of the folder's own volume
-    disk="$(diskutil info -plist "$1" 2>/dev/null | plistValue ParentWholeDisk)"
+    disk="$(limit 60 diskutil info -plist "$1" 2>/dev/null | plistValue ParentWholeDisk)"
     [ -n "$disk" ] || return 1
-    store="$(diskutil info -plist "$disk" 2>/dev/null | plistValue APFSPhysicalStores.0.APFSPhysicalStore)" # synthesized APFS container
+    store="$(limit 60 diskutil info -plist "$disk" 2>/dev/null | plistValue APFSPhysicalStores.0.APFSPhysicalStore)" # synthesized APFS container
     if [ -n "$store" ]; then
-        disk="$(diskutil info -plist "$store" 2>/dev/null | plistValue ParentWholeDisk)"
+        disk="$(limit 60 diskutil info -plist "$store" 2>/dev/null | plistValue ParentWholeDisk)"
         [ -n "$disk" ] || return 1
     fi
     echo "$disk"
@@ -85,11 +91,11 @@ detachImage() # <mount point> [force]: unmount and eject the disk image mounted 
     local disk="$attachedDisk"
     [ -n "$disk" ] || disk="$(imageDiskOf "$1")" || { echo "[wrap-mac-dmg] no disk image mounted at $1" >&2; return 1; }
     isDiskImage "$disk" || { echo "[wrap-mac-dmg] $disk (at $1) is not a disk image: left alone" >&2; return 1; }
-    if [ "${2:-}" = force ] && isMounted "$1"; then quiet diskutil unmount force "$1" || true; fi # the eject reports what is left
+    if [ "${2:-}" = force ] && isMounted "$1"; then quiet limit 60 diskutil unmount force "$1" || true; fi # the eject reports what is left
     # eject the disk, not the mount point: after an unmount the path is a plain folder diskutil can't resolve. "diskutil eject" also
     # detaches a disk image on the macOS versions without "diskutil image", in place of hdiutil detach
-    quiet diskutil eject "$disk" || { echo "[wrap-mac-dmg] could not eject $disk (mounted at $1)" >&2; return 1; }
-    [ "$disk" != "$attachedDisk" ] || attachedDisk=""
+    quiet limit 60 diskutil eject "$disk" || { echo "[wrap-mac-dmg] could not eject $disk (mounted at $1)" >&2; return 1; }
+    [ "$disk" != "$attachedDisk" ] || attachedDisk="" attachedImage=""
 }
 
 work="$(mktemp -d "$(t="${TMPDIR:-/tmp}"; echo "${t%/}")/wrap-mac-dmg.XXXXXX")" # explicit template (TMPDIR without its trailing slash): macOS 27's mktemp -d ignores TMPDIR
@@ -99,6 +105,8 @@ cleanup()
     if [ -n "$attachedDisk" ] || { [ -n "$mountPoint" ] && isMounted "$mountPoint"; }; then
         detachImage "${mountPoint:-$work}" force || echo "[wrap-mac-dmg] WARNING: the image ${attachedDisk:+$attachedDisk }mounted at $mountPoint may still be attached (diskutil list)" >&2
     fi
+    # still set: a failed attach, or the detach above failed; by the image file (it prints what fails)
+    if [ -n "$attachedImage" ]; then "$here/mac-runner.sh" detach-image "$attachedImage" >&2 || true; fi
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -139,7 +147,7 @@ detachOurs()
 
 createDmg() # extra create-dmg options...
 {
-    create-dmg --volname "$volName" --volicon "$volIcon" \
+    limit 300 create-dmg --volname "$volName" --volicon "$volIcon" \
         --window-pos 200 120 --window-size 660 400 --icon-size 100 --text-size 13 \
         --icon FreeFileSync.app 150 170 --icon RealTimeSync.app 330 170 --app-drop-link 510 170 \
         --hdiutil-retries 10 "$@" "$out" "$staging"
@@ -151,7 +159,9 @@ hdiutilDmg()
     local rw="$work/rw.dmg" rwMount="$work/rw-mnt"
     ln -s /Applications "$staging/Applications"
     cp -X "$volIcon" "$staging/.VolumeIcon.icns"
-    hdiutil create -quiet -volname "$volName" -srcfolder "$staging" -fs HFS+ -format UDRW -ov "$rw"
+    attachedImage="$rw" # "hdiutil create" attaches the image while it fills it: detached by cleanup() if this fails
+    limit 180 hdiutil create -quiet -volname "$volName" -srcfolder "$staging" -fs HFS+ -format UDRW -ov "$rw"
+    attachedImage=""
     mkdir -p "$rwMount"
     mountPoint="$rwMount" # detached by cleanup() if a step below fails
     attachImage "$rw" "$rwMount" readwrite
@@ -159,7 +169,7 @@ hdiutilDmg()
     xattr -wx com.apple.FinderInfo 0000000000000000040000000000000000000000000000000000000000000000 "$rwMount"
     detachImage "$rwMount"
     mountPoint=""
-    hdiutil convert -quiet "$rw" -format UDZO -ov -o "$out"
+    limit 180 hdiutil convert -quiet "$rw" -format UDZO -ov -o "$out"
     rm -f "$rw"
 }
 method=""
@@ -180,7 +190,7 @@ fi
 echo "[wrap-mac-dmg] made with $method: $out"
 
 #check: content and signatures as the user gets them
-hdiutil verify "$out" # not deprecated by macOS 27; "diskutil image" has no verify
+limit 180 hdiutil verify "$out" # not deprecated by macOS 27; "diskutil image" has no verify
 mountPoint="$work/mnt"
 mkdir -p "$mountPoint"
 attachImage "$out" "$mountPoint" readonly

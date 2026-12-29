@@ -40,6 +40,13 @@ struct ExternalApp
 extern const ExternalApp extCommandFileManager;
 extern const ExternalApp extCommandOpenDefault;
 
+#if defined ZEN_WIN
+/*  The default commands of the official version for Windows, which uses the same settings file (over the versions), and those of the other platforms
+    (copied settings), also with other quotation marks or %item_path%: our own ones instead, which open the item without a command line.
+    By path, Windows would start "Photos.exe" next to the folder "Photos" (zen::openWithDefaultApp())                                 */
+Zstring mapDefaultCommand(const Zstring& cmdLine); //other commands: unchanged
+#endif
+
 //---------------------------------------------------------------------
 struct FfsGuiConfig
 {
@@ -231,8 +238,17 @@ struct GlobalConfig
         "*/.DocumentRevisions-V100/" "\n"
         "*/.TemporaryItems/" "\n"
 #endif
+#if defined ZEN_WIN //FreeFileSync's own default for Windows
+        "\\System Volume Information\\" "\n"
+        "\\$Recycle.Bin\\" "\n"
+        "\\RECYCLER\\" "\n"
+        "\\RECYCLED\\" "\n"
+        "*\\desktop.ini" "\n"
+        "*\\thumbs.db";
+#else
         "*/.Trash-*/" "\n"
         "*/.recycle/";
+#endif
         return def;
     }();
 
