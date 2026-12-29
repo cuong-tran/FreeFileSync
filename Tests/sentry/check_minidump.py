@@ -28,6 +28,7 @@
 #   memory near a register   any other memory in the dump. Crashpad for Linux can add 512 bytes around the address in each register, if the program
 #                  asks for it; ours doesn't. An address inside a stack counts as that part of the stack
 #   module name    as on Windows
+#   CPU registers  the saved registers of a thread. A vector register holds 16 bytes or more of whatever text was copied last
 #   elsewhere      anything else in the file
 # The rule:
 #   markers, variables   nowhere
@@ -45,7 +46,7 @@ import os
 import struct
 import sys
 
-THREAD_LIST, MODULE_LIST, MEMORY_LIST, SYSTEM_INFO, MISC_INFO = 3, 4, 5, 7, 15
+THREAD_LIST, MODULE_LIST, MEMORY_LIST, EXCEPTION, SYSTEM_INFO, MISC_INFO = 3, 4, 5, 6, 7, 15
 PLATFORM_IDS = {"windows": 2, "macos": 0x8101, "linux": 0x8201}  # MINIDUMP_SYSTEM_INFO::PlatformId
 
 
@@ -133,7 +134,8 @@ def check_windows():
     sys.exit(1 if failed else 0)
 
 
-ARGUMENTS, NEAR_REGISTER, MODULE_NAME, ELSEWHERE = "arguments and environment", "memory near a register", "module name", "elsewhere"
+ARGUMENTS, NEAR_REGISTER, MODULE_NAME, REGISTERS, ELSEWHERE = \
+    "arguments and environment", "memory near a register", "module name", "CPU registers", "elsewhere"
 MAIN_STACK, OTHER_STACK = "stack in use, main thread", "stack in use, other thread"
 MIN_MAIN_STACK = 512  # bytes: less can't be the frames of main()
 
@@ -190,12 +192,16 @@ class Dump:
         if self.u32(streams[SYSTEM_INFO] + 20) != PLATFORM_IDS[platform]:
             raise ValueError(f"no dump of {platform}")
 
-        # threads: MINIDUMP_THREAD, 48 bytes: ThreadId at 0, ..., Stack at 24 (address, size, file offset)
+        # threads: MINIDUMP_THREAD, 48 bytes: ThreadId at 0, ..., Stack at 24 (address, size, file offset), ThreadContext at 40 (size, file
+        # offset); the context of the crash: MINIDUMP_EXCEPTION_STREAM, at 160
         pos = streams[THREAD_LIST]
         threads = []
+        contexts = [streams[EXCEPTION] + 160] if EXCEPTION in streams else []
         for i in range(self.u32(pos)):
             thread = pos + 4 + 48 * i
             threads.append((self.u32(thread), self.u64(thread + 24), self.u32(thread + 32), self.u32(thread + 36)))
+            contexts.append(thread + 40)
+        self.contexts = [(self.u32(c + 4), self.u32(c + 4) + self.u32(c)) for c in contexts]
         self.thread_count = len(threads)
         # the main thread: on Linux its ID is the process ID (MINIDUMP_MISC_INFO: ProcessId at 8); macOS lists it first
         process_id = self.u32(streams[MISC_INFO] + 8)
@@ -258,6 +264,8 @@ class Dump:
         if i >= 0 and offset < self.file_ranges[i][1]:
             address = self.file_ranges[i][2] + offset - self.file_ranges[i][0]
             return next((kind for begin, end, kind in self.stacks if begin <= address < end), NEAR_REGISTER)
+        if any(begin <= offset < end for begin, end in self.contexts):
+            return REGISTERS
         return MODULE_NAME if any(begin <= offset < end for begin, end in self.names) else ELSEWHERE
 
     def count(self, text, ignore_case, whole_word):

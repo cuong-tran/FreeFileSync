@@ -18,7 +18,7 @@ failures = []
 def utf16(text): return text.encode("utf-16-le")
 
 
-def make_dump(platform_id, threads, memory, module="/opt/apps/FreeFileSync", process_id=77, extra=b""):
+def make_dump(platform_id, threads, memory, module="/opt/apps/FreeFileSync", process_id=77, extra=b"", registers=b""):
     """threads: [(ID, TEB, address, bytes of the stack)], memory: [(address, bytes)] besides the stacks"""
     streams = 3 if platform_id is None else 5
     blobs, offset = [], 32 + 12 * streams
@@ -32,8 +32,9 @@ def make_dump(platform_id, threads, memory, module="/opt/apps/FreeFileSync", pro
     name = add(struct.pack("<I", len(utf16(module))) + utf16(module) + b"\0\0")
     stacks = [(address, len(stack), add(stack)) for _, _, address, stack in threads]
     others = [(address, len(blob), add(blob)) for address, blob in memory]
+    context = (len(registers), add(registers))
     thread_list = add(struct.pack("<I", len(threads)) + b"".join(
-        struct.pack("<IIIIQQIIII", tid, 0, 0, 0, teb, *stack, 0, 0) for (tid, teb, _, _), stack in zip(threads, stacks)))
+        struct.pack("<IIIIQQIIII", tid, 0, 0, 0, teb, *stack, *context) for (tid, teb, _, _), stack in zip(threads, stacks)))
     module_list = add(struct.pack("<IQIIII", 1, 0x400000, 1, 0, 0, name) + b"\0" * 84)
     memory_list = add(struct.pack("<I", len(stacks + others)) + b"".join(struct.pack("<QII", *m) for m in stacks + others))
     directory = [(3, thread_list), (4, module_list), (5, memory_list)]
@@ -126,6 +127,7 @@ for platform, platform_id in (("linux", 0x8201), ("macos", 0x8101)):
     check("memory near a register that points to the environment", 1, f"marker 'environment' {IN_BLOCK}2x", memory=[(MAIN + 1024 + 256, VALUE.encode())])
     check("module name", 0, "note: user name is in the dump: module name, 1x", module=f"/home/{USER}/apps/FreeFileSync", cut="block")
     check("marker in a module name", 1, "FAILED: marker 'argument' is in the dump: module name, 1x", module=f"/{FOLDER}/FreeFileSync", cut="block")
+    check("registers", 1, "FAILED: user name is in the dump: CPU registers, 1x", registers=f"/home/{USER}/.co".encode(), cut="block")
     check("elsewhere", 1, "FAILED: marker 'environment' is in the dump: elsewhere, 1x", extra=VALUE.encode(), cut="block")
 
     # nothing that can't be checked may pass
