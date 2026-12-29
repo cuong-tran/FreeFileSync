@@ -268,8 +268,9 @@ FFS_SENTRY=1 .github/build/package.sh                            # ships crashpa
 | made-up value of an environment variable, made-up folder in an argument | nowhere | any part of the dump |
 | variable names `HOME=`, `USER=`, `LOGNAME=` | nowhere | any part of the dump |
 | host name | paths of the loaded program files | anywhere else |
-| user name | paths of the loaded program files, stacks in use | arguments and environment, memory other than the stacks (there is none today), anywhere else |
+| user name | paths of the loaded program files, stacks in use, saved CPU registers | arguments and environment, memory other than the stacks (there is none today), anywhere else |
 
+- A dump holds the CPU registers of each thread, and a vector register can hold 16 bytes or more of whatever text the program copied last. The user name was there in about half of the dumps of Linux aarch64. It is accepted like the same text in a stack in use, on Windows too; the tool prints a note.
 - The check can't pass without having looked: no dump, a dump of another platform, one without the main thread's stack or with an empty text to look for is a failure, and so is an app that didn't get the made-up texts (a shell in front of it writes down what it passes on). `Tests/sentry/check_minidump_selftest.py` tests the tool with hand-made dumps of all three platforms; `run.sh` runs it first.
 - **Privacy of the test:** on the self-hosted Mac a real dump holds a person's data. For Linux and macOS dumps the tool has no code that prints a text it looks for or bytes of the dump, on any runner: only labels, variable names, kinds of memory and counts. The memory around a hit is printed for Windows dumps only, and only if `RUNNER_ENVIRONMENT` is `github-hosted` (the runner sets it, `self-hosted` on the Mac); that part of the tool refuses dumps of other platforms. Never upload a dump as an artifact: `run.sh` keeps them in its temporary folder and deletes it at the end, and `SENTRY_TEST_FAILURE_DIR` gets no dump.
 

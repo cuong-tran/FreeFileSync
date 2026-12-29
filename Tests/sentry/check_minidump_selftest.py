@@ -127,7 +127,10 @@ for platform, platform_id in (("linux", 0x8201), ("macos", 0x8101)):
     check("memory near a register that points to the environment", 1, f"marker 'environment' {IN_BLOCK}2x", memory=[(MAIN + 1024 + 256, VALUE.encode())])
     check("module name", 0, "note: user name is in the dump: module name, 1x", module=f"/home/{USER}/apps/FreeFileSync", cut="block")
     check("marker in a module name", 1, "FAILED: marker 'argument' is in the dump: module name, 1x", module=f"/{FOLDER}/FreeFileSync", cut="block")
-    check("registers", 1, "FAILED: user name is in the dump: CPU registers, 1x", registers=f"/home/{USER}/.co".encode(), cut="block")
+    check("user name in registers", 0, "note: user name is in the dump: CPU registers, 1x", registers=f"/home/{USER}/.co".encode(), cut="block")
+    check("marker in registers", 1, "FAILED: marker 'environment' is in the dump: CPU registers, 1x", registers=VALUE.encode(), cut="block")
+    check("variable in registers", 1, "FAILED: variable HOME= is in the dump: CPU registers, 1x", registers=b"\0HOME=/neighbour", cut="block")
+    check("host name in registers", 1, "FAILED: host name is in the dump: CPU registers", registers=HOST.encode(), cut="block")
     check("elsewhere", 1, "FAILED: marker 'environment' is in the dump: elsewhere, 1x", extra=VALUE.encode(), cut="block")
 
     # nothing that can't be checked may pass
@@ -156,6 +159,9 @@ for encode in (utf16, str.encode):
             expect(name, run(dump, ["DUMP", *WINDOWS_TEXTS], "github-hosted"), code)
             expect(name + ", self-hosted", run(dump, ["DUMP", *WINDOWS_TEXTS], "self-hosted"), code, absent=("jane", "PC-7", "private", "HOME"))
             expect(name + ", no runner", run(dump, ["DUMP", *WINDOWS_TEXTS]), code, absent=("jane", "PC-7", "private", "HOME"))
+    for registers, code in (("C:\\Users\\jane\\", 0), ("private-value", 1), ("HOME=/x", 1), ("on PC-7", 1)):
+        dump = make_dump(2, [(1, 0x7000, 0x1000, encode("nothing"))], [(0x7000, b"\1" * 40), (0x9000, b"zz")], module="D:\\apps\\a.exe", registers=encode(registers))
+        expect(f"Windows: {registers!r} in registers", run(dump, ["DUMP", *WINDOWS_TEXTS], "github-hosted"), code, "is in the dump: CPU registers, 1x")
 for platform_id in (0x8101, 0x8201):
     dump = make_dump(platform_id, [(77, 0, MAIN, main_stack("linux", b"", ARGS, ENV)[0])], [])
     expect("Windows part, dump of another platform", run(dump, ["DUMP", USER, VALUE], "github-hosted"), 1, "no dump of Windows", absent=SECRETS)

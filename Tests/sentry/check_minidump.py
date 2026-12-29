@@ -12,6 +12,7 @@
 #   module name    the path of a loaded program file: part of every dump, documented in README.md: allowed
 #   stack          a thread's stack: can't be cleaned. The user name is allowed there (part of the settings folder's path, documented as well), but
 #                  printed; the other texts are not
+#   CPU registers  the saved registers of a thread: as a stack. A vector register holds 16 bytes or more of whatever text was copied last
 #
 # Linux and macOS:
 #   check_minidump.py --platform linux|macos <minidump> --user <name> [--host <name>]... --marker <label>=<text>... --variable <NAME>...
@@ -28,12 +29,12 @@
 #   memory near a register   any other memory in the dump. Crashpad for Linux can add 512 bytes around the address in each register, if the program
 #                  asks for it; ours doesn't. An address inside a stack counts as that part of the stack
 #   module name    as on Windows
-#   CPU registers  the saved registers of a thread. A vector register holds 16 bytes or more of whatever text was copied last
+#   CPU registers  as on Windows
 #   elsewhere      anything else in the file
 # The rule:
 #   markers, variables   nowhere
 #   host name            only in a module name
-#   user name            only in a module name and in a stack in use (documented in README.md), but printed
+#   user name            only in a module name, in a stack in use and in CPU registers (documented in README.md), but printed
 # No dump, a dump of another platform, one without the main thread's stack, and an empty text are failures, not a pass.
 #
 # Privacy: on the self-hosted Mac a dump holds a person's data. For Linux and macOS dumps there is no code that prints a text searched for or
@@ -70,13 +71,17 @@ def check_windows():
         sys.exit("FAILED: no dump of Windows: use --platform")
 
     # threads: MINIDUMP_THREAD, 48 bytes: ..., Teb at 16, Stack at 24 (address, size, file offset)
+    # ThreadContext at 40 (size, file offset); the context of the crash: MINIDUMP_EXCEPTION_STREAM, at 160
     pos = streams[THREAD_LIST]
     thread_blocks = set()
     stacks = set()
+    contexts = [streams[EXCEPTION] + 160] if EXCEPTION in streams else []
     for i in range(u32(pos)):
         thread = pos + 4 + 48 * i
         thread_blocks.add(u64(thread + 16))
         stacks.add(u32(thread + 36))
+        contexts.append(thread + 40)
+    contexts = [(u32(c + 4), u32(c + 4) + u32(c)) for c in contexts]
 
     # modules: MINIDUMP_MODULE, 108 bytes: ..., ModuleNameRva at 20; the name: size in bytes, then UTF-16
     pos = streams[MODULE_LIST]
@@ -108,6 +113,8 @@ def check_windows():
         for begin, end, kind in ranges:
             if begin <= offset < end:
                 return kind
+        if any(begin <= offset < end for begin, end in contexts):
+            return "CPU registers"
         return "module name" if any(begin <= offset < end for begin, end in name_ranges) else "elsewhere"
 
     lower = data.lower()  # bytes.lower() changes ASCII letters only, in UTF-16 too
@@ -125,7 +132,7 @@ def check_windows():
                 found.setdefault(kind, []).append("".join(c if " " <= c <= "~" else "." for c in context))
                 offset = lower.find(needle.lower(), offset + 1)
         for kind, contexts in found.items():
-            allowed = kind == "module name" or (kind == "stack" and text == user_name)
+            allowed = kind == "module name" or (kind in ("stack", "CPU registers") and text == user_name)
             failed |= not allowed
             if show_memory:
                 print(f"{'note' if allowed else 'FAILED'}: {text!r} is in the dump: {kind}, {len(contexts)}x, e.g. \"{contexts[0]}\"")
@@ -313,7 +320,7 @@ def check_posix(args):
     if not given["--marker"] or not given["--variable"] or not given["--user"]:
         raise ValueError("--marker, --variable and --user are needed")
     for label, names, allowed in (("host name", given["--host"], (MODULE_NAME,)),
-                                  ("user name", given["--user"], (MODULE_NAME, MAIN_STACK, OTHER_STACK))):
+                                  ("user name", given["--user"], (MODULE_NAME, MAIN_STACK, OTHER_STACK, REGISTERS))):
         for name in dict.fromkeys(names):
             if len(name) < 3:
                 print(f"note: a {label} is too short to be recognized: not looked for")
