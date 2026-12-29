@@ -231,23 +231,23 @@ struct GlobalConfig
         def.excludeFilter =
 #if defined ZEN_MAC //metadata macOS keeps next to the files: Finder (.DS_Store), per-volume trash, FSEvents log, Spotlight index,
             //document versions, temporary items (AppleDouble "._<name>" companions: hidden by afs/native.cpp)
-        "*/.DS_Store" "\n"
-        "*/.Trashes/" "\n"
-        "*/.fseventsd/" "\n"
-        "*/.Spotlight-V100/" "\n"
-        "*/.DocumentRevisions-V100/" "\n"
-        "*/.TemporaryItems/" "\n"
+            "*/.DS_Store" "\n"
+            "*/.Trashes/" "\n"
+            "*/.fseventsd/" "\n"
+            "*/.Spotlight-V100/" "\n"
+            "*/.DocumentRevisions-V100/" "\n"
+            "*/.TemporaryItems/" "\n"
 #endif
 #if defined ZEN_WIN //FreeFileSync's own default for Windows
-        "\\System Volume Information\\" "\n"
-        "\\$Recycle.Bin\\" "\n"
-        "\\RECYCLER\\" "\n"
-        "\\RECYCLED\\" "\n"
-        "*\\desktop.ini" "\n"
-        "*\\thumbs.db";
+            "\\System Volume Information\\" "\n"
+            "\\$Recycle.Bin\\" "\n"
+            "\\RECYCLER\\" "\n"
+            "\\RECYCLED\\" "\n"
+            "*\\desktop.ini" "\n"
+            "*\\thumbs.db";
 #else
-        "*/.Trash-*/" "\n"
-        "*/.recycle/";
+            "*/.Trash-*/" "\n"
+            "*/.recycle/";
 #endif
         return def;
     }();

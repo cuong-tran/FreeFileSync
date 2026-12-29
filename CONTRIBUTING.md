@@ -57,7 +57,7 @@ Drop `--dry-run` to publish. It needs an authenticated `gh` CLI, skips releases 
 
 ## Building
 
-The source ships Linux makefiles only (`FreeFileSync/Source/Makefile` and `FreeFileSync/Source/RealTimeSync/Makefile`); there are no Windows or macOS project files. In this repository the same makefiles also build the engine and both apps on macOS (see [macOS libraries, zen and the engine](#macos-libraries-zen-and-the-engine) and [macOS apps](#macos-apps)) and, cross-compiled on Linux, for Windows (see [Windows libraries](#windows-libraries) and [Windows apps](#windows-apps)). The automated tests are the sync tests, the standalone ZIP test and the zen unit tests described at the end of this section, and the tests of [crash reporting](#crash-reporting). Upstream recommends building against current library versions with the patches from `Bugs.txt` applied, and that file names the versions it was written for (for 14.13: wxWidgets 3.3.4, libcurl 8.21.0, a libssh2 1.11.2 development snapshot).
+The source ships Linux makefiles only (`FreeFileSync/Source/Makefile` and `FreeFileSync/Source/RealTimeSync/Makefile`); there are no Windows or macOS project files. In this repository the same makefiles also build the engine and both apps on macOS (see [macOS libraries, zen and the engine](#macos-libraries-zen-and-the-engine) and [macOS apps](#macos-apps)) and, cross-compiled on Linux, for Windows (see [Windows libraries](#windows-libraries) and [Windows apps](#windows-apps)). The automated tests are the sync tests, the standalone ZIP test and the zen unit tests described at the end of this section, and the tests of [crash reporting](#crash-reporting). Upstream recommends building against current library versions with the patches from `Bugs.txt` applied, and that file names the versions it was written for (for 14.14: wxWidgets 3.4.0, libcurl 8.21.0, a libssh2 1.11.2 development snapshot).
 
 ### Build with the scripts in .github/build
 
@@ -65,7 +65,7 @@ The scripts in [.github/build](.github/build/README.md) download OpenSSL, the pi
 
 ### Build in Docker
 
-The `Dockerfile` at the repository root sets all of this up in an Ubuntu 26.04 image: GCC 15, libssh2 from the same development commit the CI builds use, libcurl 8.21.0 and wxWidgets 3.3.4 with the `Bugs.txt` `settings.h` patch and `--disable-exceptions`, downloads checked against pinned SHA-256 values, and the glib API cap described below. Build the image once, then compile the checked-out tree with it; by default it builds FreeFileSync and RealTimeSync:
+The `Dockerfile` at the repository root sets all of this up in an Ubuntu 26.04 image: GCC 15, libssh2 from the same development commit the CI builds use, libcurl 8.21.0 and wxWidgets 3.4.0 with the `Bugs.txt` `settings.h` patch, `--disable-exceptions` and `--disable-catch_segvs`, downloads checked against pinned SHA-256 values, and the glib API cap described below. Build the image once, then compile the checked-out tree with it; by default it builds FreeFileSync and RealTimeSync:
 
 ```bash
 docker build -t freefilesync-build .
@@ -88,7 +88,7 @@ libssh2 and libcurl are shared libraries inside the image, so the binaries run t
 - A compiler that accepts `-std=c++26`: GCC 14 or newer (GCC 14 is the oldest that takes the flag), or clang 20 or newer (see [Building with clang and libc++](#building-with-clang-and-libc)). The makefiles detect the compiler from its predefined macros and pass GCC-only warning flags such as `-Wlogical-op` only to GCC.
 - `pkg-config` and the development packages for GTK 3, OpenSSL, libcurl, libidn2 and zlib. libselinux is optional: the makefile enables SELinux support when `pkg-config` finds it.
 - libssh2 built from a recent development commit, as below. The released 1.11.x versions that distributions package are not enough.
-- wxWidgets 3.3 built for GTK 3 with `--disable-exceptions`, as below, with `wx-config` on the `PATH`.
+- wxWidgets 3.4 built for GTK 3 with `--disable-exceptions` and `--disable-catch_segvs`, as below, with `wx-config` on the `PATH`.
 
 On Debian or Ubuntu:
 
@@ -127,14 +127,14 @@ mkdir buildgtk && cd buildgtk
 ```
 
 ```bash
-../configure --with-gtk=3 --disable-exceptions
+../configure --with-gtk=3 --disable-exceptions --disable-catch_segvs
 ```
 
 ```bash
 make -j"$(nproc)" && sudo make install && sudo ldconfig
 ```
 
-`wx-config --version` should then report the version you built, and `wx-config --selected-config` should start with `gtk3`. `--disable-exceptions` is required: `application.cpp` stops the build with an `#error` if wxWidgets was built with its uncaught-exception handling (`wxUSE_EXCEPTIONS`). Don't use `--enable-no_exceptions` instead. It also turns that handling off, but it puts `-fno-exceptions` into `wx-config --cxxflags`, and FreeFileSync reports errors through C++ exceptions. See [wxWidgets' GTK install notes](https://github.com/wxWidgets/wxWidgets/blob/master/docs/gtk/install.md) for other options.
+`wx-config --version` should then report the version you built, and `wx-config --selected-config` should start with `gtk3`. Both `--disable-exceptions` and `--disable-catch_segvs` are required: `application.cpp` stops the build with an `#error` if wxWidgets was built with its handling of uncaught exceptions (`wxUSE_EXCEPTIONS`) or, since 14.14, of fatal signals (`wxUSE_ON_FATAL_EXCEPTION`, on by default on Linux and macOS). Don't use `--enable-no_exceptions` instead. It also turns that handling off, but it puts `-fno-exceptions` into `wx-config --cxxflags`, and FreeFileSync reports errors through C++ exceptions. See [wxWidgets' GTK install notes](https://github.com/wxWidgets/wxWidgets/blob/master/docs/gtk/install.md) for other options.
 
 Of the wxWidgets patches, only the `include/wx/settings.h` color hook (`wxColorHook`, used by `wx+/darkmode.cpp`) is needed to compile; the others change runtime behavior only. Without it, the makefiles print "wxWidgets lacks the wxColorHook patch from Bugs.txt" and build anyway with `-DZEN_WX_NO_COLOR_HOOK`, so dark mode loses the higher-contrast gray text.
 

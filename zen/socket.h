@@ -127,10 +127,10 @@ public:
 #if defined ZEN_WIN //no SIGPIPE on Windows
         initWinsock(); //throw SysError
 #else
-    //verify that ::signal(SIGPIPE, SIG_IGN) was set globally for this process
-    // => better alternative to ::send(..., MSG_NOSIGNAL) on Linux and ::setsockopt(SO_NOSIGPIPE) on macOS
-   [[maybe_unused]] struct sigaction act{};
-    assert(::sigaction(SIGPIPE, nullptr, &act) == 0 && act.sa_handler == SIG_IGN);
+        //verify that ::signal(SIGPIPE, SIG_IGN) was set globally for this process
+        // => better alternative to ::send(..., MSG_NOSIGNAL) on Linux and ::setsockopt(SO_NOSIGPIPE) on macOS
+        [[maybe_unused]] struct sigaction act {};
+        assert(::sigaction(SIGPIPE, nullptr, &act) == 0 && act.sa_handler == SIG_IGN);
 #endif
 
         Zstring nodeName = server; //macOS supports IDN out of the box, it seems :) - unlike Linux:
