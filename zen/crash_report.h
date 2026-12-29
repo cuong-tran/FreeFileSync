@@ -82,6 +82,7 @@ void reportInternalError(const std::wstring& message);
 enum class TestCrash
 {
     segv,
+    segvOtherThread, //not on the main thread
     abort,
     internalError,
 #if defined ZEN_WIN

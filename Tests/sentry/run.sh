@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end test of crash reporting (zen/crash_report.h) against a fake Sentry endpoint on 127.0.0.1 (fake_sentry.py):
-#   (a) FFS_TEST_CRASH=segv (FreeFileSync) and abort (RealTimeSync): a minidump upload arrives, with the expected release,
+#   (a) FFS_TEST_CRASH=segv, segv-thread (FreeFileSync; on the main and on another thread) and abort (RealTimeSync): a minidump upload arrives, with the expected release,
 #       environment and app tag, and no user name, host name or home folder in sentry-native's event and breadcrumbs, and
 #       without the arguments and the environment of the app in the dump (check_minidump.py; see dump_clean)
 #   (b) FFS_TEST_CRASH=internal-error (FreeFileSync): an envelope arrives whose message has its paths scrubbed
@@ -390,8 +390,9 @@ skipped()
     [ -n "${SENTRY_TEST_NO_CRASH_CAPTURE:-}" ] || return 1
     echo "== skipped: $*: $SENTRY_TEST_NO_CRASH_CAPTURE"
 }
-skipped a-segv a-abort || {
+skipped a-segv a-segv-thread a-abort || {
 crash_test a-segv  "$FFS" FreeFileSync segv
+crash_test a-segv-thread "$FFS" FreeFileSync segv-thread # the main thread, whose stack has the arguments and the environment, is not the crashed one
 crash_test a-abort "$RTS" RealTimeSync abort
 }
 

@@ -547,6 +547,9 @@ void zen::triggerTestCrash(TestCrash kind)
             std::raise(SIGSEGV); //unreachable unless address 0 is mapped
             break;
         }
+        case TestCrash::segvOtherThread:
+            std::thread([] { triggerTestCrash(TestCrash::segv); }).join();
+            break;
         case TestCrash::abort:
             std::abort();
             break;
