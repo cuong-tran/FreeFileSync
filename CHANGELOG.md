@@ -4,6 +4,12 @@ Changes made in this repository on top of the official FreeFileSync releases. Up
 
 Entries are grouped by the upstream release they were made against.
 
+## FreeFileSync 14.14
+
+- Merged the upstream release 14.14 into the multi-platform port (macOS and Windows code re-applied where upstream changed the same lines; no change of the fork's own behavior).
+- wxWidgets 3.4.0 instead of 3.3.4 on Linux, macOS and Windows, as `Bugs.txt` names it: new patch file (upstream dropped the `stattextcmn.cpp` fix, which is part of 3.4.0), checksum, `Dockerfile`, license list of the Windows package. It is configured with `--disable-catch_segvs`, because 14.14 refuses to compile against a wxWidgets that handles fatal signals (`wxUSE_ON_FATAL_EXCEPTION`).
+- macOS: the menu items wxWidgets creates by itself are translated into Hungarian, too (from wxWidgets 3.4.0's catalogs).
+
 ## FreeFileSync 14.13
 
 - Added project docs: `README.md`, `FAQ.md`, `MANUAL.md`, `CONTRIBUTING.md` and `CLAUDE.md`, with images in `docs/images/`.

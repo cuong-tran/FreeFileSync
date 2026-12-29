@@ -1,6 +1,6 @@
 # Building the patched libraries
 
-FreeFileSync 14.13 doesn't build against the libraries most Linux distributions ship; the Building section of [CONTRIBUTING.md](../../CONTRIBUTING.md#building) explains why and how to build them by hand.
+FreeFileSync 14.14 doesn't build against the libraries most Linux distributions ship; the Building section of [CONTRIBUTING.md](../../CONTRIBUTING.md#building) explains why and how to build them by hand.
 
 The scripts here download OpenSSL, libssh2, libcurl and wxWidgets, apply the `Bugs.txt` fixes from [patches/](patches/) and install them into `.build/deps` in the repository, without touching the system. Then they build FreeFileSync and RealTimeSync with the upstream makefiles against them.
 
@@ -30,8 +30,8 @@ Each library has its own script (`build-openssl.sh`, `build-libssh2.sh`, `build-
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `OPENSSL_VERSION`, `CURL_VERSION`, `WXWIDGETS_VERSION` | 3.5.9, 8.21.0, 3.3.4 | Library versions; also accepted as the first argument of each script |
-| `LIBSSH2_COMMIT` | `83284a05…` | libssh2 commit to build; 14.13 needs the unreleased 1.11.2_DEV API, so this is a pinned master snapshot from just before the 14.13 release |
+| `OPENSSL_VERSION`, `CURL_VERSION`, `WXWIDGETS_VERSION` | 3.5.9, 8.21.0, 3.4.0 | Library versions; also accepted as the first argument of each script |
+| `LIBSSH2_COMMIT` | `83284a05…` | libssh2 commit to build; FreeFileSync needs the unreleased 1.11.2_DEV API, so this is a pinned master snapshot from just before the 14.13 release |
 | `FFS_TARGET` | `linux` on Linux, `macos-<host arch>` on macOS | What the libraries are built for: `linux`, `macos-arm64` or `macos-x86_64` (see [macOS](#macos)), or `win-x86_64` on an x86_64 Linux host (see [Windows](#windows)) |
 | `LIBIDN2_VERSION` | 2.3.8 | macOS and Windows only: libidn2 version |
 | `ZLIB_VERSION` | 1.3.2 | Windows only: zlib version |
@@ -63,7 +63,7 @@ Each target is installed into `.build/deps/<target>`, as static libraries only, 
 - **libssh2**: static, against that OpenSSL and the SDK's zlib, with the `Bugs.txt` patch.
 - **libidn2** (`build-libidn2.sh`, macOS only): static, with libidn2's bundled copy of the libunistring parts it needs and without gettext. FreeFileSync calls libidn2 itself (`zen/socket.h`), not only through libcurl, so the port keeps the same IDN implementation as Linux; curl's `--with-apple-idn` would cover curl only. The archive's checksum in `common.sh` is the one Homebrew's libidn2 formula pins.
 - **libcurl**: static, with the `Bugs.txt` patch, OpenSSL plus `--with-apple-sectrust` (certificates are verified with the macOS trust store, so no CA bundle has to ship), libssh2, libidn2 and the SDK's zlib; every other optional dependency is switched off explicitly.
-- **wxWidgets**: wxOSX/Cocoa with the same feature set as on Linux, `--disable-exceptions`, wx's bundled image libraries (`--disable-sys-libs`) and the SDK's zlib. Of the `Bugs.txt` fixes in the patch, `wx/settings.h` (the color hook), `src/aui` and `src/common` take effect on macOS; the `src/gtk` and `src/unix` hunks apply but aren't compiled there.
+- **wxWidgets**: wxOSX/Cocoa with the same feature set as on Linux, `--disable-exceptions --disable-catch_segvs`, wx's bundled image libraries (`--disable-sys-libs`) and the SDK's zlib. Of the `Bugs.txt` fixes in the patch, `wx/settings.h` (the color hook), `src/aui` and `src/common` take effect on macOS; the `src/gtk` and `src/unix` hunks apply but aren't compiled there.
 
 `macos-report.sh toolchain` is an informational report (compiler and libc++ versions of Xcode's clang and Homebrew LLVM, which `-std=` they accept, a syntax check of zen code without platform-specific includes, and the oldest deployment target per C++ library feature). `macos-report.sh zen-compile <arch> <prefix>` syntax-checks every `zen/*.cpp` and `zen/*.mm` (and `zen/socket.h`, which only the AFS code includes) for macOS against the libraries in the prefix, with the makefiles' warning flags, printing every error and failing if a file doesn't compile; `crash_report_sentry.cpp` is left out (it needs sentry-native; the workflow compiles it, and builds and tests the apps with it, separately).
 
@@ -87,7 +87,7 @@ FFS_TARGET=win-x86_64 .github/build/build.sh
 - **libssh2**: static, against that OpenSSL and the prefix's zlib, through CMake with `CMAKE_SYSTEM_NAME=Windows` and find-root paths limited to the prefix and the toolchain's sysroot.
 - **libidn2**: as on macOS (static, bundled libunistring parts, no gettext); curl's `--with-winidn` is not used, since FreeFileSync calls libidn2 itself.
 - **libcurl**: static, OpenSSL, libssh2, libidn2 and zlib as on macOS; Schannel, WinIDN and LDAP off. `--enable-windows-unicode`: host names and paths are UTF-8, as zen passes them (without it, international host names fail). Certificates are verified against the Windows certificate store: `--enable-ca-native` makes `CURLSSLOPT_NATIVE_CA` the default, the counterpart of `--with-apple-sectrust` on macOS, so roots an administrator or company deployed are trusted as by other Windows programs. curl copies the ROOT store's certificates into OpenSSL as they are at that moment; that does not trigger Windows' on-demand download of missing roots (only CryptoAPI's own chain building does), so a root Windows hasn't fetched yet is unknown to it. `Resources/cacert.pem`, which the app passes as `CURLOPT_CAINFO` (`libcurl/curl_wrap.cpp`, for Google Drive) and which is searched in addition to the store, covers that gap, so the Windows package has to keep shipping it. No CA bundle or path of the build machine is compiled in (`--without-ca-bundle --without-ca-path --without-ca-fallback`).
-- **wxWidgets**: wxMSW with the same feature set, `--disable-exceptions`, wx's bundled image libraries (`--disable-sys-libs`) and the prefix's zlib. Of the `Bugs.txt` fixes, `wx/settings.h`, `src/aui` and `src/common` take effect; the `src/gtk` and `src/unix` hunks apply but aren't compiled.
+- **wxWidgets**: wxMSW with the same feature set, `--disable-exceptions --disable-catch_segvs`, wx's bundled image libraries (`--disable-sys-libs`) and the prefix's zlib. Of the `Bugs.txt` fixes, `wx/settings.h`, `src/aui` and `src/common` take effect; the `src/gtk` and `src/unix` hunks apply but aren't compiled.
 
 `FFS_SENTRY=1` also builds sentry-native for Windows, see [below](#sentry-native-crash-reporting).
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Build a static GTK 3 wxWidgets (wxOSX on macOS, wxMSW on Windows) with wxUSE_EXCEPTIONS=0 (FreeFileSync's application.cpp
-# refuses wx's uncaught exception handling), with the Bugs.txt fixes applied. The dark mode fix adds the
+# Build a static GTK 3 wxWidgets (wxOSX on macOS, wxMSW on Windows) with wxUSE_EXCEPTIONS=0 and wxUSE_ON_FATAL_EXCEPTION=0
+# (--disable-catch_segvs; FreeFileSync's application.cpp refuses wx's handling of uncaught exceptions and, since 14.14, of
+# fatal signals), with the Bugs.txt fixes applied. The dark mode fix adds the
 # wxColorHook API that wx+/darkmode.cpp uses for full dark mode support; without it the makefiles warn and
 # build a fallback without the higher-contrast gray text.
 # Usage: build-wxwidgets.sh [version]   (or set WXWIDGETS_VERSION)
@@ -10,7 +11,7 @@ set -euo pipefail
 # shellcheck source=./common.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
-WXWIDGETS_VERSION="${1:-${WXWIDGETS_VERSION:-3.3.4}}"
+WXWIDGETS_VERSION="${1:-${WXWIDGETS_VERSION:-3.4.0}}"
 NAME="wxWidgets-$WXWIDGETS_VERSION"
 
 DEPS=()
@@ -31,6 +32,7 @@ if [ "$FFS_TARGET" = linux ]; then
         --with-gtk=3 \
         --disable-shared \
         --disable-exceptions \
+        --disable-catch_segvs \
         --disable-stc \
         --disable-webview \
         --disable-mediactrl \
@@ -49,6 +51,7 @@ elif [ "$FFS_TARGET" = win-x86_64 ]; then
         --with-zlib=sys \
         --disable-shared \
         --disable-exceptions \
+        --disable-catch_segvs \
         --disable-stc \
         --disable-webview \
         --disable-mediactrl \
@@ -68,6 +71,7 @@ else
         --with-zlib=sys \
         --disable-shared \
         --disable-exceptions \
+        --disable-catch_segvs \
         --disable-stc \
         --disable-webview \
         --disable-mediactrl \
