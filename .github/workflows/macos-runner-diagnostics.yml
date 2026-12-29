@@ -134,7 +134,7 @@ jobs:
           done
           echo "~/.Trash readable: $(ls "$HOME/.Trash" >/dev/null 2>&1 && echo yes || echo 'no (no Full Disk Access)')"
           echo "~/Library/Logs/DiagnosticReports readable: $(ls "$HOME/Library/Logs/DiagnosticReports" >/dev/null 2>&1 && echo yes || echo no)"
-          echo "mounted disk images: $(hdiutil info 2>/dev/null | grep -c '^image-path' || true)"
+          echo "mounted disk images: $(.github/build/time-limit.pl 10 hdiutil info 2>/dev/null | grep -c '^image-path' || true)"
           echo "volumes named FreeFileSync*: $(ls -d /Volumes/FreeFileSync* 2>/dev/null | wc -l | tr -d ' ')"
           # what macOS may keep per bundle id in the real home folder besides the preferences and saved state (which cleanup
           # restores): only whether these exist, for the two test bundle ids (the owner's own copy of the apps shares them)

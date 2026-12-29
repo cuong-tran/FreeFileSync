@@ -172,7 +172,7 @@ jobs:
       # self-hosted: masks private names, checks tools and disk space (installs nothing), TMPDIR into $RUNNER_TEMP
       - name: Prepare the runner
         id: runner
-        run: .github/build/mac-runner.sh setup bash build timeout python3
+        run: .github/build/mac-runner.sh setup bash build timeout python3 disk-images # the zen tests attach some
 
       # the newest Xcode 26.x (or later) that accepts -std=c++26 with libc++ 20; DEVELOPER_DIR for this job only. Also after a
       # failed setup, so that one run lists everything the owner has to install
@@ -698,7 +698,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Prepare the runner
-        run: .github/build/mac-runner.sh setup bash create-dmg
+        run: .github/build/mac-runner.sh setup bash create-dmg disk-images
 
       # self-hosted: create-dmg only if the owner has it (else hdiutil alone, see wrap-mac-dmg.sh)
       - name: Install create-dmg

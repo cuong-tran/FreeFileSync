@@ -169,7 +169,8 @@ EOF
 
 echo "== test"
 # ZEN_TEST_SANDBOX: HOME etc. point into a sandbox (see main.cpp); SYNC_TEST_REAL_HOME: the macOS trash is in the real home
-SYNC_TEST_REAL_HOME="${HOME:-}" \
+# FFS_TEST_TOOLS: time-limit.pl and mac-runner.sh, which the macOS tests use for disk images (Tests/zen/disk_image_mac.h)
+FFS_TEST_TOOLS="$ROOT/.github/build" SYNC_TEST_REAL_HOME="${HOME:-}" \
 HOME="$SANDBOX/home" XDG_DATA_HOME="$SANDBOX/home/.local/share" XDG_CONFIG_HOME="$SANDBOX/home/.config" \
 ZEN_TEST_SANDBOX="$SANDBOX" SYNC_TEST_ZIP="$(toNative "$SANDBOX/fixtures/archive.zip")" SYNC_TEST_ZIP_REF="$(toNative "$ZIP_REF")" \
     "${RUNNER[@]}" "$BIN/sync_test$EXE" --root "$(toNative "$SANDBOX/tests")" "$@"

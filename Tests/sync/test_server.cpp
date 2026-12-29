@@ -2,12 +2,12 @@
 
 #include <zen/build_info.h>
 #include <zen/process_exec.h>
-#include <zen/scope_guard.h>
 #ifdef ZEN_WIN
     #include <zen/win.h>
 #endif
 #include "memory_fs.h"
 #include "sync_test.h"
+#include "../zen/disk_image_mac.h"
 
 using namespace zen;
 using namespace fff;
@@ -464,10 +464,8 @@ TEST_CASE(syncServerExactPairs)
         return;
     }
 #elif defined ZEN_MAC
-    const Zstring image = appendPath(testDir, "volume.dmg");
-    runShell("hdiutil create -size 20m -fs 'Case-sensitive APFS' -volname ffscasetest " + escapeCommandArg(image)); //throw SysError
-    runShell("hdiutil attach -nobrowse -mountpoint " + escapeCommandArg(local) + ' ' + escapeCommandArg(image));
-    ZEN_ON_SCOPE_EXIT(try { runShell("hdiutil detach -force " + escapeCommandArg(local)); } catch (const SysError& e) { reportFailure(__FILE__, __LINE__, utfTo<std::string>(e.toString())); });
+    DiskImage image(appendPath(testDir, "volume.dmg"), "20m", "Case-sensitive APFS", "ffscasetest"); //throw SysError
+    image.attach(local); //throw SysError; detached at the end of the test
 #endif
     const Zstring base = appendPath(local, "base");
     const auto server = getMemServer("exactPairs");

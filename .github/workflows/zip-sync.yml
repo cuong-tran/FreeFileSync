@@ -13,6 +13,7 @@ on:
       - 'Tests/zip_afs/**'
       - '.github/build/common.sh' #FFS_MACOS_DEPLOYMENT_TARGET
       - '.github/build/mac-runner.sh' #macOS runner setup and cleanup
+      - '.github/build/time-limit.pl'
       - '.github/build/select-xcode.sh'
       - '.github/build/fetch-llvm-mingw.sh' #Windows toolchain and zlib
       - '.github/build/build-zlib.sh'
@@ -25,6 +26,7 @@ on:
       - 'Tests/zip_afs/**'
       - '.github/build/common.sh' #FFS_MACOS_DEPLOYMENT_TARGET
       - '.github/build/mac-runner.sh' #macOS runner setup and cleanup
+      - '.github/build/time-limit.pl'
       - '.github/build/select-xcode.sh'
       - '.github/build/fetch-llvm-mingw.sh' #Windows toolchain and zlib
       - '.github/build/build-zlib.sh'
