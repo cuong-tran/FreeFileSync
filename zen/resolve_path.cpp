@@ -239,14 +239,14 @@ std::vector<Zstring> zen::getPathPhraseAliases(const Zstring& itemPath)
         };
 
         for (const ZstringView envName :
-             {
+        {
 #if defined ZEN_WIN //the folders the environment names on every Windows: C:\Users\<user> -> %USERPROFILE%
-                 "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PUBLIC", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "SystemRoot",
+            "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PUBLIC", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "SystemRoot",
 #else
-                 "HOME", //Linux: /home/<user>  Mac: /Users/<user>
-                 //"USER",  -> any benefit?
+            "HOME", //Linux: /home/<user>  Mac: /Users/<user>
+            //"USER",  -> any benefit?
 #endif
-             })
+        })
             if (const std::optional<Zstring> envPath = getEnvironmentVar(envName))
                 substByMacro(envName, *envPath);
 

@@ -28,8 +28,8 @@ ARG LIBSSH2_SHA256=03e70390ceafcde9ceb98654d9e55f05c705c2e62c05863d5284e4e11f51b
 # (Daniel Stenberg, key 27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2)
 ARG CURL_VERSION=8.21.0
 ARG CURL_SHA256=d9b327997999045a24cda50f3983e69e51c516bd8be6ef9842fc7f99135e33bb
-ARG WX_VERSION=3.3.4
-ARG WX_SHA256=815c16cafa4fcbfcf25c5c0a3418309c62257b8a3b6f91d85a1367a134f98c98
+ARG WX_VERSION=3.4.0
+ARG WX_SHA256=e23668b201f7be4379db70006e307414657a1739300c3720f5915947533031f9
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -121,15 +121,15 @@ COPY <<'EOF' /build/wx-settings.patch
      // system ones, otherwise wxSystemSettings is just the same as
 EOF
 
-# FreeFileSync refuses to compile against a wxWidgets with C++ exception handling enabled (see application.cpp),
-# so build it with --disable-exceptions.
+# FreeFileSync refuses to compile against a wxWidgets that handles uncaught C++ exceptions or, since 14.14, fatal signals
+# (see application.cpp), so build it with --disable-exceptions and --disable-catch_segvs.
 RUN wget -q https://github.com/wxWidgets/wxWidgets/releases/download/v${WX_VERSION}/wxWidgets-${WX_VERSION}.tar.bz2 \
 	&& echo "${WX_SHA256}  wxWidgets-${WX_VERSION}.tar.bz2" | sha256sum -c - \
 	&& tar xf wxWidgets-${WX_VERSION}.tar.bz2 \
 	&& cd wxWidgets-${WX_VERSION} \
 	&& patch -p1 < /build/wx-settings.patch \
 	&& mkdir gtk-build && cd gtk-build \
-	&& ../configure --quiet --with-gtk=3 --disable-shared --disable-exceptions \
+	&& ../configure --quiet --with-gtk=3 --disable-shared --disable-exceptions --disable-catch_segvs \
 	&& make -j"$(nproc)" \
 	&& make install \
 	&& cd /build && rm -rf wxWidgets-${WX_VERSION}* wx-settings.patch

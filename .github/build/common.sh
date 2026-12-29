@@ -149,7 +149,8 @@ declare -A KNOWN_SHA256=(
     [openssl-3.5.9.tar.gz]=603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
     [libssh2-83284a05a1add34722c1fa36fa706fe7aced87b6.tar.gz]=03e70390ceafcde9ceb98654d9e55f05c705c2e62c05863d5284e4e11f51b8a7
     [curl-8.21.0.tar.xz]=aa1b66a70eace83dc624508745646c08ae561de512ab403adffb93ac87fc72e6
-    [wxWidgets-3.3.4.tar.bz2]=815c16cafa4fcbfcf25c5c0a3418309c62257b8a3b6f91d85a1367a134f98c98
+    # the digest GitHub shows for the asset of wxWidgets' v3.4.0 release
+    [wxWidgets-3.4.0.tar.bz2]=e23668b201f7be4379db70006e307414657a1739300c3720f5915947533031f9
     # macOS and Windows only (Linux uses the distribution's libidn2); same value as Homebrew's libidn2 formula
     [libidn2-2.3.8.tar.gz]=f557911bf6171621e1f72ff35f5b1825bb35b52ed45325dcdee931e5d3c0787a
     # Windows only (Linux and macOS use the system's zlib); the digest GitHub shows for the asset of zlib's v1.3.2 release

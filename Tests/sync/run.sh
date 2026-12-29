@@ -20,7 +20,7 @@
 #                  "make TARGET_OS=win", see platform.mk) and runs it with SYNC_TEST_RUNNER (default: wine; empty: don't run)
 #   SYNC_TEST_PREBUILT=1: don't build, run the sync_test(.exe) in SYNC_TEST_BIN, e.g. on Windows (Git Bash) with the .exe built on Linux
 #
-# Linux needs what the FreeFileSync build needs (wxWidgets 3.3, libcurl, libssh2, OpenSSL, GTK 3 dev packages; see CONTRIBUTING.md)
+# Linux needs what the FreeFileSync build needs (wxWidgets 3.4, libcurl, libssh2, OpenSSL, GTK 3 dev packages; see CONTRIBUTING.md)
 # plus python3 for the ZIP fixture. Nothing is left behind: test folders live in a temporary folder that is removed on exit,
 # and HOME/XDG_DATA_HOME point there, so moving items to the recycle bin can't touch the user's trash on Linux. macOS has one
 # trash per volume that can't be redirected: the tests delete what they moved there (test_deletion.cpp).

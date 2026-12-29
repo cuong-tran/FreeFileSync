@@ -43,7 +43,7 @@
      // system ones, otherwise wxSystemSettings is just the same as
 --- a/src/aui/framemanager.cpp
 +++ b/src/aui/framemanager.cpp
-@@ -2983,35 +2983,23 @@
+@@ -2984,35 +2984,23 @@
  
  
          // determine the dock's minimum size
@@ -102,16 +102,6 @@
      return DoGetPreferredSize(scale);
  }
  
---- a/src/common/stattextcmn.cpp
-+++ b/src/common/stattextcmn.cpp
-@@ -365,6 +365,7 @@
-     // We need to clear the existing unwrapped label as it doesn't correspond
-     // to the new value of the actual label any longer.
-     m_unwrappedLabel.clear();
-+    m_currentWrap = 0; // FreeFileSync (Bugs.txt): fix Wrap() doing nothing when updating text
- 
-     return true;
- }
 --- a/src/common/toplvcmn.cpp
 +++ b/src/common/toplvcmn.cpp
 @@ -122,18 +122,10 @@
@@ -171,7 +161,7 @@
  
 --- a/src/gtk/window.cpp
 +++ b/src/gtk/window.cpp
-@@ -4485,21 +4485,8 @@
+@@ -4479,21 +4479,8 @@
  
  void wxWindowGTK::ConnectWidget( GtkWidget *widget )
  {
@@ -197,7 +187,7 @@
      // events for some other widget, such as individual radio buttons in
 --- a/src/unix/sound.cpp
 +++ b/src/unix/sound.cpp
-@@ -735,7 +735,9 @@
+@@ -737,7 +737,9 @@
      else
          m_data->m_dataWithHeader = const_cast<wxUint8*>(data);
  

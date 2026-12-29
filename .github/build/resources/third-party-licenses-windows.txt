@@ -6,7 +6,7 @@ Source code of this build: https://github.com/cuong-tran/FreeFileSync
   curl 8.21.0
   libssh2 (commit 83284a05)
   libidn2 2.3.8
-  wxWidgets 3.3.4
+  wxWidgets 3.4.0
   libpng (part of wxWidgets)
   libjpeg (part of wxWidgets)
   libtiff (part of wxWidgets)
@@ -394,7 +394,7 @@ use or other dealings in these Data Files or Software without prior
 written authorization of the copyright holder.
 
 ====================================================================================================
-wxWidgets 3.3.4
+wxWidgets 3.4.0
 ====================================================================================================
 
 wxWindows Library Licence, Version 3.1
