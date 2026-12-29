@@ -1,0 +1,62 @@
+Private data in crash dumps: Crashpad for Linux copies the main thread's stack up to its end, where the strings of the program's arguments and
+environment are. This ends the copy below them, and leaves that stack out if it is unknown where they begin. Checked by Tests/sentry/run.sh.
+--- a/external/crashpad/snapshot/linux/process_reader_linux.cc
++++ b/external/crashpad/snapshot/linux/process_reader_linux.cc
+@@ -45,6 +45,33 @@
+          stack_mapping.inode == adj_mapping.inode &&
+          (stack_mapping.name == adj_mapping.name ||
+           stack_mapping.name.empty() || adj_mapping.name.empty());
++}
++
++// FreeFileSync: private data. When a program starts, the kernel puts the
++// strings of its arguments and environment at the end of the main thread's
++// stack and below them, in this order, the 16 bytes AT_RANDOM points to, the
++// auxiliary vector and the pointers to the strings (create_elf_tables() in
++// fs/binfmt_elf.c, the same for all architectures). Call frames are further
++// down. So what may be captured of that stack ends at AT_RANDOM.
++//
++// Returns false if that address can't be determined for certain.
++bool FindEndOfMainThreadFrames(PtraceConnection* connection,
++                               const MemoryMap& memory_map,
++                               LinuxVMAddress* frames_end,
++                               LinuxVMAddress* stack_end) {
++  AuxiliaryVector aux;
++  LinuxVMAddress random_bytes;
++  if (!aux.Initialize(connection) || !aux.GetValue(AT_RANDOM, &random_bytes)) {
++    return false;
++  }
++  const MemoryMap::Mapping* mapping = memory_map.FindMapping(random_bytes);
++  if (!mapping || mapping->name != "[stack]") {
++    return false;
++  }
++  constexpr LinuxVMAddress kAlignment = 16;
++  *frames_end = random_bytes & ~(kAlignment - 1);
++  *stack_end = mapping->range.End();
++  return true;
+ }
+ 
+ }  // namespace
+@@ -205,6 +232,23 @@
+       tls_address < stack_end) {
+     stack_region_size = tls_address - stack_region_address;
+   }
++
++  // FreeFileSync: never the strings of the arguments and the environment. If it
++  // is unknown where they begin, the main thread's stack is left out.
++  LinuxVMAddress frames_end;
++  LinuxVMAddress main_stack_end;
++  if (!FindEndOfMainThreadFrames(
++          reader->connection_, *memory_map, &frames_end, &main_stack_end)) {
++    if (tid == reader->ProcessID()) {
++      LOG(ERROR) << "main thread's stack left out: end of its frames unknown";
++      stack_region_size = 0;
++    }
++  } else if (stack_region_address < main_stack_end &&
++             stack_region_address + stack_region_size > frames_end) {
++    stack_region_size = stack_region_address < frames_end
++                            ? frames_end - stack_region_address
++                            : 0;
++  }
+ }
+ 
+ ProcessReaderLinux::Module::Module()
