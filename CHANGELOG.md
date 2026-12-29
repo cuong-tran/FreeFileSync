@@ -9,6 +9,10 @@ Entries are grouped by the upstream release they were made against.
 - Merged the upstream release 14.14 into the multi-platform port (macOS and Windows code re-applied where upstream changed the same lines; no change of the fork's own behavior).
 - wxWidgets 3.4.0 instead of 3.3.4 on Linux, macOS and Windows, as `Bugs.txt` names it: new patch file (upstream dropped the `stattextcmn.cpp` fix, which is part of 3.4.0), checksum, `Dockerfile`, license list of the Windows package. It is configured with `--disable-catch_segvs`, because 14.14 refuses to compile against a wxWidgets that handles fatal signals (`wxUSE_ON_FATAL_EXCEPTION`).
 - macOS: the menu items wxWidgets creates by itself are translated into Hungarian, too (from wxWidgets 3.4.0's catalogs).
+- Three items of upstream's 14.14 release notes are not, or not fully, in this fork's builds, because the published source does not contain their code:
+  - "Support key exchange with older SSH servers": the fork's libssh2 is built without SHA-1 key exchange and SHA-1 RSA host keys (`ssh-rsa`). Servers that offer nothing newer are refused, as before.
+  - "Detect accidental use of Windows compatibility mode": no code for it was published.
+  - "Fixed application icon quality (Windows)": only part of the change is in the source. The fork's Windows build still scales one 64 px image for the window icon; a fix is planned.
 
 ## FreeFileSync 14.13
 
