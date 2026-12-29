@@ -35,7 +35,8 @@
 #   markers, variables   nowhere
 #   host name            only in a module name
 #   user name            only in a module name, in a stack in use and in CPU registers (documented in README.md), but printed
-# No dump, a dump of another platform, one without the main thread's stack, and an empty text are failures, not a pass.
+# No dump, a dump of another platform, one without the main thread's stack, a missing or an empty text are failures, not a pass. A user or
+# host name with one or two characters can't be told from other text: it is not looked for, and a note says so.
 #
 # Privacy: on the self-hosted Mac a dump holds a person's data. For Linux and macOS dumps there is no code that prints a text searched for or
 # bytes of the dump, on any machine: only labels, names of variables, kinds of memory and numbers. The Windows part prints the memory around a hit,
@@ -46,12 +47,15 @@ import bisect
 import os
 import struct
 import sys
+import unicodedata
 
 THREAD_LIST, MODULE_LIST, MEMORY_LIST, EXCEPTION, SYSTEM_INFO, MISC_INFO = 3, 4, 5, 6, 7, 15
 PLATFORM_IDS = {"windows": 2, "macos": 0x8101, "linux": 0x8201}  # MINIDUMP_SYSTEM_INFO::PlatformId
 
 
 def check_windows():
+    if not all(sys.argv[2:]):
+        sys.exit("FAILED: an empty text to look for")
     show_memory = os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"  # never on a person's computer
     path, user_name, texts = sys.argv[1], sys.argv[2], [t for t in sys.argv[2:] if t]
     with open(path, "rb") as f:
@@ -276,7 +280,8 @@ class Dump:
         return MODULE_NAME if any(begin <= offset < end for begin, end in self.names) else ELSEWHERE
 
     def count(self, text, ignore_case, whole_word):
-        """{kind of memory: how often the text is there}. whole_word: no letter, digit or underscore in front and, after a word, behind"""
+        """{kind of memory: how often the text is there}. whole_word: no letter, digit or underscore in front and, after a word, behind.
+        ignore_case: ASCII letters in any case; others as given, all in lower or all in upper case, each composed and decomposed (macOS)"""
         data = self.data.lower() if ignore_case else self.data  # bytes.lower() changes ASCII letters only
         result = {}
         for encoding, width in (("utf-8", 1), ("utf-16-le", 2), ("utf-32-le", 4)):
@@ -284,13 +289,17 @@ class Dump:
                 unit = data[pos:pos + width] if pos >= 0 else b""
                 return len(unit) == width and not any(unit[1:]) and (unit[:1].isalnum() or unit[:1] == b"_")
 
-            needle = (text.lower() if ignore_case else text).encode(encoding)
-            offset = data.find(needle)
-            while offset >= 0:
-                if not whole_word or not (word_char(offset - width) or (text[-1:].isalnum() and word_char(offset + len(needle)))):
-                    kind = self.kind(offset)
-                    result[kind] = result.get(kind, 0) + 1
-                offset = data.find(needle, offset + 1)
+            needles = {text.encode(encoding)}
+            if ignore_case:  # bytes.lower() on both sides: str.lower() would change what the data still has
+                needles = {unicodedata.normalize(form, variant).encode(encoding).lower()
+                           for variant in (text, text.lower(), text.upper()) for form in ("NFC", "NFD")} | {text.encode(encoding).lower()}
+            for needle in needles:
+                offset = data.find(needle)
+                while offset >= 0:
+                    if not whole_word or not (word_char(offset - width) or (text[-1:].isalnum() and word_char(offset + len(needle)))):
+                        kind = self.kind(offset)
+                        result[kind] = result.get(kind, 0) + 1
+                    offset = data.find(needle, offset + 1)
         return result
 
 
@@ -317,11 +326,13 @@ def check_posix(args):
         if not name.isidentifier():
             raise ValueError("a variable without a name")
         searches.append((f"variable {name}=", name + "=", False, True, ()))
-    if not given["--marker"] or not given["--variable"] or not given["--user"]:
-        raise ValueError("--marker, --variable and --user are needed")
+    if not given["--marker"] or not given["--variable"] or not given["--user"] or not given["--host"]:
+        raise ValueError("--marker, --variable, --user and --host are needed")
     for label, names, allowed in (("host name", given["--host"], (MODULE_NAME,)),
                                   ("user name", given["--user"], (MODULE_NAME, MAIN_STACK, OTHER_STACK, REGISTERS))):
         for name in dict.fromkeys(names):
+            if not name:
+                raise ValueError(f"the {label} is empty")
             if len(name) < 3:
                 print(f"note: a {label} is too short to be recognized: not looked for")
             else:

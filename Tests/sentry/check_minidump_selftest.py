@@ -146,6 +146,16 @@ for platform, platform_id in (("linux", 0x8201), ("macos", 0x8101)):
     check("marker without a label", 1, "without a label", options=[*OPTIONS, "--marker", VALUE])
     check("wrong option", 1, "wrong arguments", options=[*OPTIONS, "--secret", VALUE])
     check("no user", 1, "are needed", options=OPTIONS[2:])
+    check("no host", 1, "are needed", options=OPTIONS[:2] + OPTIONS[6:])
+    check("empty user name", 1, "the user name is empty", options=["--user", "", *OPTIONS[2:]], cut="block")
+    check("empty host name", 1, "the host name is empty", options=[*OPTIONS, "--host", ""], main=HOST.encode(), cut="block")
+    check("short names", 0, "a user name is too short to be recognized", "a host name is too short to be recognized", options=["--user", "jd", "--host", "pc", *OPTIONS[6:]], cut="block")
+
+    # letters outside of ASCII, which bytes.lower() leaves as they are
+    for user, in_dump in (("J\u00d6RG", "J\u00d6RG"), ("J\u00d6RG", "j\u00f6rg"), ("j\u00f6rg", "J\u00d6RG"), ("J\u00f6rg", "Jo\u0308rg"), ("Jo\u0308rg", "J\u00f6rg")):
+        for encoding in ("utf-8", "utf-16-le", "utf-32-le"):
+            check(f"user name {user!r}, {in_dump!r} in the dump, {encoding}", 1, "FAILED: user name is in the dump: elsewhere, 1x",
+                  options=["--user", user, *OPTIONS[2:]], extra=f"/home/{in_dump}/x".encode(encoding), cut="block")
 expect("no file", run(b"", ["--platform", "linux", "/nonexistent/janedoe", *OPTIONS]), 1, "can't be read", absent=SECRETS)
 
 # Windows: what run-windows.sh relies on
@@ -162,6 +172,7 @@ for encode in (utf16, str.encode):
     for registers, code in (("C:\\Users\\jane\\", 0), ("private-value", 1), ("HOME=/x", 1), ("on PC-7", 1)):
         dump = make_dump(2, [(1, 0x7000, 0x1000, encode("nothing"))], [(0x7000, b"\1" * 40), (0x9000, b"zz")], module="D:\\apps\\a.exe", registers=encode(registers))
         expect(f"Windows: {registers!r} in registers", run(dump, ["DUMP", *WINDOWS_TEXTS], "github-hosted"), code, "is in the dump: CPU registers, 1x")
+expect("Windows: empty text", run(make_dump(2, [(1, 0x7000, 0x1000, b"nothing")], [(0x7000, b"\1" * 40)]), ["DUMP", "jane", ""], "github-hosted"), 1, "an empty text")
 for platform_id in (0x8101, 0x8201):
     dump = make_dump(platform_id, [(77, 0, MAIN, main_stack("linux", b"", ARGS, ENV)[0])], [])
     expect("Windows part, dump of another platform", run(dump, ["DUMP", USER, VALUE], "github-hosted"), 1, "no dump of Windows", absent=SECRETS)

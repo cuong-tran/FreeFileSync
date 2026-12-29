@@ -123,7 +123,10 @@ if [ "$(id -u)" -eq 0 ]; then
     RUN_AS=(setpriv --reuid="$(id -u nobody)" --regid="$(id -g nobody)" --init-groups --)
     APP_USER=nobody
 fi
+# never empty: nothing would look for it then (uname -n: POSIX, for machines without the hostname command)
 HOST_NAME="$(hostname 2>/dev/null || true)"
+[ -n "$HOST_NAME" ] || HOST_NAME="$(uname -n)"
+[ -n "$APP_USER" ] && [ -n "$HOST_NAME" ] || { echo "error: no user name or host name to look for in the reports" >&2; exit 2; }
 # texts that must not be in an event: user and host name (only when long enough to be meaningful), the app's home folder, the made-up texts below
 forbidden()
 {
