@@ -15,7 +15,7 @@ inline
 wxIconBundle getRtsIcon() //see FFS/app_icon.h
 {
 #if defined ZEN_WIN //all sizes of the program's icon (win/app.rc): wxWidgets picks one each for the title bar and for the taskbar and Alt+Tab
-    return wxIconBundle("AAAA_APP_ICON", nullptr /*module: this program*/);
+    return wxIconBundle(L"AAAA_APP_ICON", nullptr /*module: this program*/);
 #else
     using namespace zen;
     assert(loadImage("RealTimeSync").GetWidth () == loadImage("RealTimeSync").GetHeight() &&

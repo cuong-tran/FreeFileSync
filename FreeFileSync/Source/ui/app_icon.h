@@ -15,7 +15,7 @@ inline
 wxIconBundle getFfsIcon()
 {
 #if defined ZEN_WIN //all sizes of the program's icon (win/app.rc): wxWidgets picks one each for the title bar and for the taskbar and Alt+Tab
-    return wxIconBundle("AAAA_APP_ICON", nullptr /*module: this program*/);
+    return wxIconBundle(L"AAAA_APP_ICON", nullptr /*module: this program*/);
 #else
     using namespace zen;
     //wxWidgets' bitmap to icon conversion on macOS can only deal with very specific sizes => check on all platforms!
