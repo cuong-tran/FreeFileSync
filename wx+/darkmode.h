@@ -21,7 +21,7 @@ void colorThemeCleanup();
 bool equalAppearance(ColorTheme colTheme1, ColorTheme colTheme2);
 
 DEFINE_NEW_FILE_ERROR(ErrorRestartRequired)
-void changeColorTheme(ColorTheme colTheme); //throw ErrorRestartRequired, FileError
+void changeColorTheme(ColorTheme colTheme); //throw FileError, ErrorRestartRequired
 
 //the system appearance changed while the app runs (macOS: wxEVT_SYS_COLOUR_CHANGED; compiled everywhere, called only on macOS):
 //recompute the colors derived from it, and give controls still colored with the old gray text color the new one (all top-level
