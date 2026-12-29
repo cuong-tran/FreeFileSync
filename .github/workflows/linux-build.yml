@@ -203,7 +203,7 @@ jobs:
   stock-libs:
     name: Stock libraries (compile only)
     runs-on: ubuntu-24.04
-    container: ubuntu:26.04 # wxWidgets 3.3 and libssh2 still come from source, the rest from the distribution
+    container: ubuntu:26.04 # wxWidgets 3.4 and libssh2 still come from source, the rest from the distribution
     timeout-minutes: 90
     defaults:
       run:

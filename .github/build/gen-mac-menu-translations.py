@@ -14,7 +14,7 @@ import re
 import sys
 import tarfile
 
-#the strings, as wxWidgets 3.3 passes them to wxGetTranslation() (context, original)
+#the strings, as wxWidgets 3.4 passes them to wxGetTranslation() (context, original)
 STRINGS = [
     ("macOS menu item", "About %s"),
     ("macOS menu item", "Services"),

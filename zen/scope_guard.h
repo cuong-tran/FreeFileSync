@@ -6,8 +6,8 @@
 #pragma once
 
 #include <cassert>
-#include <exception> //std::uncaught_exceptions
-#include "legacy_compiler.h"
+#include <exception>
+#include <utility> //std::move
 
 namespace zen
 {

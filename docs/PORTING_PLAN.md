@@ -110,7 +110,64 @@ Each step is one coding task, followed by review, fixes, a commit and a push.
 5. `wx+/`, `ui/`, resources (icon, manifest, version info), zip package, Sentry with PDB upload. Link both apps (`-municode`/`-mwindows`, `windres` for icon, version and manifest; a `win` block in `RealTimeSync/Makefile`; a Windows `wx+/taskbar`), the launcher `FreeFileSync.exe` beside `Bin\FreeFileSync_x64.exe`, per-monitor DPI (`wx+/dc.h` has never been seen on a screen; decided on 2026-12-25: system DPI awareness for now, see `PROGRESS.md`), "Show in file manager" with a comma or `%` in the name. RealTimeSync and "safely remove" of a watched drive (`CM_Register_Notification` on the folder handle). External commands (`ui/main_dlg.cpp`): refuse a macro inside an open quote of the user's template, handle `escapeCommandArg()`'s error for names containing `"`, and escape the restart path passed to `consoleExecute()`. RealTimeSync (`RealTimeSync/tray_menu.cpp`): `%change_path%` and the other change macros are inserted into the command line raw; on Windows they go through `escapeCommandArg()` first, and `MANUAL.md`'s Windows example is corrected. `replaceMacro` escapes only the macros a template actually uses (today it escapes all eight, so one refused name would block every command). A program path containing `%` is split by `CommandLineToArgvW`, which wxWidgets uses at start-up: the restart path needs its own handling. If the manifest ever sets `activeCodePage` to UTF-8, the best-fit check in `escapeCommandArg()` must use the system's ANSI code page instead of `CP_ACP`. Every caller of `escapeCommandArg()` reports its `SysError` to the user (`ui/main_dlg.cpp`, `RealTimeSync/config.cpp` catch only `FileError` today). The package must ship `Resources/cacert.pem`: libcurl reads the Windows ROOT store as it is (`--enable-ca-native` through OpenSSL does not trigger Windows' on-demand root download), and the file covers roots Windows has not fetched yet.
 
 ### M5 Engine library
-Move the wx types out of `config.h`, `localization.*` and `icon_buffer.*`; build `libffs_engine` without wx; point `Tests/sync` at it.
+Goal: `base/`, `afs/` and `zen/` build as a library that neither includes nor links wxWidgets, and `Tests/sync` links against it without wx on Linux, macOS and Windows. Planned on 2026-12-29 against the sources with upstream 14.14 merged (wxWidgets 3.4.0), by reading and `git grep`; nothing was built for the plan, statements about wx 3.4.0's behaviour are unverified, and the line counts are estimates. M5's steps start once 14.14 is in `main` and `dev`, and no upstream release is merged between step 3 and the end of the fan-out.
+
+**Inventory.** `zen/`, `zenXml/`, `libcurl/` and `afs/*` have no wx include (`zen/` names wx only in comments and in the `WXINTL_NO_GETTEXT_MACRO` assert; `base/speed_test.cpp` only in a comment block). On Linux the makefile takes only `--cflags` for GTK, so GTK's link flags come solely from `wx-config --libs`. `make engine` compiles with the app's flags including `wx-config --cxxflags`, and `engine-flags` prints the wx libraries, so `Tests/sync` links wx today (through `config.h`, then `localization.o`, and through `afs/native.o`, which pulls in the icon loader).
+
+| File | wx use | Where | Replacement | Upstream lines, risk |
+|---|---|---|---|---|
+| `localization.h` | `wxLanguage` (5 lines) | interface | own `Language` type holding the locale code (`TranslationInfo::locale` exists) | ~6, low |
+| `localization.cpp` (changed by upstream in 5 of the last 11 releases) | `wxZipInputStream`, `wxLogCollector`; `wxUILocale` (language list, system language, right-to-left); `wxTranslations` with a generated MO file; macOS menu titles through `wxApp` | implementation | own ZIP reader and system language lookup; the wx-only part moves to `ui/localization_wx.cpp` | ~130, of which ~70 moved; the highest risk |
+| `config.h` | `wxSize` twice, `wxPoint`, `wxString panelLayout`, `wxLanguage`, `ColorTheme` (= `wxApp::Appearance`) | interface | small own types | ~10, low |
+| `config.cpp` | `wxUILocale` in the language read/write code, 9 `wxLANGUAGE_*`, 3 `wxPoint()`, `wxColor` as hex text, `getDpiScalePercent()` (14 lines) | implementation | the same types; a UI scale value set by the app | ~35, medium (file format) |
+| `ui/file_grid_attr.h`, `ui/tree_grid_attr.h` | `wx+/dc.h`, only for `dipToWxsize()` (7 lines) | interface, through `config.h` | the UI scale value | ~9, low |
+| `ui/cfg_grid.h` | `wx+/grid.h`, `wx+/dc.h`; `wxColor` in `ConfigFileItem` | interface, through `config.h` | the data types move to a new `ui/cfg_grid_attr.h`, as upstream did for the tree grid | ~75 moved, low |
+| `base_tools.*` | none of its own, only through `config.h` | | none | 0 |
+| `base/icon_loader.h`, `.cpp`, `_mac.cpp`, `_win.cpp` | `extractWxImage()` twice | interface | moves to `ui/icon_loader_wx.*`; the engine returns `ImageHolder` | ~45, low |
+| `afs/native.cpp` | through `icon_loader.h` | | none | 0 |
+| `icon_buffer.*` | `wxImage` throughout, `wx+/image_resources.h` | interface | unchanged, dropped from the engine's file list | 0 |
+| `afs/abstract.h` | `wx+/image_holder.h`, which is free of wx | interface | kept, on the allow-list | 0 |
+
+Rejected: splitting `GlobalConfig` into an engine and a UI half (a second UI must read and write the same `GlobalSettings.xml` without losing settings, and the churn is large), and a second, wx-free copy of `localization.cpp` (the two would drift apart).
+
+**Design rules.**
+1. New code goes into new files. Code moved out of upstream files keeps its text and order.
+2. The size, position and colour types keep wx's member names (`x`, `y`, `IsOk()`, `Set()`, `Red()`) and convert to and from wx types through constrained templates that include no wx header, so most call sites in `ui/main_dlg.cpp` stay as they are (about 5 changed lines expected; explicit helpers instead would cost about 12).
+3. The engine never changes the process locale. `wxUILocale::UseDefault()` moves to the wx side and must still run before `localizationInit()`: number formatting on Linux depends on it.
+4. `setLanguage()` calls a registered hook, so its three callers stay unchanged and wx's own strings still follow.
+
+**Steps.**
+
+| # | Step | Files (one owner each) | Done when | The reviewer looks at |
+|---|---|---|---|---|
+| 1 | Tests that pin today's behaviour, written against the wx engine | `Tests/sync/test_config.cpp`, `test_localization.cpp`, fixtures, `run.sh` (path to `Languages.zip`) | golden `GlobalSettings.xml`, `.ffs_gui` and `.ffs_batch` round-trip byte for byte (layouts, colours, old format versions); all 33 `.lng` files plus English are listed with locale, plural forms and right-to-left; a table of wx's dialect mapping is recorded | whether the fixtures really come from the old code (Windows layout goldens may need a running wx app and can follow in 4c) |
+| 2 | Build skeleton and check | both makefiles, `platform.mk`, new `.github/build/check-engine-no-wx.sh`, stubs of all new `.cpp` files | `FFS_ENGINE_ONLY=1` skips `wx-config`, the colour hook probe and the "no wxWidgets" errors and adds `pkg-config --libs gtk+-3.0` on Linux; `icon_buffer.cpp` is off the engine list; the check reports today's offenders against an allow-list | the `make -n -B` diff before and after |
+| 3 | Interfaces (needs 1, 2) | `localization.h/.cpp` (thin conversion only), the language lines of `config.*`, `RealTimeSync/config.*`, `ui/main_dlg.*`, `ui/version_check.cpp`, both `application.cpp` (hook and scale calls), new type headers | the apps build and behave as before, step 1 green | type semantics: unknown language, invalid colour, default size 0 |
+| 4a | ZIP reader and system language (can start at once: new files only) | new `zen/zip_reader.*`, `zen/system_language.*`, their tests | reads the shipped `Languages.zip` with the CRC checked; corrupt or truncated archives and subfolders fail cleanly; the language lookup matches step 1's table | bounds checks; the lookup on each platform |
+| 4b | Localization internals (needs 3, 4a) | `localization.cpp`, `ui/localization_wx.*`, the include of `localization_mac.h` | no wx in `localization.*`; step 1 green; menus switch language on macOS, also back to English | moved code compared line by line; the order of initialization |
+| 4c | Config types (needs 3) | `config.*`, `ui/*_attr.h`, `ui/cfg_grid.*`, `ui/main_dlg.cpp`, `wx+/darkmode.*` | no wx in `config.*`; golden files identical | column widths on Windows at 150% |
+| 4d | Icons (needs 2) | `base/icon_loader*`, `ui/icon_loader_wx.*`, `icon_buffer.h` (one include), `ui/sync_cfg.cpp` (one include) | the existing icon tests pass; no wx in `base/` | the main-thread rule for GTK; downscaling on Windows |
+| 5 | Join (needs all) | makefiles, `run.sh`, workflows, docs; the allow-list is deleted | `make engine` is free of wx by default; `Tests/sync` builds and links without wx on Linux (both compilers), both macOS architectures and Windows | that the check fails on a deliberately added wx include |
+
+Byte-identical rule: in steps 1 to 5 every existing Linux compile command of the app targets stays identical. It bends in three places, each shown by a `make -n -B` diff that contains nothing else: compile lines added for new files; the two link lines with the added objects; `-lz` for RealTimeSync, whose makefile has no zlib flag today. The command lines of `make engine` itself change on purpose. App and engine can still share object folders (make does not track flags, and engine code tests no `__WX*` macro).
+
+**Staffing** (by the owner's rule of 2026-12-29: several agents for independent work, an own agent for a shared piece). First, in parallel, three agents: a test engineer (step 1), a build engineer (step 2) and engine engineer A (step 4a, new files only). Then one agent, engineer B, for step 3: short, but it touches the files everyone needs, so nothing else runs on them. Then the fan-out with three agents: 4b (A continues), 4c (B continues), 4d (engineer C, who can start right after step 2); no file appears in two of these. The build engineer does the join (step 5) and owns the makefiles throughout; the other steps only fill the stubs of step 2. A fresh reviewer per step; 4b and 4c at high effort; 4d also needs a look on macOS and on Windows.
+
+**The interface M6 will need.** Already free of wx: `compare()`, `synchronize()`, `extractCompareCfg()`, `extractSyncCfg()`; `ProcessCallback` and `PhaseCallback` (progress, status, warnings, errors with retry or ignore); `StatusHandler` with cancel and statistics; `initAfs()`/`teardownAfs()`, the password callback, `log_file.*`, `ffs_paths.*`. Fixed in M5: config load and save including `GlobalConfig`; the language list, current and default language, switching; the colour theme setting and the window layout types; file icons as `ImageHolder`, with a new function that turns a native icon into pixels. Left for M6: `ui/file_view.*` (no wx identifier, can move as it is); `ConfigView` in `ui/cfg_grid.*` and the batch flow in `application.cpp` need extracting (`ui/batch_status_handler.cpp` has only 3 lines with wx); `IconBuffer`'s worker and cache, `Icons.zip` loading, `version_check.cpp`, sounds. Out of scope for M5: RealTimeSync without wx, removing GTK from the Linux icon loader, a stable C interface, a shared library, any Slint code.
+
+**CI and proof.** On all platforms, without a new job: after the existing engine builds, `check-engine-no-wx.sh` reads the `.d` files (no header under `wx/`, and only `image_holder.h` from `wx+/`) and `nm` (no undefined wx symbol); `Tests/sync` then links without wx libraries. On Linux, real absence: the clang + libc++ entry of `sync-tests.yml` stops building wxWidgets and gets its own cache key. Path filter: `sync-tests.yml` drops `wx+/**` (keeping `image_holder.h`) and swaps `cfg_grid.h` for `cfg_grid_attr.h`, so changes to the UI alone no longer start it. Expected cost on the self-hosted Mac: seconds per architecture for the check.
+
+**Risks and open questions.**
+
+| Question or risk | Recommendation |
+|---|---|
+| wx's rules for the system language are unverified (Linux environment variables, the preferred languages of macOS and Windows) | compare step 4a with wx in a one-off program on each platform before 4b |
+| `Language Code` values the engine doesn't know | accept any well-formed code and fall back to English, as `setLanguage()` does today |
+| Old settings (before 2022-04) name languages by description | keep them readable through a small table in a new file |
+| The official app may share the settings file | the golden files decide; any byte difference blocks the step |
+| GTK stays in the Linux engine (the icon loader) | accepted for M5; decided with the Slint spike (owner's question) |
+| `libffs_engine.a` still includes three headers from `ui/` | accepted; moving them would cost merges for no gain |
+| Link libraries missing on macOS or Windows once wx's own list is gone | expected in step 5; added explicitly to the engine block |
 
 ## Known risks
 

@@ -10,6 +10,8 @@
 # sentry library uses it; crashpad_handler uploads with the system's NSURLSession). Windows: cross-compiled with llvm-mingw,
 # static as well, against the libcurl.a and libz.a in $FFS_DEPS_PREFIX; crashpad_handler.exe uploads with the system's WinHTTP.
 # Crashpad's assembler sources for Windows are MASM: the toolchain's llvm-ml takes them.
+# Patches of ours against private data in the dumps: patches/sentry-native/crashpad-<linux|mac>-*.patch (see the README there), and the
+# one for Windows below. The build stops if one doesn't apply or is missing.
 # Usage: build-sentry-native.sh [version]   (or set SENTRY_NATIVE_VERSION)
 set -euo pipefail
 # shellcheck source=./common.sh
@@ -54,9 +56,32 @@ if [ "$FFS_TARGET" = win-x86_64 ]; then
     export CFLAGS="$CFLAGS -DCURL_STATICLIB" # curl.h: not the functions of a DLL
 fi
 
+# our patches for this target's Crashpad, in sorted order; a file that no target would pick up is a mistake, not one to skip, and so is
+# a target without a patch: its dumps would have the environment and the command line
+case "$FFS_TARGET" in
+    linux)   PATCH_OS=linux ;;
+    macos-*) PATCH_OS=mac ;;
+    *)       PATCH_OS="" ;; # Windows: the patch below
+esac
+PATCHES=()
+PATCH_IDS="" # names and checksums
+for patch in "$PATCH_DIR/sentry-native"/*; do
+    case "$(basename "$patch")" in
+        README.md) continue ;;
+        crashpad-linux-?*.patch | crashpad-mac-?*.patch) ;;
+        *) die "$patch: the name must be crashpad-<linux|mac>-<what>.patch" ;;
+    esac
+    [[ "$(basename "$patch")" == crashpad-"$PATCH_OS"-* ]] || continue
+    PATCHES+=("$patch")
+    PATCH_IDS+="$(basename "$patch") $(sha256sum <"$patch" | cut -d' ' -f1)"$'\n'
+done
+PATCH_IDS="${PATCH_IDS%$'\n'}"
+[ -z "$PATCH_OS" ] || [ ${#PATCHES[@]} -gt 0 ] || die "no $PATCH_DIR/sentry-native/crashpad-$PATCH_OS-*.patch: never build without it"
+
 # rebuilt when the libcurl changes: the stamp of the curl from build.sh is part of the install id, and .curl records which
-# libcurl was used (the one in the deps prefix or the distribution's)
-if is_installed "$NAME" "${DEPS[@]}" && [ "$(cat "$SENTRY_PREFIX/.curl" 2>/dev/null)" = "$CURL_LIB" ]; then
+# libcurl was used (the one in the deps prefix or the distribution's); and when one of our patches changes, which .patches records
+if is_installed "$NAME" "${DEPS[@]}" && [ "$(cat "$SENTRY_PREFIX/.curl" 2>/dev/null)" = "$CURL_LIB" ] &&
+    [ -f "$SENTRY_PREFIX/.patches" ] && [ "$(cat "$SENTRY_PREFIX/.patches")" = "$PATCH_IDS" ]; then
     log "$NAME already installed in $SENTRY_PREFIX"
     exit 0
 fi
@@ -69,6 +94,11 @@ rm -rf "${SOURCE_DIR:?}/$NAME"
 mkdir -p "$SOURCE_DIR/$NAME"
 unzip -q "$ARCHIVE_DIR/$ARCHIVE" -d "$SOURCE_DIR/$NAME"
 [ -f "$SOURCE_DIR/$NAME/CMakeLists.txt" ] || die "$ARCHIVE did not unpack to $SOURCE_DIR/$NAME"
+
+for patch in ${PATCHES[@]+"${PATCHES[@]}"}; do
+    log "Applying $(basename "$patch")"
+    patch -d "$SOURCE_DIR/$NAME" -p1 --forward --batch --fuzz=0 <"$patch" || die "$(basename "$patch") does not match $NAME: port it, never build without it"
+done
 
 if [ "$FFS_TARGET" = win-x86_64 ]; then
     # Privacy: Crashpad for Windows copies strings of the process into every crash dump, without an option against it: the environment
@@ -233,4 +263,5 @@ EOF
 fi
 
 echo "$CURL_LIB" >"$SENTRY_PREFIX/.curl"
+echo "$PATCH_IDS" >"$SENTRY_PREFIX/.patches"
 mark_installed "$NAME" "${DEPS[@]}"

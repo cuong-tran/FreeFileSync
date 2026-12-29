@@ -87,7 +87,7 @@ esac
 
 if [ "${ZEN_TEST_PREBUILT:-0}" != 1 ]; then
 # same language standard and warnings as FreeFileSync/Source/Makefile, but with assert() enabled (no -DNDEBUG)
-CXXFLAGS_TEST=(-std=c++26 -O1 -g -pthread -DWXINTL_NO_GETTEXT_MACRO -I"$ROOT" -include "zen/i18n.h"
+CXXFLAGS_TEST=(-std=c++26 -O1 -g -pthread -DWXINTL_NO_GETTEXT_MACRO -I"$ROOT" -include "zen/i18n.h" -include "Tests/zen/is_locked.h"
     -Wall "$([ "${ZEN_TEST_ALL_ERRORS:-0}" = 1 ] && echo -Wno-fatal-errors || echo -Wfatal-errors)" -Wshadow -Wmissing-include-dirs -Wswitch-enum -Wcast-align -Wnon-virtual-dtor -Wimplicit-fallthrough -Wundef -Wpedantic -Wredundant-decls
     -Wno-unused-function -Wno-deprecated-enum-enum-conversion)
 # compiler family (detected positively from the predefined macros, like the makefiles) and STDLIB: same flags as the makefiles
