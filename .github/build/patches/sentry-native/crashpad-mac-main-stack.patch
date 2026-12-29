@@ -1,0 +1,139 @@
+--- a/external/crashpad/snapshot/mac/process_reader_mac.cc
++++ b/external/crashpad/snapshot/mac/process_reader_mac.cc
+@@ -17,6 +17,7 @@
+ #include <Availability.h>
+ #include <mach-o/loader.h>
+ #include <mach/mach_vm.h>
++#include <string.h>
+ 
+ #include <algorithm>
+ #include <utility>
+@@ -270,6 +271,8 @@
+       reinterpret_cast<vm_address_t>(threads),
+       mach_vm_round_page(thread_count * sizeof(*threads)));
+ 
++  mach_vm_address_t main_stack_end = 0;  // FreeFileSync: see below
++
+   for (size_t index = 0; index < thread_count; ++index) {
+     Thread thread;
+     thread.port = threads[index];
+@@ -406,6 +409,25 @@
+ 
+     thread.stack_region_address =
+         CalculateStackRegion(stack_pointer, &thread.stack_region_size);
++
++    // FreeFileSync: private data. Not the arguments and the environment at the
++    // upper end of the main thread’s stack: the region ends below them. If they
++    // can’t be found there, nothing of that stack gets into the dump.
++    const mach_vm_address_t stack_end =
++        thread.stack_region_address + thread.stack_region_size;
++    if (index == 0) {
++      main_stack_end = stack_end;
++    }
++    const mach_vm_size_t size_below_arguments = StackSizeBelowArguments(
++        thread.stack_region_address, thread.stack_region_size);
++    if (size_below_arguments != 0) {
++      thread.stack_region_size = size_below_arguments;
++    } else if (index == 0 || stack_end == main_stack_end) {
++      LOG(ERROR) << "arguments and environment not found, leaving out the "
++                    "main thread's stack";
++      thread.stack_region_address = 0;
++      thread.stack_region_size = 0;
++    }
+ 
+     threads_.push_back(thread);
+   }
+@@ -711,6 +733,71 @@
+   return region_base;
+ }
+ 
++mach_vm_size_t ProcessReaderMac::StackSizeBelowArguments(
++    const mach_vm_address_t region_address,
++    const mach_vm_size_t region_size) {
++  // What the kernel writes before the program starts, from lower to higher
++  // addresses (xnu bsd/kern/kern_exec.c, exec_copyout_strings()):
++  //   number of arguments
++  //   pointers to the arguments, 0
++  //   pointers to the environment variables, 0
++  //   pointers to the “apple” strings, 0
++  //   the strings, the first one at a multiple of 8: “executable_path=…” (the
++  //   first “apple” string), the arguments, the environment, the other “apple”
++  //   strings
++  // The program may change its pointers to the arguments and the environment,
++  // but hardly the first “apple” string and its pointer. So look for that
++  // string and its pointer below it. Between them, and in the pointers further
++  // down, there must be nothing that leads to a string below the first one:
++  // that would be a layout this doesn’t know.
++  constexpr char kFirstString[] = "executable_path=";
++  constexpr size_t kFirstStringLength = sizeof(kFirstString) - 1;
++  constexpr size_t kWordSize = sizeof(uint64_t);
++  static_assert(kFirstStringLength == 2 * kWordSize, "compared as two words");
++
++  // The kernel allows 1 MB (NCARGS) for all of this.
++  constexpr mach_vm_size_t kMaxSearchSize = 2 * 1024 * 1024;
++
++  const mach_vm_address_t end = region_address + region_size;
++  if (!Is64Bit() || region_address % kWordSize != 0 || end % kWordSize != 0) {
++    return 0;
++  }
++
++  std::vector<uint64_t> words(std::min(region_size, kMaxSearchSize) /
++                              kWordSize);
++  const mach_vm_address_t words_address = end - words.size() * kWordSize;
++  if (words.empty() || !process_memory_.Read(words_address,
++                                             words.size() * kWordSize,
++                                             words.data())) {
++    return 0;
++  }
++
++  for (size_t index = 1; index + 1 < words.size(); ++index) {
++    if (memcmp(&words[index], kFirstString, kFirstStringLength) != 0 ||
++        words[index - 1] != 0) {
++      continue;
++    }
++    const mach_vm_address_t string_address = words_address + index * kWordSize;
++    bool found = false;
++    for (size_t below = index; below-- > 0;) {
++      const uint64_t word = words[below];
++      if (word == string_address) {
++        found = true;
++      } else if (word != 0 && (word < string_address || word >= end)) {
++        // The number of arguments, or a pointer that the program has changed.
++        if (word >= region_address && word < string_address) {
++          found = false;
++        }
++        break;
++      }
++    }
++    if (found) {
++      return string_address - region_address;
++    }
++  }
++  return 0;
++}
++
+ void ProcessReaderMac::LocateRedZone(mach_vm_address_t* const start_address,
+                                      mach_vm_address_t* const region_base,
+                                      mach_vm_address_t* const region_size,
+--- a/external/crashpad/snapshot/mac/process_reader_mac.h
++++ b/external/crashpad/snapshot/mac/process_reader_mac.h
+@@ -214,6 +214,19 @@
+   mach_vm_address_t CalculateStackRegion(mach_vm_address_t stack_pointer,
+                                          mach_vm_size_t* stack_region_size);
+ 
++  //! \brief FreeFileSync: finds the strings of the arguments and the
++  //!     environment, which the kernel puts at the upper end of the main
++  //!     thread’s stack.
++  //!
++  //! \param[in] region_address The base address of a stack region, as returned
++  //!     by CalculateStackRegion().
++  //! \param[in] region_size The size of that region.
++  //!
++  //! \return The size of the part of the region below the lowest string, or `0`
++  //!     if the strings were not found.
++  mach_vm_size_t StackSizeBelowArguments(mach_vm_address_t region_address,
++                                         mach_vm_size_t region_size);
++
+   //! \brief Adjusts the region for the red zone, if the ABI requires one.
+   //!
+   //! This method performs red zone calculation for CalculateStackRegion(). Its

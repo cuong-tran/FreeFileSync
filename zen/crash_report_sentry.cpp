@@ -33,8 +33,9 @@
 #include "crash_report_build.h"
 
 //sentry-native implementation of crash_report.h: Crashpad backend (crashpad_handler runs as a separate process and writes and
-//uploads the minidump), curl transport for the reportInternalError() events. No platform-specific calls here: the same code
-//builds for Linux, macOS and Windows; only the path conversion differs (sentry-native takes UTF-8, or UTF-16 on Windows).
+//uploads the minidump), curl transport for the reportInternalError() events. The same code builds for Linux, macOS and Windows; what
+//differs is in ZEN_LINUX/ZEN_MAC/ZEN_WIN branches: paths (sentry-native takes UTF-8, or UTF-16 on Windows), how a crash is discarded and
+//kept reports are deleted when the user doesn't want them sent, how much of the stacks is captured (Windows), the test crashes.
 using namespace zen;
 
 
@@ -547,6 +548,9 @@ void zen::triggerTestCrash(TestCrash kind)
             std::raise(SIGSEGV); //unreachable unless address 0 is mapped
             break;
         }
+        case TestCrash::segvOtherThread:
+            std::thread([] { triggerTestCrash(TestCrash::segv); }).join();
+            break;
         case TestCrash::abort:
             std::abort();
             break;

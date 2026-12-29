@@ -20,8 +20,9 @@
     while the consent is unknown are kept and sent once it is given, or dropped once it is revoked.
     Texts (messages, breadcrumbs, exception values) are scrubbed of paths, user and host name (zen/crash_scrub.h); a minidump
     can't be scrubbed on the client: it contains the paths of the loaded modules and the memory of the threads' stacks, which can hold
-    names of files and folders the program was working with, and with them the user name. Windows: the environment and the command
-    line are not copied into it (a patch in .github/build/build-sentry-native.sh); single values can still be on a stack.      */
+    names of files and folders the program was working with, and with them the user name. The saved CPU registers can hold a few
+    bytes of text the program handled last. The environment and the command line are not copied into it (patches for Crashpad, see
+    .github/build/build-sentry-native.sh); single values can still be on a stack.                                               */
 namespace zen
 {
 //values compiled in by the build (FFS_SENTRY=1), all empty in the empty implementation
@@ -82,6 +83,7 @@ void reportInternalError(const std::wstring& message);
 enum class TestCrash
 {
     segv,
+    segvOtherThread, //not on the main thread
     abort,
     internalError,
 #if defined ZEN_WIN

@@ -1,0 +1,122 @@
+Private data in crash dumps: Crashpad for Linux copies the main thread's stack up to its end, where the strings of the program's arguments and
+environment are. This ends the copy below them, at the address in AT_RANDOM. It assumes the order in which the Linux kernel puts things there and
+checks it with the addresses of the strings in /proc/<pid>/stat. If that doesn't fit, or anything is unknown, the main thread's stack is left out.
+Checked by Tests/sentry/run.sh.
+--- a/external/crashpad/snapshot/linux/process_reader_linux.cc
++++ b/external/crashpad/snapshot/linux/process_reader_linux.cc
+@@ -47,6 +47,46 @@
+           stack_mapping.name.empty() || adj_mapping.name.empty());
+ }
+ 
++// FreeFileSync: private data. When a program starts, the kernel puts the
++// strings of its arguments and environment at the end of the main thread's
++// stack and below them, in this order, the 16 bytes AT_RANDOM points to, the
++// auxiliary vector and the pointers to the strings (create_elf_tables() in
++// fs/binfmt_elf.c, the same for all architectures). Call frames are further
++// down. So what may be captured of that stack ends at AT_RANDOM.
++//
++// That is the layout of the Linux kernel; something else that runs Linux
++// programs may have another one. So it is checked that the strings are where
++// they are expected: above AT_RANDOM, in the same mapping.
++//
++// Returns false if that isn't so or can't be determined for certain.
++bool FindEndOfMainThreadFrames(PtraceConnection* connection,
++                               const MemoryMap& memory_map,
++                               LinuxVMAddress* frames_end,
++                               LinuxVMAddress* stack_end) {
++  AuxiliaryVector aux;
++  LinuxVMAddress random_bytes;
++  if (!aux.Initialize(connection) || !aux.GetValue(AT_RANDOM, &random_bytes)) {
++    return false;
++  }
++  const MemoryMap::Mapping* mapping = memory_map.FindMapping(random_bytes);
++  if (!mapping || mapping->name != "[stack]") {
++    return false;
++  }
++  ProcStatReader stat;
++  uint64_t arguments;
++  uint64_t environment;
++  if (!stat.Initialize(connection, connection->GetProcessID()) ||
++      !stat.ArgumentAndEnvironmentStart(&arguments, &environment) ||
++      std::min(arguments, environment) <= random_bytes ||
++      std::max(arguments, environment) >= mapping->range.End()) {
++    return false;
++  }
++  constexpr LinuxVMAddress kAlignment = 16;
++  *frames_end = random_bytes & ~(kAlignment - 1);
++  *stack_end = mapping->range.End();
++  return true;
++}
++
+ }  // namespace
+ 
+ ProcessReaderLinux::Thread::Thread()
+@@ -204,6 +244,23 @@
+   if (tid != reader->ProcessID() && tls_address > stack_region_address &&
+       tls_address < stack_end) {
+     stack_region_size = tls_address - stack_region_address;
++  }
++
++  // FreeFileSync: never the strings of the arguments and the environment. If it
++  // is unknown where they begin, the main thread's stack is left out.
++  LinuxVMAddress frames_end;
++  LinuxVMAddress main_stack_end;
++  if (!FindEndOfMainThreadFrames(
++          reader->connection_, *memory_map, &frames_end, &main_stack_end)) {
++    if (tid == reader->ProcessID()) {
++      LOG(ERROR) << "main thread's stack left out: end of its frames unknown";
++      stack_region_size = 0;
++    }
++  } else if (stack_region_address < main_stack_end &&
++             stack_region_address + stack_region_size > frames_end) {
++    stack_region_size = stack_region_address < frames_end
++                            ? frames_end - stack_region_address
++                            : 0;
+   }
+ }
+ 
+--- a/external/crashpad/util/linux/proc_stat_reader.cc
++++ b/external/crashpad/util/linux/proc_stat_reader.cc
+@@ -99,6 +99,25 @@
+   return true;
+ }
+ 
++bool ProcStatReader::ArgumentAndEnvironmentStart(uint64_t* arguments,
++                                                 uint64_t* environment) const {
++  INITIALIZATION_STATE_DCHECK_VALID(initialized_);
++
++  // arg_start and env_start are the columns 48 and 50 in man proc(5), which
++  // counts from 1
++  const char* arguments_ptr;
++  const char* environment_ptr;
++  if (!FindColumn(47, &arguments_ptr) || !FindColumn(49, &environment_ptr)) {
++    return false;
++  }
++  if (!AdvancePastNumber<uint64_t>(&arguments_ptr, arguments) ||
++      !AdvancePastNumber<uint64_t>(&environment_ptr, environment)) {
++    LOG(ERROR) << "format error";
++    return false;
++  }
++  return true;
++}
++
+ bool ProcStatReader::FindColumn(int col_index, const char** column) const {
+   size_t position = third_column_position_;
+   for (int index = 2; index < col_index; ++index) {
+--- a/external/crashpad/util/linux/proc_stat_reader.h
++++ b/external/crashpad/util/linux/proc_stat_reader.h
+@@ -70,6 +70,14 @@
+   //!     a message logged.
+   bool StartTime(const timeval& boot_time, timeval* start_time) const;
+ 
++  //! \brief FreeFileSync: determines where the strings of the program’s
++  //!     arguments and environment are. The kernel reports 0 to a process that
++  //!     may not know.
++  //!
++  //! \return `true` on success, `false` with a message logged.
++  bool ArgumentAndEnvironmentStart(uint64_t* arguments,
++                                   uint64_t* environment) const;
++
+  private:
+   bool FindColumn(int index, const char** column) const;
+   bool ReadTimeAtIndex(int index, timeval* time_val) const;
