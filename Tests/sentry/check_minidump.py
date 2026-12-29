@@ -25,8 +25,8 @@
 #                  the pointers to them, 0, the pointers to the variables, 0, then the auxiliary vector (Linux) or the "apple" strings (macOS),
 #                  with every pointer leading further up in the same stack. It starts at the number of arguments and ends with the stack
 #   stack in use, main thread / other thread   the rest of a stack: call frames
-#   memory near a register   Linux: 512 bytes around the address in each register of the crashed thread. An address inside a stack counts as
-#                  that part of the stack
+#   memory near a register   any other memory in the dump. Crashpad for Linux can add 512 bytes around the address in each register, if the program
+#                  asks for it; ours doesn't. An address inside a stack counts as that part of the stack
 #   module name    as on Windows
 #   elsewhere      anything else in the file
 # The rule:
