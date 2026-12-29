@@ -624,3 +624,28 @@ First review at `a20b14ef` (2026-12-29); the full text with the coordinator's de
 | 9 | In `windows-build.yml` the app checks of the default package need the `sentry` job | nit | fixed; second review: closed by reading |
 | 10 | Second review (`a20b14ef..560935da`, Opus, medium effort): no important finding. Nits: `check_minidump.py` allows stack hits for every search text, not only the user name; README and `zen/crash_report.h` say environment and command line "are not part of the dump" although single values can be on a stack; the README says no dump is written with the setting off, wrong for macOS; a comment in `zen/crash_scrub.cpp` | nit | fixed in `f6fb767a` (also the late guard of finding 3: a Sentry package is refused right after unpacking); the diff read by the coordinator; the stricter stack rule passed in the pull request's CI (only the user name on a stack) |
 
+### Crash dumps on Linux and macOS ([#37](https://github.com/cuong-tran/FreeFileSync/pull/37), Opus reviewer, high effort)
+
+Review at `c3822111` (2026-12-29): both Crashpad patches and the checker hold up (the patches apply to the pinned archive without fuzz; the Linux cut is in `InitializeStackFromSP` and so covers both capture paths; the macOS search function compiled and tried on arm64 and under Rosetta 2 with decoys, a 900 KB environment and `argc` 0; the fail-closed branches are closed; no path prints dump bytes on a self-hosted runner).
+
+| # | Finding | Severity | Outcome |
+|---|---|---|---|
+| 1 | `check_minidump.py`: an empty or very short user or host name only prints a note and the check passes, against the docs; `run.sh` takes the host name from `hostname ... \|\| true` (reproduced: `--host ""` exits 0 with the name in the main stack) | important (small) | with the crash reporting engineer |
+| 2 | A user name with an uppercase non-ASCII letter is never found (only ASCII bytes are lowered) | nit | with the crash reporting engineer |
+| 3 | The Linux patch relies on the Linux kernel's layout (`AT_RANDOM` below the strings); another loader (gVisor, read only) puts it above, and the fail-closed branch would not fire | nit | with the crash reporting engineer: also require the start of the arguments above `AT_RANDOM` |
+| 4 | `build-sentry-native.sh`: with no patch file for an OS, or one with another extension, the build silently makes an unpatched library | nit | with the crash reporting engineer |
+| 5 | The pull request's description is out of date; `CLAUDE.md` does not name the patch folder | nit | description with the engineer; `CLAUDE.md` by the coordinator at the merge |
+
+Unproven at the review: `a-segv-thread` on macOS, a real Intel Mac (the manual run was going), Linux aarch64 beyond the trial runs (no regular CI job runs the dump test there).
+
+### `mac-runner.sh` on macOS 15 ([#42](https://github.com/cuong-tran/FreeFileSync/pull/42), Opus reviewer, high effort)
+
+Review at `99874852` (2026-12-29): 1,960 kill combinations over five scenarios were clean (the owner's content and mode never wrong, the copy never put aside); a healthy job on the Mac ends "as found" with "2 unchanged".
+
+| # | Finding | Severity | Outcome |
+|---|---|---|---|
+| 1 | If the second rename of the swap fails (a failure, not a kill), `noteLeft` records "absent"; the next setup takes the tests' window state for a newer one, puts the owner's copy aside and saves the tests' state as the owner's (reproduced three ways; for a mode 555 folder worse than `dev`) | important | with the CI engineer (the reviewer tried a one-condition fix on a copy) |
+| 2 | A leftover marker puts the old copy's mode on a folder the app has recreated since | nit | with the CI engineer (the folder's inode into the marker) |
+| 3 | Two `aside.*` names in the same second can stop a setup (34 of the kill combinations) | nit | with the CI engineer |
+| 4 | A sticky or setuid bit on the folder, or an ACL that denies deleting, stops every setup; `CONTRIBUTING.md` advises `chmod -R u+w`, which removes no ACL | nit | with the CI engineer |
+
