@@ -206,6 +206,7 @@ cmd_setup()
 #   data       the owner's state
 #   left       fingerprint of the state the job left behind, if cleanup could take it
 #   restored   it is restored, only the folder could not be removed
+#   mode       (savedState) the script may have made the folder in the home folder writable: it gets the mode of "data" back
 # A kept item is a restore that is owed, and doubt resolves towards the owner's copy: a later job restores it unless the state in the
 # home folder is known to be newer, i.e. there is a .left, and the state is neither that one nor empty. Whatever is not used is put
 # aside (aside.*), never deleted, unless it is known to be the job's.
@@ -244,13 +245,24 @@ dataPrint() # <file or folder>: the fingerprint of a copy, the same as itemPrint
     printf '%s\n' "$out" | shasum -a 256
 }
 
-removeKept() # <folder in $OWNER_STATE>...: the copies in it have the modes of their originals, which may be read-only
+removeKept() # <folder in $OWNER_STATE, or left by a swap>...: the copies in it have the modes of their originals, which may be read-only
 {
     local d
     for d in "$@"; do
-        [ ! -d "$d" ] || chmod -R u+rwX "$d" || true # (follows no symlinks)
+        [ ! -d "$d" ] || [ -L "$d" ] || chmod -R u+rwX "$d" || true # (follows no symlinks)
         rm -rf "$d" || return 1
     done
+}
+
+folderMode() { perl -e '@s = stat $ARGV[0] or exit 1; printf "%o\n", $s[2] & 07777' "$1"; }
+
+matchMode() # <data> <folder>: the folder gets the mode of the copy; nothing to do if one of them is missing
+{
+    local mode
+    [ -d "$1" ] && [ -d "$2" ] && [ ! -L "$2" ] || return 0
+    mode="$(folderMode "$1")" || return 1
+    [ "$(folderMode "$2")" != "$mode" ] || return 0
+    chmod "$mode" "$2" && [ "$(folderMode "$2")" = "$mode" ]
 }
 
 copyItem() # <id> <item> <target>: copies the state in the home folder and prints its fingerprint; fails if the copy is not the same
@@ -260,7 +272,9 @@ copyItem() # <id> <item> <target>: copies the state in the home folder and print
     if [ "$print" != absent ]; then
         case "$2" in
             plist)      "$TIME_LIMIT" "$CALL_LIMIT" defaults export "$1" - > "$3" || return 1 ;;
-            savedState) "$TIME_LIMIT" "$CALL_LIMIT" ditto "$HOME/Library/Saved Application State/$1.savedState" "$3" || return 1 ;;
+            savedState)
+                "$TIME_LIMIT" "$CALL_LIMIT" ditto "$HOME/Library/Saved Application State/$1.savedState" "$3" || return 1
+                [ "$(folderMode "$3")" = "$(folderMode "$HOME/Library/Saved Application State/$1.savedState")" ] || return 1 ;;
         esac
         [ "$(dataPrint "$3")" = "$print" ] || return 1 # (e.g. a full disk)
     fi
@@ -301,11 +315,13 @@ restoreItem() # <id> <item> <yes: this job saved it, so what is there now is the
     local f="$OWNER_STATE/$1.$2" now="" want left="" ok=yes dir="$HOME/Library/Saved Application State/$1.savedState"
     owed "$1" "$2" || return 0
     RESTORED=unchanged
+    chmod u+rwx "$f" || true
     want="$(cat "$f/print")" || return 1
     [ "$want" = absent ] || [ "$(dataPrint "$f/data")" = "$want" ] || return 1 # a damaged copy: nothing is done with it
     if [ "$2" = savedState ]; then # a swap (below) that was interrupted
-        if [ ! -e "$dir" ] && [ -e "$dir.ffs-ci-old" ]; then mv "$dir.ffs-ci-old" "$dir" || return 1; fi
-        rm -rf "$dir.ffs-ci-old" "$dir.ffs-ci-new" || return 1
+        if [ ! -e "$dir" ] && [ -e "$dir.ffs-ci-old" ]; then moveFolder "$dir.ffs-ci-old" "$dir" "$f/mode" || return 1; fi
+        if [ -e "$f/mode" ]; then matchMode "$f/data" "$dir" && rm "$f/mode" || return 1; fi # before anything decides that the folder stays
+        removeKept "$dir.ffs-ci-old" "$dir.ffs-ci-new" || return 1
     fi
     left="$(grep -xE 'absent|[0-9a-f]{64}  -' "$f/left" 2>/dev/null)" || left=""
     if [ "$3" = yes ]; then
@@ -328,10 +344,15 @@ restoreItem() # <id> <item> <yes: this job saved it, so what is there now is the
     if [ "$now" != "$want" ]; then
         case "$2" in
             plist)      restorePlist "$1" "$now" "$want" || ok=no ;;
-            savedState) restoreWindows "$f/data" "$dir" "$want" || ok=no ;;
+            savedState)
+                restoreWindows "$f/data" "$dir" "$want" "$f/mode" || ok=no
+                if [ -e "$f/mode" ]; then matchMode "$f/data" "$dir" && rm "$f/mode" || ok=no; fi ;; # also after a failure
         esac
         # whatever the commands said: "defaults" ends with 0 even if a write was refused (locked file, full disk)
         if [ "$ok" = no ] || [ "$(itemPrint "$1" "$2")" != "$want" ]; then noteLeft "$1" "$2"; return 1; fi
+        RESTORED=restored
+    elif [ "$2" = savedState ] && [ "$want" != absent ] && [ "$(folderMode "$dir")" != "$(folderMode "$f/data")" ]; then # the fingerprints have no modes
+        matchMode "$f/data" "$dir" || return 1
         RESTORED=restored
     fi
     if ! { removeKept "$f.done" && mv "$f" "$f.done"; }; then # the mark keeps a later job from restoring it again, over the owner's changes
@@ -341,14 +362,25 @@ restoreItem() # <id> <item> <yes: this job saved it, so what is there now is the
     removeKept "$f.done" || true # (else the next setup tries again)
 }
 
-restoreWindows() # <data> <folder> <want>: copied next to it, checked, then swapped: never half a state
+restoreWindows() # <data> <folder> <want> <mark>: copied next to it, checked, then swapped: never half a state. The caller sets the mode
 {
     if [ "$3" != absent ]; then
         "$TIME_LIMIT" "$CALL_LIMIT" ditto "$1" "$2.ffs-ci-new" && [ "$(dataPrint "$2.ffs-ci-new")" = "$3" ] || return 1
     fi
-    if [ -e "$2" ] || [ -L "$2" ]; then mv "$2" "$2.ffs-ci-old" || return 1; fi
-    if [ "$3" != absent ]; then mv "$2.ffs-ci-new" "$2" || return 1; fi
-    rm -rf "$2.ffs-ci-old"
+    if [ -e "$2" ] || [ -L "$2" ]; then moveFolder "$2" "$2.ffs-ci-old" "$4" || return 1; fi
+    if [ "$3" != absent ]; then moveFolder "$2.ffs-ci-new" "$2" "$4" || return 1; fi
+    removeKept "$2.ffs-ci-old"
+}
+
+# On macOS 15 (not on 27) renaming a folder needs write permission for the folder itself, even within the same parent: the kernel asks for
+# "add subdirectory" on it for every rename (xnu, vn_authorize_renamex_with_paths). So a read-only one is made writable first, and
+# <mark> notes that before, so that the folder gets its mode back whatever happens in between: at the end of the swap, or in a later job
+moveFolder() # <from> <to> <mark>
+{
+    if [ -d "$1" ] && [ ! -L "$1" ] && [ ! -w "$1" ]; then
+        touch "$3" && chmod u+rwx "$1" || return 1
+    fi
+    mv "$1" "$2"
 }
 
 # Deleted first, because "defaults import" only adds and replaces keys. The other order (import, then delete the surplus keys one by one)
@@ -928,7 +960,7 @@ cmd_self_test()
     local fails=0 base uid
     base="$(cd -P -- "$(mktemp -d "$(t="${TMPDIR:-/tmp}"; echo "${t%/}")/mac-runner-self-test.XXXXXX")" && pwd -P)"
     SELF_TEST_DIR="$base"
-    trap 'rm -rf "$SELF_TEST_DIR"' EXIT
+    trap 'removeKept "$SELF_TEST_DIR"' EXIT
     uid="$(id -u)"
     check() # <expected 0/1> <description> <command...>
     {
@@ -1209,16 +1241,19 @@ case "$1" in # like the real one: a deleted domain (here an empty file) reads as
 esac
 EOF
     printf '#!/bin/bash\ncase " $FAKE_FAIL " in (*" ditto "*) mkdir "$2"; exit 1 ;; esac\ncase " $FAKE_NOOP " in (*" ditto "*) exit 0 ;; esac\ncase " $FAKE_SLOW " in (*" ditto "*) mkdir "$2"; sleep 4 ;; esac\n[ ! -x /usr/bin/ditto ] || exec /usr/bin/ditto "$1" "$2"\nexec /bin/cp -Rp "$1/" "$2"\n' > "$tools/ditto"
-    chmod +x "$tools/defaults" "$tools/ditto"
-    prefsJob() # <setup|cleanup> <VAR=value>...: like the runner, "setup" starts with an empty $RUNNER_TEMP
+    # like macOS 15 also on later versions: a read-only folder can't be renamed
+    printf '#!/bin/bash\n[ ! -d "$1" ] || [ -L "$1" ] || [ -w "$1" ] || exit 1\nexec /bin/mv "$@"\n' > "$tools/mv"
+    chmod +x "$tools/defaults" "$tools/ditto" "$tools/mv"
+    prefsJob() # <setup|cleanup|stage: only that stage of cleanup> <VAR=value>...: like the runner, "setup" starts with an empty $RUNNER_TEMP
     {
-        local cmd="$1"; shift
+        local cmd="$1" run=("$1"); shift
+        [ "$cmd" != stage ] || run=(__stage preferences)
         [ "$cmd" != setup ] || rm -rf "$pjob/rt"
         mkdir -p "$pjob/ws" "$pjob/rt"
         [ "$cmd" = setup ] || set -- FFS_CI_SELF_TEST_PREFERENCES_LIMIT=20 PREFERENCES_CALL_LIMIT=2 "$@"
         env PATH="$tools:$PATH" HOME="$home" RUNNER_ENVIRONMENT=self-hosted RUNNER_WORKSPACE="$pjob" GITHUB_WORKSPACE="$pjob/ws" RUNNER_TEMP="$pjob/rt" \
             TMPDIR="$base" GITHUB_ENV="" GITHUB_OUTPUT="" FFS_CI_CACHE="$pjob/cache" FFS_CI_BUNDLE_IDS="$id" FFS_CI_MIN_FREE_GB=0 FFS_CI_LSREGISTER=/none \
-            FAKE_FAIL="" FAKE_SLOW="" FAKE_NOOP="" "$@" "$0" "$cmd" > "$pjob/$cmd.log" 2>&1
+            FAKE_FAIL="" FAKE_SLOW="" FAKE_NOOP="" "$@" "$0" "${run[@]}" > "$pjob/$cmd.log" 2>&1
     }
     setState() { echo "$1" > "$home/domains/$id"; rm -rf "$win"; mkdir -p "$win"; echo "$1" > "$win/windows"; } # <content>
     isState() { [ "$(cat "$home/domains/$id")" = "$1" ] && [ "$(cat "$win/windows")" = "$1" ] && [ "$(ls "$home/Library/Saved Application State" | wc -l | tr -d ' ')" = 1 ]; }
@@ -1245,6 +1280,68 @@ EOF
     check 0 "preferences: read-only item folders: cleanup" prefsJob cleanup
     check 0 "preferences: ... no copy left"            noneKept
     chmod 755 "$win"
+    # the job changed a file in the read-only folder: the folder to be replaced is read-only, too
+    winIs() { [ "$(cat "$win/windows")" = "$1" ] && [ "$(folderMode "$win")" = "$2" ] && [ "$(ls "$home/Library/Saved Application State" | wc -l | tr -d ' ')" = 1 ]; } # <content> <mode>
+    setState owner; chmod 555 "$win"; prefsJob setup; echo test > "$win/windows"
+    check 0 "preferences: read-only window state changed in place: cleanup" prefsJob cleanup
+    check 0 "preferences: ... restored, with its mode" winIs owner 555
+    check 0 "preferences: ... no copy left"            noneKept
+    # the job changed only the mode
+    prefsJob setup; chmod 755 "$win"
+    check 0 "preferences: only the mode changed: cleanup" prefsJob cleanup
+    check 0 "preferences: ... restored"                winIs owner 555
+    check 0 "preferences: ... and counted"             grep -q "savedState: 0 unchanged, 1 restored" "$pjob/cleanup.log"
+    # the swap killed before each command that changes the folder, its siblings or the mark. Afterwards: the next setup; a cleanup without
+    # a setup; or the owner uses the app first (if there is a folder), then the next setup
+    local step next n kills=0 states="$home/Library/Saved Application State"
+    mkdir -p "$base/kill"
+    cat > "$base/kill/mv" <<'EOF'
+#!/bin/bash
+name="${0##*/}"
+case "$*" in (*"/Saved Application State/"*|*/mode)
+    n=$(($(cat "$KILL_COUNT") + 1)); echo "$n" > "$KILL_COUNT"
+    if [ "$n" = "$KILL_AT" ]; then
+        pid=$PPID; [ "$name" != ditto ] || pid="$(ps -o ppid= -p "$PPID" | tr -d ' ')" # (ditto runs below time-limit.pl)
+        kill -KILL "$pid"; exit 1
+    fi ;;
+esac
+PATH="${PATH#*:}"; exec "$name" "$@"
+EOF
+    chmod +x "$base/kill/mv"
+    for n in rm chmod touch ditto; do cp "$base/kill/mv" "$base/kill/$n"; done
+    resetStates() { removeKept "$pjob/ffs-ci-owner-state" "$states"; mkdir "$states"; setState owner; chmod 555 "$win"; }
+    for step in {1..20}; do
+        for next in setup stage newer; do
+            resetStates; prefsJob setup; echo test > "$win/windows"; echo 0 > "$base/kill.count"
+            # (2>: bash reports the kill)
+            if { prefsJob stage PATH="$base/kill:$tools:$PATH" KILL_AT="$step" KILL_COUNT="$base/kill.count"; } 2>/dev/null; then break 2; fi # all steps done
+            n="preferences: swap killed at step $step, then $next"
+            case "$next" in
+                newer)
+                    [ -d "$win" ] || continue
+                    echo "newer owner" > "$win/windows"
+                    check 0 "$n"                       prefsJob setup
+                    check 0 "$n: it stays, with its mode" winIs "newer owner" 555 ;;
+                *)
+                    [ "$next" = setup ] || rm -rf "$pjob/rt"
+                    check 0 "$n"                       prefsJob "$next"
+                    check 0 "$n: restored, with its mode" winIs owner 555 ;;
+            esac
+        done
+        kills=$step
+    done
+    check 0 "preferences: swap killed at every step"   test "$kills" -ge 8 -a "$kills" -lt 20
+    # read-only siblings, as a kill in the swap of an earlier version of this script leaves them
+    for next in "$win" "$win.ffs-ci-new"; do # the folder is there, with both siblings; it is still under its other name
+        resetStates; prefsJob setup; echo test > "$win/windows"; prefsJob stage FAKE_FAIL="ditto import" || true
+        rm -rf "$win.ffs-ci-new"; cp -Rp "$win" "$win.ffs-ci-new"; cp -Rp "$win" "$win.ffs-ci-old"
+        if [ "$next" != "$win" ]; then chmod 755 "$win"; rm -rf "$win"; fi
+        check 0 "preferences: read-only siblings: setup" prefsJob setup
+        check 0 "preferences: ... restored, with its mode" winIs owner 555
+        prefsJob cleanup || true
+        check 0 "preferences: ... no copy left"        noneKept
+    done
+    removeKept "$pjob/ffs-ci-owner-state" "$states"; mkdir "$states"; setState owner
     # files an earlier version kept
     mkdir -p "$pjob/ffs-ci-owner-state"; echo absent > "$pjob/ffs-ci-owner-state/$id.plist.print"
     check 1 "preferences: files of an earlier version: setup stops the job" prefsJob setup
